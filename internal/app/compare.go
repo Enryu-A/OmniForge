@@ -16,8 +16,10 @@ const comparisonReports = "comparison-reports"
 
 type comparisonResult struct {
 	romdiff.Summary
-	ReportDir string           `json:"reportDir"`
-	Changes   []romdiff.Change `json:"changes"`
+	ReportDir      string                        `json:"reportDir"`
+	CategoryCounts map[string]int                `json:"categoryCounts,omitempty"`
+	PropSummaries  []romdiff.PropFileDiffSummary `json:"propSummaries,omitempty"`
+	Changes        []romdiff.Change              `json:"changes"`
 }
 
 func (s *Service) CompareFirmware(mode, left, right string) Response[string] {
@@ -39,13 +41,29 @@ func (s *Service) CompareFirmware(mode, left, right string) Response[string] {
 			}
 			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "对比报告保存失败，请检查程序数据目录。", s.dataRoot, err)
 		}
-		count := min(100, report.Added+report.Modified+report.Removed)
-		return comparisonResult{Summary: report.Summary, ReportDir: dir, Changes: slices.Clone(report.Entries[:count])}, nil
+		count := min(500, report.Added+report.Modified+report.Removed)
+		return comparisonResult{
+			Summary:        report.Summary,
+			ReportDir:      dir,
+			CategoryCounts: report.CategoryCounts,
+			PropSummaries:  report.PropSummaries,
+			Changes:        slices.Clone(report.Entries[:count]),
+		}, nil
 	})
 	if err != nil {
 		return errResp[string](s.logger, "compare", err)
 	}
 	return okResp(id)
+}
+
+// InspectCompareFileDiff computes an on-demand exact prop key diff or unified text diff for one changed path.
+func (s *Service) InspectCompareFileDiff(mode, left, right, relPath string) Response[romdiff.FileContentDiff] {
+	ctx := context.Background()
+	diff, err := romdiff.InspectFileDiff(ctx, mode, left, right, relPath)
+	if err != nil {
+		return errResp[romdiff.FileContentDiff](s.logger, "compare", err)
+	}
+	return okResp(diff)
 }
 
 func saveComparison(ctx context.Context, dataRoot string, report romdiff.Report) (string, error) {

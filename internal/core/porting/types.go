@@ -64,6 +64,7 @@ const (
 	CardModifyFstab     CardType = "modify_fstab"
 	CardModifyVintf     CardType = "modify_vintf"
 	CardModifySELinux   CardType = "modify_selinux"
+	CardModifyForceADB  CardType = "modify_force_adb"
 	CardModifyDebloat   CardType = "modify_debloat"
 	CardModifyRoot      CardType = "modify_root"
 	CardModifyScript    CardType = "modify_script"
@@ -165,6 +166,7 @@ func BuiltinCatalog() []CatalogEntry {
 		{Type: CardModifyFstab, DefaultColumn: ColModify, Title: "fstab 对齐", ShortDesc: "挂载点对照表与 AVB/加密/文件系统修补", SchemeStep: "patch_fstab"},
 		{Type: CardModifyVintf, DefaultColumn: ColModify, Title: "VINTF 处理", ShortDesc: "manifest 与 compatibility matrix 对照和合并选项", SchemeStep: "patch_vintf"},
 		{Type: CardModifySELinux, DefaultColumn: ColModify, Title: "SELinux 配置", ShortDesc: "permissive 开关、策略补丁导入与审计日志入口", SchemeStep: "patch_selinux"},
+		{Type: CardModifyForceADB, DefaultColumn: ColModify, Title: "强开 ADB（调试专用）", ShortDesc: "ColorOS / 澎湃 eng prop、Recovery prop.default 或无损模块", SchemeStep: "edit_prop"},
 		{Type: CardModifyDebloat, DefaultColumn: ColModify, Title: "应用精简 (Debloat)", ShortDesc: "复用现有预装应用精简清单，逐项勾选处理", SchemeStep: "debloat"},
 		{Type: CardModifyRoot, DefaultColumn: ColModify, Title: "Root 注入", ShortDesc: "复用现有离线 Root 注入（Magisk / KernelSU / APatch）", SchemeStep: "inject_root"},
 		{Type: CardModifyScript, DefaultColumn: ColModify, Title: "自定义脚本 / 命令", ShortDesc: "按序执行自定义批处理并记录日志（风险自担）", SchemeStep: "run_command"},

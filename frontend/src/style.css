@@ -4066,3 +4066,104 @@ mark.md3-log-mark {
     box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
   }
 }
+
+/* ===== Deep Dual-Package Diff & Porting Diagnostics (v1.8.0) ===== */
+.of-diff-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.of-diff-tag-added {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--of-ok);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.of-diff-tag-removed {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--of-danger);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+.of-diff-tag-modified {
+  background: rgba(var(--md-sys-rgb-primary), 0.16);
+  color: var(--md-sys-color-primary);
+  border: 1px solid rgba(var(--md-sys-rgb-primary), 0.35);
+}
+
+.of-compare-item {
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.07);
+}
+.of-compare-item > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.of-diff-viewer-panel {
+  border: 1px solid rgba(var(--md-sys-rgb-primary), 0.32);
+}
+
+.of-diff-code-box {
+  max-height: 380px;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.1);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.of-diff-line {
+  display: grid;
+  grid-template-columns: 44px 44px minmax(0, 1fr);
+  gap: 6px;
+  padding: 1px 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.of-diff-line-add {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--of-ok);
+}
+.of-diff-line-del {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--of-danger);
+}
+.of-diff-line-hunk {
+  background: rgba(var(--md-sys-rgb-primary), 0.12);
+  color: var(--md-sys-color-primary);
+  font-weight: 600;
+}
+.of-diff-ln {
+  opacity: 0.55;
+  text-align: right;
+  user-select: none;
+}
+.of-diff-tx {
+  min-width: 0;
+}
+
+.of-diag-hint {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container-low);
+  border-left: 3px solid var(--md-sys-color-primary);
+}
+.of-diag-hint-error {
+  border-left-color: var(--of-danger);
+  background: rgba(248, 113, 113, 0.08);
+}
+.of-diag-hint-warn {
+  border-left-color: var(--of-warn);
+  background: rgba(245, 158, 11, 0.08);
+}
+.of-diag-hint-info {
+  border-left-color: var(--md-sys-color-primary);
+}

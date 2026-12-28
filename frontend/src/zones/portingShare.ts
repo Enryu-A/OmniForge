@@ -43,7 +43,12 @@ export function renderReleaseNotesPanelHtml(_app: OmniForgeApp, board: PortingBo
   const donorModel = String(card.config?.donorModel ?? board.donorModel ?? '');
   const targetModel = String(card.config?.targetModel ?? board.targetModel ?? '');
   const author = String(card.config?.author ?? board.author ?? '');
+  const requiredBaseVersion = String(card.config?.requiredBaseVersion ?? '');
+  const selinuxMode = String(card.config?.selinuxMode ?? '');
   const knownIssues = String(card.config?.knownIssues ?? '');
+  const wontFix = String(card.config?.wontFix ?? '');
+  const flashSteps = String(card.config?.flashSteps ?? '');
+  const rollbackNote = String(card.config?.rollbackNote ?? '');
   const extraNotes = String(card.config?.extraNotes ?? '');
   const generatedText = String(card.config?.generatedText ?? '');
 
@@ -64,6 +69,19 @@ export function renderReleaseNotesPanelHtml(_app: OmniForgeApp, board: PortingBo
           <span>目标机型</span>
           <input type="text" class="md3-input" style="height:30px; margin-top:4px;" data-porting-rn-meta="targetModel"
             value="${esc(targetModel)}" placeholder="例如：Redmi K70" />
+        </div>
+      </div>
+
+      <div class="of-kanban-meta-grid" style="margin-top:8px;">
+        <div>
+          <span>所需官方底包版本</span>
+          <input type="text" class="md3-input" style="height:30px; margin-top:4px;" data-porting-rn-meta="requiredBaseVersion"
+            value="${esc(requiredBaseVersion)}" placeholder="例如：OS2.0.104.0.VNKCNXM" />
+        </div>
+        <div>
+          <span>SELinux 状态</span>
+          <input type="text" class="md3-input" style="height:30px; margin-top:4px;" data-porting-rn-meta="selinuxMode"
+            value="${esc(selinuxMode)}" placeholder="例如：Enforcing / Permissive" />
         </div>
       </div>
 
@@ -101,14 +119,32 @@ export function renderReleaseNotesPanelHtml(_app: OmniForgeApp, board: PortingBo
 
       <div style="margin-top:10px;">
         <label class="of-setting-label">已知问题（每行一条）</label>
-        <textarea class="md3-input" style="width:100%; height:72px; padding:8px; margin-top:4px; resize:vertical;"
+        <textarea class="md3-input" style="width:100%; height:64px; padding:8px; margin-top:4px; resize:vertical;"
           data-porting-rn-field="knownIssues" placeholder="例如：\nNFC 刷卡暂不可用\n熄屏显示偏暗">${esc(knownIssues)}</textarea>
       </div>
 
       <div style="margin-top:8px;">
-        <label class="of-setting-label">补充说明 / 致谢（可选）</label>
+        <label class="of-setting-label">暂不修复 / 限制项（每行一条，可选）</label>
+        <textarea class="md3-input" style="width:100%; height:52px; padding:8px; margin-top:4px; resize:vertical;"
+          data-porting-rn-field="wontFix" placeholder="例如：硬件限制无无线充电 / 官方 OTA 不可用">${esc(wontFix)}</textarea>
+      </div>
+
+      <div style="margin-top:8px;">
+        <label class="of-setting-label">刷入步骤（留空自动生成默认命令提示）</label>
         <textarea class="md3-input" style="width:100%; height:56px; padding:8px; margin-top:4px; resize:vertical;"
-          data-porting-rn-field="extraNotes" placeholder="刷入步骤、鸣谢或更新记录…">${esc(extraNotes)}</textarea>
+          data-porting-rn-field="flashSteps" placeholder="自定义 fastboot / Recovery 刷机步骤…">${esc(flashSteps)}</textarea>
+      </div>
+
+      <div style="margin-top:8px;">
+        <label class="of-setting-label">回退与救砖说明（留空自动生成 A/B 切槽回退指引）</label>
+        <textarea class="md3-input" style="width:100%; height:52px; padding:8px; margin-top:4px; resize:vertical;"
+          data-porting-rn-field="rollbackNote" placeholder="例如：无法开机时执行 fastboot set_active a 切回原槽位">${esc(rollbackNote)}</textarea>
+      </div>
+
+      <div style="margin-top:8px;">
+        <label class="of-setting-label">补充说明 / 致谢（可选）</label>
+        <textarea class="md3-input" style="width:100%; height:52px; padding:8px; margin-top:4px; resize:vertical;"
+          data-porting-rn-field="extraNotes" placeholder="鸣谢或补充提示…">${esc(extraNotes)}</textarea>
       </div>
 
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">

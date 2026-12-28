@@ -47,6 +47,7 @@ export const SECTION_TOOLS: Record<Exclude<ProjectSubTab, 'overview'>, SectionTo
     { id: 'mod-debloat', label: '预装应用精简' },
     { id: 'mod-sysmodule', label: '通用模块导出' },
     { id: 'mod-root', label: '离线 Root 注入' },
+    { id: 'mod-force-adb', label: '强开 ADB 调试' },
     { id: 'mod-semantic', label: '开机动画 / 字体' },
     { id: 'mod-recipe', label: '修改配方' },
   ],
@@ -228,6 +229,15 @@ export const FEATURE_DIRECTORY: FeatureShortcut[] = [
     tab: 'edit',
     anchor: 'mod-root',
     keywords: 'root magisk kernelsu ksu apatch boot init_boot 注入 修补',
+  },
+  {
+    id: 'force-adb',
+    title: '强开 ADB 调试注入 (ColorOS / 澎湃 / Ramdisk 急救)',
+    groupLabel: '改包与注入',
+    zone: 'projects',
+    tab: 'edit',
+    anchor: 'mod-force-adb',
+    keywords: 'adb force adb debug eng userdebug prop.default ramdisk coloros hyperos 强开 调试 救砖',
   },
   {
     id: 'semantic',

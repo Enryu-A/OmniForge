@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-28
+
+### Added
+- **深度双包 / 目录差异对比（`romdiff`）**：
+  - 变更条目自动按刷机语义归类（分区镜像 / Prop 属性 / VINTF XML / 脚本与 fstab / SELinux / APK·APEX / 原生库 `.so` / 资源媒体），提供分类与状态 Chips 筛选、关键词检索、体积增减差值（`DeltaBytes`）与可读差异提示（`DiffHint`）。
+  - 对比过程中自动解析变更 `.prop` 文件的键值级增删改（`before → after`），在界面顶部汇总展示并同步写入 Markdown 报告。
+  - 新增按需内容级精确对比（`InspectCompareFileDiff`），支持目录模式与压缩包模式（`.zip` / `.tgz` / `.tar.gz`）直接展开任意文本 / Prop / XML / fstab / rc / 脚本文件的 Git 风格红绿逐行 Unified Diff。
+- **强开 ADB 调试注入套件（`forceadb` + 移植看板 `modify_force_adb` 卡片）**：
+  - 内置 4 套常用调试预设：ColorOS 15/16（写入 `eng` 调试属性并自动移除 `ro.secureboot.lockstate`）、澎湃 HyperOS 2.0/2.2（统一多分区 `ro.build.product` / `ro.product.device` 代号防 `init` 拦截）、通用 `userdebug` 模式、Recovery/Boot Ramdisk 急救模式（最小改动修补 `prop.default`，可选追加 `init.rc` USB configfs 触发段）。
+  - 支持直接修改分区工作树或无损导出 Magisk / KernelSU / APatch 模块 ZIP（`system.prop`），界面附显眼红色调试安全警告；并在 ADB 设备页新增「强开 ADB 分层体检」（`DiagnoseDeviceForceADB`），精准区分 Prop / `adbd` 层与 USB Gadget 枚举层阻塞原因。
+- **防卡米镜像体检与回打包护栏**：
+  - 镜像极速识别（`imgengine.InspectImage`）新增 ext4 `shared_blocks`（`0x4000`）只读标志检测与未压缩 EROFS 提醒，防止直接 rw 挂载失败或撑爆 `super`。
+  - 分区回打包新增 `EROFS lz4hc,4 省空间` 与 `转 ext4 兼容老机型` 一键防卡米预设、非 `lz4hc` 压缩算法风险提示；Super 重组与移植分区取舍新增超限瘦身指引；Boot v3/v4 与 AVB Footer 签名页新增原分区大小对齐与属性核对提醒。
+- **ADB 日志排错与 SELinux 策略自动提取升级**：
+  - 日志分析自动匹配 8 类高频移植 / 卡米故障特征（`fs_mgr` / `shared_blocks`、`ServiceManager` / `package_native` / `/odm/etc/build.prop`、VINTF HAL 冲突、`audio_policy_configuration.xml`、`BPF_CGROUP` / `AppZygote`、AVB / dm-verity、SELinux 等）并给出可操作排错建议。
+  - 新增 `avc: denied` 一键合并去重生成 `.te` `allow` 规则（`ExtractSELinuxRulesFromDeviceLogs` / `ExportSELinuxRulesDialog`），支持预览、导出文件及一键发送至移植看板「SELinux 处理」卡片内联策略框。
+- **移植看板高频工作流增强**：
+  - 线刷包导出卡片新增「A/B 保底仅刷非活动槽位 + 自动生成回滚脚本」开关，额外输出 `flash_inactive_slot.bat/.sh`（自动探测 `current-slot` 仅刷对侧槽位并保留原槽位保底）与 `rollback_original.bat/.sh`。
+  - Prop 合并卡片新增「身份组全留目标 (`ro.product.*` / `fingerprint`)」与「一键统一各分区机型代号」快捷操作；文件补丁卡片新增「单功能移植模板（AON 套路）」快捷插入；发布说明卡片补全所需官方底包版本、SELinux 状态、暂不修复/限制项、刷入步骤与回退救砖说明标准字段。
+
 ## [1.7.0] - 2026-12-28
 
 ### Changed

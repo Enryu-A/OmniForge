@@ -318,6 +318,7 @@ export function renderPartitionStudioCard(
               <span class="of-badge of-badge-scheme" style="margin-left:6px;">${esc((q.filesystem || '未知格式').toUpperCase())}</span>
               <span class="of-badge of-badge-global">${q.isSparse ? 'Android Sparse' : 'Raw'}</span>
               ${q.filesystem === 'erofs' ? `<span class="of-badge of-badge-global">${q.isCompressed ? '已启用压缩' : '未压缩'}</span>` : ''}
+              ${q.hasSharedBlocks ? `<span class="of-risk-pill of-risk-high" style="margin-left:4px;">含 shared_blocks (不可直接 rw 挂载)</span>` : ''}
             </div>
             <div class="of-super-controls">
               <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-studio-unpack-path="${esc(q.path)}" ${isBusy ? 'disabled' : ''}>立即解包此镜像</button>
@@ -325,6 +326,11 @@ export function renderPartitionStudioCard(
               <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="studio-clear-inspect">关闭</button>
             </div>
           </div>
+          ${
+            q.warnings?.length
+              ? `<div class="of-warn-banner" style="margin:6px 0 8px;">${q.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>`
+              : ''
+          }
           <div class="of-setting-sub of-prop-path">${esc(q.path)}</div>
           <div class="of-setting-sub" style="margin-top:4px; display:flex; flex-wrap:wrap; gap:12px;">
             <span>文件体积：${formatBytes(q.fileBytes)}</span>
@@ -595,6 +601,7 @@ export function renderPartitionStudioCard(
                     <strong>EROFS 压缩算法</strong>
                     <select class="md3-input" data-repack-field="erofsCompressor">
                       <option value="" ${app.erofsCompressor === '' ? 'selected' : ''}>沿用原压缩参数${selected?.compressor ? `（${esc(selected.compressor)}）` : ''}</option>
+                      <option value="lz4hc,4" ${app.erofsCompressor === 'lz4hc,4' ? 'selected' : ''}>lz4hc,4（通用省空间推荐 · 兼容性最佳）</option>
                       <option value="lz4hc,9" ${app.erofsCompressor === 'lz4hc,9' ? 'selected' : ''}>lz4hc,9（均衡推荐）</option>
                       <option value="lz4hc,12" ${app.erofsCompressor === 'lz4hc,12' ? 'selected' : ''}>lz4hc,12（极限压缩）</option>
                       <option value="lz4" ${app.erofsCompressor === 'lz4' ? 'selected' : ''}>lz4（极速打包与读取）</option>
@@ -635,6 +642,21 @@ export function renderPartitionStudioCard(
                   </div>
                 </div>
               `
+                  : ''
+              }
+
+              <div class="of-super-controls" style="margin:6px 0 8px;">
+                <span class="of-setting-sub">常用防卡米预设：</span>
+                <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-repack-preset="erofs_lz4hc4">EROFS lz4hc,4 省空间</button>
+                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-repack-preset="ext4_compat">转 ext4 兼容老机型 (自动扩容)</button>
+              </div>
+
+              ${
+                effectiveTargetFs === 'erofs' &&
+                (app.erofsCompressor === 'lzma' || app.erofsCompressor === 'zstd' || app.erofsCompressor === 'none')
+                  ? `<div class="of-warn-banner" style="margin:4px 0 8px;">
+                      <div>⚠ <strong>EROFS 压缩算法提醒：</strong>当前选择了 <code>${esc(app.erofsCompressor)}</code>。多数 Android 内核默认仅稳定支持 <code>lz4hc</code>（推荐 <code>lz4hc,4</code> 或 <code>lz4hc,9</code>），<code>lzma/zstd</code> 若内核未编入解码器会导致直接卡第一屏，<code>none</code> 则极易撑爆 super 分区。</div>
+                    </div>`
                   : ''
               }
 
@@ -950,7 +972,10 @@ export function renderSuperStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], 
                   ${app.superMultiReplacements.size ? `开始重组 super（替换 ${app.superMultiReplacements.size} 个分区）` : '按原分区重组 super.img'}
                 </button>
               </div>
-              <div class="of-setting-sub of-prop-path" style="margin-top:8px; font-size:11.5px;">输出目录：${esc(outRoot)}</div>
+              <div class="of-setting-sub" style="margin-top:8px; font-size:11.5px; line-height:1.5;">
+                防超限提示：若重组时提示 super 空间不足，可优先：① 在「预装应用精简」中清理冗余 APK；② 移除多余的 <code>product</code> 分区内容；③ 在回打包页将大分区转为 <code>EROFS lz4hc,4</code> 压缩。
+              </div>
+              <div class="of-setting-sub of-prop-path" style="margin-top:6px; font-size:11.5px;">输出目录：${esc(outRoot)}</div>
             </div>
           </div>
         </div>
@@ -1161,6 +1186,13 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
         <div class="of-setting-sub" style="margin-bottom:8px;">
           内核版本：${esc(selected.meta.kernelBanner || '未读到')} · 原大小：${formatBytes(selected.meta.originalFileSize)} · 页大小：${selected.meta.pageSize} B
         </div>
+        ${
+          selected.meta.headerVersion >= 3
+            ? `<div class="of-alert-info" style="margin:0 0 8px; font-size:11.5px;">
+                <strong>Boot Header v${selected.meta.headerVersion} 提醒：</strong>请保持与目标分区原大小（${formatBytes(selected.meta.originalFileSize)}）对齐；若重签 AVB Footer，请核对 <code>com.android.build.boot.os_version</code> / <code>security_patch</code> 属性并确保输出镜像不超过原物理分区大小。
+              </div>`
+            : ''
+        }
         <div class="of-param-grid">
           <label class="of-param-field" style="grid-column: 1 / -1;">
             <strong>内核启动参数 (cmdline)</strong>
@@ -1691,6 +1723,7 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
         app.ext4CustomSizeMiB = Math.max(8, Number(el.value) || 512);
       } else if (f === 'erofsCompressor') {
         app.erofsCompressor = el.value;
+        app.render();
       } else if (f === 'erofsPCluster') {
         app.erofsPCluster = Number(el.value) || 0;
         app.render();
@@ -1699,6 +1732,26 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
       }
     };
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', handler);
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-repack-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.repackPreset;
+      if (preset === 'erofs_lz4hc4') {
+        app.repackTargetFS = 'erofs';
+        app.erofsCompressor = 'lz4hc,4';
+        app.erofsPCluster = 4096;
+        app.showNotice(
+          '已套用预设：EROFS lz4hc,4（4096 B pcluster，高兼容省空间）。若原分区为 ext4 请同步修改 fstab！',
+        );
+      } else if (preset === 'ext4_compat') {
+        app.repackTargetFS = 'ext4';
+        app.ext4SizeMode = 'auto';
+        app.ext4AutoMarginMiB = 64;
+        app.showNotice('已套用预设：ext4 自动扩容（+64 MiB 余量）。若原分区为 EROFS 请同步修改 fstab！');
+      }
+      app.render();
+    });
   });
 
   root.querySelector('[data-action="studio-jump-fstab"]')?.addEventListener('click', () => {

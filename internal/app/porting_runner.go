@@ -16,6 +16,7 @@ import (
 	"omniforge/internal/core/bootimg"
 	"omniforge/internal/core/debloat"
 	"omniforge/internal/core/executil"
+	"omniforge/internal/core/forceadb"
 	"omniforge/internal/core/porting"
 	"omniforge/internal/core/superimage"
 	"omniforge/internal/core/sysinfo"
@@ -638,11 +639,20 @@ func (s *Service) executeSinglePortingCard(
 	case porting.CardModifySELinux:
 		permissive := cfgBool(card.Config, "permissive", false)
 		policyFile := strings.TrimSpace(cfgStr(card.Config, "policyPatchPath"))
+		inlineRules := strings.TrimSpace(cfgStr(card.Config, "inlineRules"))
 		if targetWorkTree == "" {
 			return porting.CardRunSummary{}, "", apperr.New(apperr.CodeInvalidPath, "SELinux 配置卡片缺少目标已解包工作树目录，请先导入并解包固件。", card.ID)
 		}
-		if !permissive && policyFile == "" {
-			return porting.CardRunSummary{}, "", apperr.New(apperr.CodeInvalidPath, "SELinux 卡片未开启 Permissive 且未导入策略补丁文件，请先配置或关闭此卡开关。", card.ID)
+		if !permissive && policyFile == "" && inlineRules == "" {
+			return porting.CardRunSummary{}, "", apperr.New(apperr.CodeInvalidPath, "SELinux 卡片未开启 Permissive 且未导入策略补丁或内联 .te 规则，请先配置或关闭此卡开关。", card.ID)
+		}
+		if inlineRules != "" && policyFile == "" {
+			tmpRulePath := filepath.Join(targetWorkTree, ".omniforge-inline-selinux.te")
+			if err := os.WriteFile(tmpRulePath, []byte(inlineRules+"\n"), 0o644); err != nil {
+				return porting.CardRunSummary{}, "", err
+			}
+			defer os.Remove(tmpRulePath)
+			policyFile = tmpRulePath
 		}
 		snap := s.portingSnaps.Begin(board.ID, card.ID, card.Title)
 		var changed []string
@@ -675,6 +685,34 @@ func (s *Service) executeSinglePortingCard(
 		snap.Summary = fmt.Sprintf("SELinux 配置已应用（permissive=%v，文件 %d）", permissive, len(changed))
 		_ = s.portingSnaps.Commit(snap)
 		return porting.CardRunSummary{Summary: snap.Summary, ChangedFiles: changed}, snap.ID, nil
+
+	case porting.CardModifyForceADB:
+		presetID := forceadb.PresetID(strings.TrimSpace(cfgStr(card.Config, "presetId")))
+		exportMod := cfgBool(card.Config, "exportAsModule", false)
+		wt := firstNonEmptyStr(cfgStr(card.Config, "workTree"), targetWorkTree)
+		outDir := firstNonEmptyStr(cfgStr(card.Config, "outputDir"), filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-exports"))
+		codename := strings.TrimSpace(cfgStr(card.Config, "deviceCodename"))
+		patchInitRC := cfgBool(card.Config, "patchInitRc", false)
+		res, err := forceadb.Apply(forceadb.ApplyRequest{
+			PresetID:       presetID,
+			WorkTreeDir:    wt,
+			OutputDir:      outDir,
+			DeviceCodename: codename,
+			ExportAsModule: exportMod,
+			PatchInitRC:    patchInitRC,
+		})
+		if err != nil {
+			return porting.CardRunSummary{}, "", err
+		}
+		var outputs []string
+		if res.OutputZipPath != "" {
+			outputs = []string{res.OutputZipPath}
+		}
+		return porting.CardRunSummary{
+			Summary:      res.Summary,
+			ChangedFiles: res.ModifiedFiles,
+			OutputPaths:  outputs,
+		}, "", nil
 
 	case porting.CardModifyDebloat:
 		wt := firstNonEmptyStr(cfgStr(card.Config, "workTree"), targetWorkTree)
@@ -889,11 +927,18 @@ func (s *Service) executeSinglePortingCard(
 
 		switch card.Type {
 		case porting.CardOutputExportFastboot:
-			outDir, err := porting.ExportFastbootFolder(imgs, filepath.Join(outRoot, stem+"-fastboot"), board.Name)
+			inactiveSafe := cfgBool(card.Config, "inactiveSlotSafe", false)
+			outDir, err := porting.ExportFastbootFolderWithOptions(imgs, filepath.Join(outRoot, stem+"-fastboot"), board.Name, porting.FastbootExportOptions{
+				InactiveSlotSafe: inactiveSafe,
+			})
 			if err != nil {
 				return porting.CardRunSummary{}, "", err
 			}
-			return porting.CardRunSummary{Summary: fmt.Sprintf("已导出线刷包目录（%d 镜像）", len(imgs)), OutputPaths: []string{outDir}}, "", nil
+			msg := fmt.Sprintf("已导出线刷包目录（%d 镜像）", len(imgs))
+			if inactiveSafe {
+				msg += "（含 A/B 非活动槽安全刷写与回滚脚本）"
+			}
+			return porting.CardRunSummary{Summary: msg, OutputPaths: []string{outDir}}, "", nil
 		case porting.CardOutputExportRecovery:
 			outZip, err := porting.ExportRecoveryZip(imgs, filepath.Join(outRoot, stem+"-recovery.zip"), board.Name)
 			if err != nil {
@@ -931,7 +976,12 @@ func (s *Service) executeSinglePortingCard(
 	case porting.CardOutputReleaseNotes:
 		hasContent := strings.TrimSpace(firstNonEmptyStr(cfgStr(card.Config, "donorModel"), board.DonorModel)) != "" ||
 			strings.TrimSpace(firstNonEmptyStr(cfgStr(card.Config, "targetModel"), board.TargetModel)) != "" ||
+			strings.TrimSpace(cfgStr(card.Config, "requiredBaseVersion")) != "" ||
+			strings.TrimSpace(cfgStr(card.Config, "selinuxMode")) != "" ||
 			strings.TrimSpace(cfgStr(card.Config, "knownIssues")) != "" ||
+			strings.TrimSpace(cfgStr(card.Config, "wontFix")) != "" ||
+			strings.TrimSpace(cfgStr(card.Config, "flashSteps")) != "" ||
+			strings.TrimSpace(cfgStr(card.Config, "rollbackNote")) != "" ||
 			strings.TrimSpace(cfgStr(card.Config, "extraNotes")) != ""
 		if !hasContent {
 			var cl []porting.HardwareCheckItem

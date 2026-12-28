@@ -20,6 +20,8 @@ export function renderModifyOrOutputPanelHtml(app: OmniForgeApp, board: PortingB
       return renderVintfPanel(board, card);
     case 'modify_selinux':
       return renderSELinuxPanel(card);
+    case 'modify_force_adb':
+      return renderForceADBPortingPanel(board, card);
     case 'modify_debloat':
       return renderDebloatPanel(app, board, card);
     case 'modify_root':
@@ -55,6 +57,7 @@ function renderFilePatchPanel(board: PortingBoard, card: PortingCard): string {
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-add-patch="copy_external">+ 外部替换</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-add-patch="text_replace">+ 文本替换</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-add-patch="delete_file">+ 删除文件</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-insert-aon-tpl>+ 单功能移植模板 (AON 套路)</button>
       </div>
       <div class="of-kanban-ext-list">
         ${
@@ -201,6 +204,7 @@ function renderSELinuxPanel(card: PortingCard): string {
   const cfg = card.config || {};
   const permissive = Boolean(cfg.permissive);
   const policyPatchPath = String(cfg.policyPatchPath || '');
+  const inlineRules = String(cfg.inlineRules || '');
 
   return `
     <div class="of-kanban-panel">
@@ -211,9 +215,59 @@ function renderSELinuxPanel(card: PortingCard): string {
       </label>
       <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-pick-cfg-file="policyPatchPath">导入策略补丁 (.cil / .te)</button>
-        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-nav="device_log">前往 ADB 审计日志 (avc)</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-nav="device_log">前往 ADB 审计日志提取 avc</button>
       </div>
       ${policyPatchPath ? `<div class="of-setting-sub md3-mono" style="margin-top:6px; word-break:break-all;">补丁文件：${esc(policyPatchPath)}</div>` : ''}
+      <label class="of-setting-sub" style="display:block; margin-top:8px;">内联 SELinux 策略规则 (.te，可由 ADB 日志页一键提取并带入)：</label>
+      <textarea class="md3-input md3-mono" style="width:100%; height:105px; padding:6px 8px; margin-top:4px; font-size:11.5px;"
+        data-porting-cfg-text="inlineRules" placeholder="allow system_server vendor_file:file { read open };">${esc(inlineRules)}</textarea>
+    </div>`;
+}
+
+function renderForceADBPortingPanel(board: PortingBoard, card: PortingCard): string {
+  const cfg = card.config || {};
+  const resolved = resolveBoardInputPaths(board);
+  const presetId = String(cfg.presetId || 'coloros_15_16');
+  const exportAsModule = cfg.exportAsModule !== false && presetId !== 'ramdisk_rescue';
+  const deviceCodename = String(cfg.deviceCodename || '');
+  const patchInitRc = Boolean(cfg.patchInitRc);
+  const workTree = String(cfg.workTree || resolved.baseUnpacked || resolved.donorUnpacked || '');
+
+  return `
+    <div class="of-kanban-panel">
+      <div class="of-kanban-panel-title">强开 ADB 调试注入（仅限调试/救砖）</div>
+      <div class="of-alert-error" style="margin:6px 0; padding:8px 10px; font-size:11.5px;">
+        警告：<code>ro.adb.secure=0</code> 免授权开放 ADB，严禁用于公开发布包！
+      </div>
+      <div style="margin-top:6px;">
+        <select class="md3-select" style="width:100%; height:32px;" data-porting-cfg-select="presetId">
+          <option value="coloros_15_16" ${presetId === 'coloros_15_16' ? 'selected' : ''}>ColorOS 15/16（eng prop + 删 lockstate）</option>
+          <option value="hyperos_2" ${presetId === 'hyperos_2' ? 'selected' : ''}>澎湃 HyperOS 2.0/2.2（eng + 统一代号）</option>
+          <option value="generic_userdebug" ${presetId === 'generic_userdebug' ? 'selected' : ''}>通用 userdebug 调试四件套</option>
+          <option value="ramdisk_rescue" ${presetId === 'ramdisk_rescue' ? 'selected' : ''}>Recovery / Ramdisk 急救（prop.default）</option>
+        </select>
+      </div>
+      ${
+        presetId === 'hyperos_2'
+          ? `<input type="text" class="md3-input md3-mono" style="width:100%; height:30px; margin-top:6px; font-size:12px;"
+              data-porting-cfg-text="deviceCodename" value="${esc(deviceCodename)}" placeholder="目标统一机型代号（如 houji / vermeer）" />`
+          : ''
+      }
+      ${
+        presetId !== 'ramdisk_rescue'
+          ? `<label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px;">
+              <input type="checkbox" data-porting-cfg-bool="exportAsModule" ${exportAsModule ? 'checked' : ''} />
+              无损导出为 Magisk / KSU 调试模块 ZIP（推荐）
+            </label>`
+          : `<label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px;">
+              <input type="checkbox" data-porting-cfg-bool="patchInitRc" ${patchInitRc ? 'checked' : ''} />
+              同时在 init.rc 追加 USB configfs 触发段
+            </label>`
+      }
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-pick-cfg-dir="workTree">指定目标目录</button>
+      </div>
+      <div class="of-setting-sub md3-mono" style="margin-top:4px; word-break:break-all;">目录：${esc(workTree || '跟随底包工作树 / 导出模块')}</div>
     </div>`;
 }
 
@@ -389,11 +443,16 @@ function renderExportPanel(_board: PortingBoard, card: PortingCard): string {
     output_export_dsu: '导出 DSU 动态系统镜像包（DSU ZIP）',
     output_export_images: '导出单分区镜像目录（自动防覆盖重命名）',
   };
+  const inactiveSlotSafe = Boolean(cfg.inactiveSlotSafe);
   const hintHtml =
     card.type === 'output_export_recovery'
       ? `<div class="of-alert-info" style="margin:6px 0 0; font-size:11.5px;">需通过 TWRP / OrangeFox 等第三方 Recovery 刷入（内置 shell update-binary 自动识别 A/B 槽位并逐分区 dd 写入），官方 Recovery 不支持。</div>`
       : card.type === 'output_export_fastboot'
-        ? `<div class="of-setting-sub" style="margin-top:4px;">生成的 flash_all.bat / flash_all.sh 默认刷入当前活动槽位，支持传入 <code>a</code> / <code>b</code> / <code>all</code> 参数指定槽位（super 无槽位后缀）。</div>`
+        ? `<div class="of-setting-sub" style="margin-top:4px;">生成的 flash_all.bat / flash_all.sh 默认刷入当前活动槽位，支持传入 <code>a</code> / <code>b</code> / <code>all</code> 参数指定槽位（super 无槽位后缀）。</div>
+           <label style="display:flex; align-items:flex-start; gap:6px; margin-top:8px; font-size:12px; cursor:pointer;">
+             <input type="checkbox" style="margin-top:2px;" data-porting-cfg-bool="inactiveSlotSafe" ${inactiveSlotSafe ? 'checked' : ''} />
+             <span><strong>A/B 保底仅刷非活动槽位 + 自动生成回滚脚本</strong>（额外生成 <code>flash_inactive_slot.bat/.sh</code> 与 <code>rollback_original.bat/.sh</code>）</span>
+           </label>`
         : '';
 
   return `
@@ -511,6 +570,24 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
         card.subtitle = `${rules.length} 条文件补丁规则`;
       });
     });
+  });
+
+  root.querySelector('[data-porting-insert-aon-tpl]')?.addEventListener('click', () => {
+    patchCardCfg((cfg, card) => {
+      const rules = (Array.isArray(cfg.rules) ? [...cfg.rules] : []) as PortingFilePatchRule[];
+      const tpl: PortingFilePatchRule[] = [
+        { op: 'copy_from_donor', targetRel: 'system_ext/priv-app/FeatureService/FeatureService.apk' },
+        { op: 'copy_from_donor', targetRel: 'vendor/bin/hw/vendor.feature-service' },
+        { op: 'copy_from_donor', targetRel: 'vendor/lib64/libfeature_hal.so' },
+        { op: 'copy_from_donor', targetRel: 'vendor/etc/init/vendor.feature-service.rc' },
+        { op: 'copy_from_donor', targetRel: 'vendor/etc/vintf/manifest/vendor.feature.xml' },
+        { op: 'copy_from_donor', targetRel: 'odm/etc/permissions/feature_permissions.xml' },
+      ];
+      rules.push(...tpl);
+      cfg.rules = rules;
+      card.subtitle = `${rules.length} 条文件补丁规则（含单功能移植套路）`;
+    });
+    app.showNotice('已插入单功能移植模板（APK + HAL 服务 + .so + init.rc + VINTF + 权限 XML），请按实际路径修改。');
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-patch-remove]').forEach((btn) => {

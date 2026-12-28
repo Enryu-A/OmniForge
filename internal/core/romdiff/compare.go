@@ -30,10 +30,14 @@ type Entry struct {
 }
 
 type Change struct {
-	Path   string `json:"path"`
-	Status string `json:"status"`
-	Before *Entry `json:"before,omitempty"`
-	After  *Entry `json:"after,omitempty"`
+	Path        string          `json:"path"`
+	Status      string          `json:"status"`
+	Category    string          `json:"category,omitempty"`
+	DeltaBytes  int64           `json:"deltaBytes,omitempty"`
+	DiffHint    string          `json:"diffHint,omitempty"`
+	PropChanges []PropKeyChange `json:"propChanges,omitempty"`
+	Before      *Entry          `json:"before,omitempty"`
+	After       *Entry          `json:"after,omitempty"`
 }
 
 type Summary struct {
@@ -52,7 +56,9 @@ type Summary struct {
 
 type Report struct {
 	Summary
-	Entries []Change `json:"entries"`
+	CategoryCounts map[string]int        `json:"categoryCounts,omitempty"`
+	PropSummaries  []PropFileDiffSummary `json:"propSummaries,omitempty"`
+	Entries        []Change              `json:"entries"`
 }
 
 type inventory map[string]*Entry
@@ -64,7 +70,11 @@ func Compare(ctx context.Context, mode, left, right, scratch string, progress fu
 	if mode != "archive" && mode != "directory" || strings.TrimSpace(left) == "" || strings.TrimSpace(right) == "" {
 		return Report{}, apperr.New(apperr.CodeInvalidPath, "请选择两个线刷包或两个解包目录。", mode)
 	}
-	result := Report{Summary: Summary{Mode: mode, Left: left, Right: right}, Entries: []Change{}}
+	result := Report{
+		Summary:        Summary{Mode: mode, Left: left, Right: right},
+		CategoryCounts: make(map[string]int),
+		Entries:        []Change{},
+	}
 	load := func(src, label string, base float64) (inventory, string, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
@@ -130,9 +140,42 @@ func Compare(ctx context.Context, mode, left, right, scratch string, progress fu
 		if partition && row.Status != "same" {
 			result.ChangedPartitions++
 		}
+		row.Category = ClassifyCategory(k, old, next)
+		var bSize, aSize int64
+		if old != nil {
+			bSize = old.Bytes
+		}
+		if next != nil {
+			aSize = next.Bytes
+		}
+		row.DeltaBytes = aSize - bSize
+		if row.Status != "same" {
+			result.CategoryCounts[row.Category]++
+		}
+		row.DiffHint = buildChangeHint(&row)
 		result.Entries = append(result.Entries, row)
 	}
 	slices.SortStableFunc(result.Entries, func(a, b Change) int { return a.rank() - b.rank() })
+
+	// Enrich changed .prop files with exact key-level diffs (up to 30 files) so users
+	// immediately see every modified/added/removed prop key without extra clicks.
+	propEnriched := 0
+	for i := range result.Entries {
+		row := &result.Entries[i]
+		if row.Status == "same" || row.Category != "prop" || propEnriched >= 30 {
+			continue
+		}
+		if diff, dErr := InspectFileDiff(ctx, mode, left, right, row.Path); dErr == nil && len(diff.PropChanges) > 0 {
+			row.PropChanges = diff.PropChanges
+			row.DiffHint = fmt.Sprintf("Prop 变更 %d 项（+%d / -%d 行）", len(diff.PropChanges), diff.AddedLines, diff.RemovedLines)
+			result.PropSummaries = append(result.PropSummaries, PropFileDiffSummary{
+				Path:    row.Path,
+				Status:  row.Status,
+				Changes: diff.PropChanges,
+			})
+			propEnriched++
+		}
+	}
 	return result, ctx.Err()
 }
 

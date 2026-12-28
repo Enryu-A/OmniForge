@@ -200,12 +200,23 @@ func RenderReleaseNotesMarkdown(board Board, card Card) string {
 	}
 	knownIssues := strVal("knownIssues")
 	extraNotes := strVal("extraNotes")
+	requiredBaseVersion := strVal("requiredBaseVersion")
+	selinuxMode := strVal("selinuxMode")
+	wontFix := strVal("wontFix")
+	flashSteps := strVal("flashSteps")
+	rollbackNote := strVal("rollbackNote")
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# %s\n\n", board.Name)
 	fmt.Fprintf(&sb, "- 移植类型：%s\n", PortTypeLabel(board.PortType))
 	fmt.Fprintf(&sb, "- 供体系统：%s\n", donor)
 	fmt.Fprintf(&sb, "- 目标机型：%s\n", target)
+	if requiredBaseVersion != "" {
+		fmt.Fprintf(&sb, "- 所需官方底包版本：%s\n", requiredBaseVersion)
+	}
+	if selinuxMode != "" {
+		fmt.Fprintf(&sb, "- SELinux 状态：%s\n", selinuxMode)
+	}
 	if author != "" {
 		fmt.Fprintf(&sb, "- 制作 / 配方作者：%s（v%d）\n", author, max(1, board.Version))
 	} else {
@@ -251,6 +262,39 @@ func RenderReleaseNotesMarkdown(board Board, card Card) string {
 		sb.WriteString("\n")
 	} else {
 		sb.WriteString("- 暂无记录\n\n")
+	}
+
+	if wontFix != "" {
+		sb.WriteString("## 暂不修复 / 限制说明\n\n")
+		for _, line := range strings.Split(wontFix, "\n") {
+			t := strings.TrimSpace(line)
+			if t == "" {
+				continue
+			}
+			if strings.HasPrefix(t, "-") || strings.HasPrefix(t, "*") {
+				sb.WriteString(t + "\n")
+			} else {
+				sb.WriteString("- " + t + "\n")
+			}
+		}
+		sb.WriteString("\n")
+	}
+
+	sb.WriteString("## 刷入步骤\n\n")
+	if flashSteps != "" {
+		sb.WriteString(flashSteps + "\n\n")
+	} else {
+		sb.WriteString("1. 确认设备已解锁 Bootloader 并先刷入指定版本官方底包。\n")
+		sb.WriteString("2. 进入 Fastboot 模式，优先使用 `flash_inactive_slot.bat`（仅刷非活动槽位保底）或 `flash_all.bat` 刷入。\n")
+		sb.WriteString("3. 首次从其他 ROM 切换建议在 Recovery 中格式化 Data 后重启。\n\n")
+	}
+
+	sb.WriteString("## 回退与救砖说明\n\n")
+	if rollbackNote != "" {
+		sb.WriteString(rollbackNote + "\n\n")
+	} else {
+		sb.WriteString("- A/B 机型若无法开机：进入 Fastboot 运行 `fastboot set_active <原槽位>`（或执行 `rollback_original.bat a|b`）即可切回原系统。\n")
+		sb.WriteString("- 如覆盖了 `super` 分区，请将原机官方备份镜像放回 `backup_images/` 后执行 `rollback_original.bat` 恢复。\n\n")
 	}
 
 	if len(board.ChangeLog) > 0 {

@@ -45,12 +45,14 @@ type BootFailureSegment struct {
 
 // LogAnalysis summarizes crash markers and boot-stage diagnostics over a set of device logs.
 type LogAnalysis struct {
-	TotalLines          int                  `json:"totalLines"`
-	CrashCount          int                  `json:"crashCount"`
-	BootCompleted       bool                 `json:"bootCompleted"`
-	BootMilestones      []string             `json:"bootMilestones"`
-	Crashes             []CrashMarker        `json:"crashes"`
-	BootFailureSegments []BootFailureSegment `json:"bootFailureSegments"`
+	TotalLines          int                     `json:"totalLines"`
+	CrashCount          int                     `json:"crashCount"`
+	BootCompleted       bool                    `json:"bootCompleted"`
+	BootMilestones      []string                `json:"bootMilestones"`
+	Crashes             []CrashMarker           `json:"crashes"`
+	BootFailureSegments []BootFailureSegment    `json:"bootFailureSegments"`
+	PortingDiagnostics  []PortingDiagnosticHint `json:"portingDiagnostics,omitempty"`
+	SELinuxExtract      *SELinuxPolicyExtract   `json:"selinuxExtract,omitempty"`
 }
 
 // Standard Android `logcat -v threadtime`:
@@ -259,5 +261,9 @@ func AnalyzeLines(lines []ParsedLine) LogAnalysis {
 		}}, out.Crashes...)
 	}
 	out.CrashCount = len(out.Crashes)
+	out.PortingDiagnostics = DetectPortingDiagnostics(lines)
+	if sel := ExtractSELinuxPolicy(lines); sel.UniqueRules > 0 {
+		out.SELinuxExtract = &sel
+	}
 	return out
 }

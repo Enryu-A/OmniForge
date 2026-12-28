@@ -54,6 +54,10 @@ import type {
   FastbootProjectBaseline,
   FastbootProjectSummary,
   FastbootRepackResult,
+  FileContentDiff,
+  ForceADBApplyResult,
+  ForceADBLayerDiagnosis,
+  ForceADBPresetSpec,
   FstabFileInfo,
   FstabPatchResult,
   GAppsInspectResult,
@@ -85,6 +89,7 @@ import type {
   SchemeDryRunReport,
   SchemeEntry,
   SchemeMatchResult,
+  SELinuxPolicyExtract,
   SelfCheckReport,
   SmartUnpackItem,
   SmartUnpackResult,
@@ -138,8 +143,10 @@ import { bindPortingEvents, renderPortingZone } from './zones/porting';
 import { bindSchemesEvents, renderSchemesZone } from './zones/schemes';
 import { bindSettingsEvents, renderSettingsZone } from './zones/settings';
 import {
+  bindForceADBEvents,
   bindProjectsEditEvents,
   renderDebloatCard,
+  renderForceADBCard,
   renderRecipeCard,
   renderRootInjectCard,
   renderSemanticSuiteCard,
@@ -401,6 +408,24 @@ export class OmniForgeApp {
   public comparePaths = ['', ''];
   public compareId = '';
   public comparePending = false;
+  public compareCategoryFilter = 'all';
+  public compareStatusFilter: 'all' | 'added' | 'modified' | 'removed' = 'all';
+  public compareKeyword = '';
+  public compareInspectPath = '';
+  public compareInspectLoading = false;
+  public compareInspectDiff: FileContentDiff | null = null;
+  public forceADBPresets: ForceADBPresetSpec[] = [];
+  public forceADBPresetId = 'coloros_15_16';
+  public forceADBWorkTree = '';
+  public forceADBCodename = '';
+  public forceADBExportModule = true;
+  public forceADBPatchInitRc = false;
+  public forceADBModuleName = '';
+  public forceADBBusy = false;
+  public forceADBResult: ForceADBApplyResult | null = null;
+  public devSELinuxExtract: SELinuxPolicyExtract | null = null;
+  public devForceADBDiag: ForceADBLayerDiagnosis | null = null;
+  public devForceADBDiagBusy = false;
   public romLookupInput = '';
   public romLookupResult: ROMInfo | null = null;
   public nameTemplateDraft: string | null = null;
@@ -2530,6 +2555,8 @@ export class OmniForgeApp {
         return `${liveBanner}${this.wrapMod('mod-sysmodule', renderSysModuleCard(this, st.tasks, activeEditTree, outRoot))}`;
       if (tool === 'mod-root')
         return `${liveBanner}${this.wrapMod('mod-root', renderRootInjectCard(this, st.tasks, outRoot))}`;
+      if (tool === 'mod-force-adb')
+        return `${liveBanner}${this.wrapMod('mod-force-adb', renderForceADBCard(this, activeEditTree, outRoot))}`;
       if (tool === 'mod-semantic')
         return `${liveBanner}${this.wrapMod('mod-semantic', renderSemanticSuiteCard(this, st.tasks, outRoot))}`;
       if (tool === 'mod-recipe')
@@ -4099,6 +4126,14 @@ export class OmniForgeApp {
           <span class="of-badge of-badge-scheme">纯离线 RSA 签名</span>
         </div>
 
+        ${
+          isFooter || isUpdate
+            ? `<div class="of-alert-info" style="margin:0 0 12px; font-size:12px;">
+                <strong>AVB 原分区大小校验提醒：</strong>重签分区 Footer 或更新 vbmeta 哈希时，输出镜像大小<strong>必须与原分区物理容量保持一致（不可超限）</strong>，否则 Bootloader 校验将直接拒绝启动或 fastboot 刷入失败。
+              </div>`
+            : ''
+        }
+
         <div class="of-bento-split of-bento-split-58">
           <div style="display:flex; flex-direction:column; gap:12px;">
             <div class="md3-card-filled" style="display:flex; flex-direction:column; gap:10px;">
@@ -5350,6 +5385,8 @@ export class OmniForgeApp {
       this.compareMode = (ev.currentTarget as HTMLSelectElement).value === 'directory' ? 'directory' : 'archive';
       this.comparePaths = ['', ''];
       this.compareId = '';
+      this.compareInspectPath = '';
+      this.compareInspectDiff = null;
       this.render();
     });
     root.querySelectorAll<HTMLButtonElement>('[data-compare-pick]').forEach((button) => {
@@ -5367,18 +5404,27 @@ export class OmniForgeApp {
         if (!picked.data || paths !== this.comparePaths) return;
         paths[index] = picked.data;
         this.compareId = '';
+        this.compareInspectPath = '';
+        this.compareInspectDiff = null;
         this.render();
       });
     });
     root.querySelector('[data-compare-swap]')?.addEventListener('click', () => {
       this.comparePaths.reverse();
       this.compareId = '';
+      this.compareInspectPath = '';
+      this.compareInspectDiff = null;
       this.render();
     });
     root.querySelector('[data-compare-run]')?.addEventListener('click', async () => {
       if (this.comparePending || !this.comparePaths.every(Boolean)) return;
       this.comparePending = true;
       this.compareId = '';
+      this.compareInspectPath = '';
+      this.compareInspectDiff = null;
+      this.compareCategoryFilter = 'all';
+      this.compareStatusFilter = 'all';
+      this.compareKeyword = '';
       this.render();
       try {
         const queued = await Backend.compareFirmware(this.compareMode, this.comparePaths[0], this.comparePaths[1]);
@@ -5388,6 +5434,59 @@ export class OmniForgeApp {
         this.comparePending = false;
         this.render();
       }
+    });
+    root.querySelectorAll<HTMLButtonElement>('[data-compare-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.compareCategoryFilter = btn.dataset.compareCat || 'all';
+        this.render();
+      });
+    });
+    root.querySelectorAll<HTMLButtonElement>('[data-compare-status]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.compareStatusFilter = (btn.dataset.compareStatus || 'all') as typeof this.compareStatusFilter;
+        this.render();
+      });
+    });
+    root.querySelector<HTMLInputElement>('[data-compare-filter-kw]')?.addEventListener('input', (ev) => {
+      if (this.imeComposing) return;
+      const el = ev.currentTarget as HTMLInputElement;
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      this.compareKeyword = el.value;
+      this.render();
+      const next = document.querySelector<HTMLInputElement>('[data-compare-filter-kw]');
+      if (next) {
+        next.focus();
+        next.setSelectionRange(start, end);
+      }
+    });
+    root.querySelectorAll<HTMLButtonElement>('[data-compare-inspect-path]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const relPath = btn.dataset.compareInspectPath || '';
+        if (!relPath || !this.comparePaths.every(Boolean) || this.compareInspectLoading) return;
+        this.compareInspectPath = relPath;
+        this.compareInspectLoading = true;
+        this.compareInspectDiff = null;
+        this.render();
+        try {
+          const res = await Backend.inspectCompareFileDiff(
+            this.compareMode,
+            this.comparePaths[0],
+            this.comparePaths[1],
+            relPath,
+          );
+          if (res.error) return this.showError(res.error);
+          this.compareInspectDiff = res.data ?? null;
+        } finally {
+          this.compareInspectLoading = false;
+          this.render();
+        }
+      });
+    });
+    root.querySelector('[data-compare-inspect-close]')?.addEventListener('click', () => {
+      this.compareInspectPath = '';
+      this.compareInspectDiff = null;
+      this.render();
     });
 
     // Projects Sub-Tab & Instant Feature Finder actions (Batch 76)
@@ -5470,6 +5569,7 @@ export class OmniForgeApp {
     // Delegated domain event binders (modularized in Batch 78)
     bindPartitionsStudioEvents(this, root);
     bindProjectsEditEvents(this, root);
+    bindForceADBEvents(this, root);
     bindProjectsWorkbenchEvents(this, root);
     bindDeviceLogEvents(this, root);
     bindPortingEvents(this, root);

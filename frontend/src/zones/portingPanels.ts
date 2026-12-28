@@ -317,6 +317,13 @@ function renderPartitionDecisionPanel(board: PortingBoard, card: PortingCard): s
         </span>
       </div>
       ${
+        overBudget
+          ? `<div class="of-alert-error" style="margin-top:8px; padding:8px 10px; font-size:11.5px;">
+              <strong>Super 空间超限！</strong>建议瘦身顺序：① 将冗余分区（如 <code>product</code> / <code>my_preload</code>）设为「不用」② 启用「预装应用精简」卡片清理无用 APK ③ 在分区回打包中改用 <code>EROFS lz4hc,4</code> 压缩减小体积。
+            </div>`
+          : ''
+      }
+      ${
         rows.length === 0
           ? `<div class="of-setting-sub" style="margin-top:10px;">先在「输入」列配置供体/底包或 GSI，然后点击「扫描双包分区表」。</div>`
           : `<div class="of-kanban-table-wrap">
@@ -396,9 +403,18 @@ function renderPropMergePanel(app: OmniForgeApp, board: PortingBoard, card: Port
       <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-porting-analyze-props>扫描 Prop 差异</button>
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-apply-prop-defaults ${items.length === 0 ? 'disabled' : ''}>套用默认规则（机型取目标 / 系统取供体）</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-prop-identity-base ${items.length === 0 ? 'disabled' : ''}>身份组全留目标 (product/fingerprint)</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-pick-prop-dir="donor">选供体目录</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-pick-prop-dir="base">选目标目录</button>
       </div>
+      ${
+        items.length > 0
+          ? `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:6px;">
+              <input type="text" class="md3-input md3-mono" style="height:28px; width:160px; font-size:12px;" data-porting-prop-codename-input placeholder="统一机型代号 (如 houji)…" />
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-prop-unify-codename>一键统一各分区 device/product 代号</button>
+            </div>`
+          : ''
+      }
       ${
         items.length > 0
           ? `<div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:8px;">
@@ -818,6 +834,69 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
       }));
       card.config = { ...card.config, items };
     });
+  });
+
+  root.querySelector('[data-porting-prop-identity-base]')?.addEventListener('click', () => {
+    const cardId = app.portingSelectedCardId;
+    const isIdentityKey = (k: string) => {
+      const low = k.toLowerCase();
+      return (
+        low.startsWith('ro.product.') ||
+        low.includes('.fingerprint') ||
+        low === 'ro.build.product' ||
+        low === 'ro.build.flavor' ||
+        low === 'ro.build.device'
+      );
+    };
+    let count = 0;
+    app.mutateActivePortingBoard((b) => {
+      const card = b.cards.find((c) => c.id === cardId);
+      if (!card || !Array.isArray(card.config.items)) return;
+      const items = (card.config.items as PortingPropDiffItem[]).map((it) => {
+        if (isIdentityKey(it.key) && it.baseValue) {
+          count++;
+          return { ...it, choice: 'base' as const };
+        }
+        return it;
+      });
+      card.config = { ...card.config, items };
+    });
+    app.showNotice(`已将 ${count} 项机型身份与指纹属性（ro.product.* / fingerprint）锁定为目标底包值。`);
+  });
+
+  root.querySelector('[data-porting-prop-unify-codename]')?.addEventListener('click', () => {
+    const inp = root.querySelector<HTMLInputElement>('[data-porting-prop-codename-input]');
+    const codename = (inp?.value || '').trim();
+    if (!codename) {
+      app.showNotice('请先输入目标统一机型代号（如 houji / vermeer）。');
+      return;
+    }
+    const cardId = app.portingSelectedCardId;
+    const codenameKeys = new Set([
+      'ro.build.product',
+      'ro.product.device',
+      'ro.product.system.device',
+      'ro.product.vendor.device',
+      'ro.product.product.device',
+      'ro.product.odm.device',
+      'ro.product.system_ext.device',
+      'ro.product.name',
+      'ro.product.system.name',
+    ]);
+    let updated = 0;
+    app.mutateActivePortingBoard((b) => {
+      const card = b.cards.find((c) => c.id === cardId);
+      if (!card || !Array.isArray(card.config.items)) return;
+      const items = (card.config.items as PortingPropDiffItem[]).map((it) => {
+        if (codenameKeys.has(it.key)) {
+          updated++;
+          return { ...it, choice: 'custom' as const, customValue: codename };
+        }
+        return it;
+      });
+      card.config = { ...card.config, items };
+    });
+    app.showNotice(`已将 ${updated} 项代号相关属性统一自定义为「${codename}」。`);
   });
 
   root.querySelector<HTMLSelectElement>('[data-porting-prop-group]')?.addEventListener('change', (ev) => {

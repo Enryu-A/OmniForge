@@ -59,8 +59,15 @@ func TestFirmwareComparison(t *testing.T) {
 		writeP1Fixture(t, filepath.Join(right, fmt.Sprint(i)), []byte("x"))
 	}
 	result := run("directory", left, right)
-	if result.Added != 105 || result.Removed != 1 || result.Modified != 1 || result.Same != 1 || len(result.Changes) != 100 {
-		t.Fatalf("incorrect summary: %+v", result.Summary)
+	if result.Added != 105 || result.Removed != 1 || result.Modified != 1 || result.Same != 1 || len(result.Changes) != 107 {
+		t.Fatalf("incorrect summary: %+v (changes=%d)", result.Summary, len(result.Changes))
+	}
+	if len(result.PropSummaries) != 1 || len(result.PropSummaries[0].Changes) != 1 {
+		t.Fatalf("expected prop summary for etc/配置.prop, got %+v", result.PropSummaries)
+	}
+	diffRes := svc.InspectCompareFileDiff("directory", left, right, "etc/配置.prop")
+	if !diffRes.OK || diffRes.Data.Kind != "prop" || len(diffRes.Data.PropChanges) != 1 {
+		t.Fatalf("InspectCompareFileDiff failed: %+v", diffRes)
 	}
 	var report struct {
 		Summary romdiff.Summary

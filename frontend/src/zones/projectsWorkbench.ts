@@ -151,6 +151,30 @@ function renderExtractedPartitionActions(name: string, path: string, outputDir?:
   return `<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-downstream-unpack="${esc(path)}">直接解包分区</button>`;
 }
 
+const COMPARE_CATEGORY_LABELS: Record<string, string> = {
+  all: '全部',
+  partition: '分区镜像',
+  prop: 'Prop 属性',
+  vintf_xml: 'VINTF / XML',
+  script_fstab: '脚本 / fstab',
+  selinux: 'SELinux',
+  app: 'APK / APEX',
+  native_lib: '原生库 (.so)',
+  media_asset: '资源媒体',
+  other: '其他',
+};
+
+function compareCategoryLabel(cat?: string): string {
+  if (!cat) return '其他';
+  return COMPARE_CATEGORY_LABELS[cat] || cat;
+}
+
+function formatSignedDelta(delta?: number): string {
+  if (!delta) return '';
+  const sign = delta > 0 ? '+' : '-';
+  return `${sign}${formatBytes(Math.abs(delta))}`;
+}
+
 export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): string {
   const task = tasks.find((item) => item.id === app.compareId);
   const busy = app.comparePending || task?.status === 'queued' || task?.status === 'running';
@@ -165,46 +189,250 @@ export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): stri
     return `${esc(entry.format ?? '')} ${esc(entry.filesystem ?? '')} ${formatBytes(entry.bytes)}${logical}
       <br>SHA-256 ${esc(entry.sha256 ?? '')}${entry.avb ? `<br>AVB ${esc(entry.avb)}` : ''}`;
   };
+
+  const catFilter = app.compareCategoryFilter || 'all';
+  const statusFilter = app.compareStatusFilter || 'all';
+  const kw = (app.compareKeyword || '').trim().toLowerCase();
+  const allChanges = result?.changes ?? [];
+  const filteredChanges = allChanges.filter((row) => {
+    if (catFilter !== 'all' && (row.category || 'other') !== catFilter) return false;
+    if (statusFilter !== 'all' && row.status !== statusFilter) return false;
+    if (!kw) return true;
+    return (
+      row.path.toLowerCase().includes(kw) ||
+      (row.diffHint || '').toLowerCase().includes(kw) ||
+      (row.propChanges ?? []).some(
+        (pc) =>
+          pc.key.toLowerCase().includes(kw) ||
+          (pc.before || '').toLowerCase().includes(kw) ||
+          (pc.after || '').toLowerCase().includes(kw),
+      )
+    );
+  });
+
+  const catCounts = result?.categoryCounts ?? {};
+  const orderedCats = [
+    'partition',
+    'prop',
+    'vintf_xml',
+    'script_fstab',
+    'selinux',
+    'app',
+    'native_lib',
+    'media_asset',
+    'other',
+  ].filter((c) => (catCounts[c] ?? 0) > 0);
+
+  const inspectDiff = app.compareInspectDiff;
+  const totalChanges = (result?.added ?? 0) + (result?.modified ?? 0) + (result?.removed ?? 0);
+
   return `<div class="md3-card">
     <div class="md3-card-header"><div>
-      <h2 class="md3-card-title">双包对比</h2>
-      <p class="md3-card-desc">${directory ? '按相对路径与内容对比' : '按包内路径与摘要对比'}</p>
+      <h2 class="md3-card-title">深度双包差异对比</h2>
+      <p class="md3-card-desc">${directory ? '语义分类 · Prop 键值精确对比 · 文本逐行 Unified Diff' : '整包/分区摘要 · 内嵌脚本/Prop/XML 逐行精确对比'}</p>
     </div></div>
     <div class="of-super-controls">
       <select class="md3-input" aria-label="对比类型" data-compare-mode ${disabled}>
-        <option value="archive" ${directory ? '' : 'selected'}>小米线刷包</option>
-        <option value="directory" ${directory ? 'selected' : ''}>解包目录</option>
+        <option value="archive" ${directory ? '' : 'selected'}>固件压缩包 (.tgz / .tar.gz / .zip)</option>
+        <option value="directory" ${directory ? 'selected' : ''}>已解包目录</option>
       </select>
       <button class="md3-btn md3-btn-outlined" data-compare-swap ${busy || (!app.comparePaths[0] && !app.comparePaths[1]) ? 'disabled' : ''}>交换基准与对照</button>
-      <button class="md3-btn md3-btn-filled" data-compare-run ${busy || !app.comparePaths.every(Boolean) ? 'disabled' : ''}>开始对比</button>
+      <button class="md3-btn md3-btn-filled" data-compare-run ${busy || !app.comparePaths.every(Boolean) ? 'disabled' : ''}>开始深度对比</button>
     </div>
     ${app.comparePaths
       .map(
         (value, i) => `<div class="of-super-controls of-compare-path">
       <button class="md3-btn md3-btn-tonal" data-compare-pick="${i}" ${disabled}>选择${i ? '对照' : '基准'}</button>
-      <span class="of-prop-path">${esc(value || (directory ? '请选择分区内容目录' : '请选择 .tgz 或 .tar.gz 文件'))}</span>
+      <span class="of-prop-path">${esc(value || (directory ? '请选择分区内容目录' : '请选择 .tgz / .tar.gz / .zip 固件包'))}</span>
     </div>`,
       )
       .join('')}
     ${busy ? `<p role="status">${esc(task?.stageText || '正在提交对比任务')} · ${Math.floor(task?.percent ?? 0)}%</p>` : ''}
     ${
       result
-        ? `<p role="status">新增 ${result.added} · 删除 ${result.removed} · 修改 ${result.modified} · 相同 ${result.same}
-      ${directory ? '' : ` · 分区变化 ${result.changedPartitions} / ${result.partitions}`}</p>
+        ? `<div class="of-kpi-strip" style="margin:10px 0;">
+            <div class="of-kpi-card">
+              <span class="of-kpi-label">新增条目</span>
+              <span class="of-kpi-value" style="font-size:17px; color:var(--of-ok);">+${result.added}</span>
+              <span class="of-kpi-sub">对照侧独有</span>
+            </div>
+            <div class="of-kpi-card">
+              <span class="of-kpi-label">内容修改</span>
+              <span class="of-kpi-value" style="font-size:17px; color:var(--md-sys-color-primary);">~${result.modified}</span>
+              <span class="of-kpi-sub">${directory ? '已自动解析 Prop 键值' : `分区变化 ${result.changedPartitions} / ${result.partitions}`}</span>
+            </div>
+            <div class="of-kpi-card">
+              <span class="of-kpi-label">删除条目</span>
+              <span class="of-kpi-value" style="font-size:17px; color:var(--of-danger);">-${result.removed}</span>
+              <span class="of-kpi-sub">仅基准侧存在</span>
+            </div>
+            <div class="of-kpi-card">
+              <span class="of-kpi-label">完全一致</span>
+              <span class="of-kpi-value" style="font-size:17px;">${result.same}</span>
+              <span class="of-kpi-sub">Prop 变更文件 ${result.propSummaries?.length ?? 0} 个</span>
+            </div>
+          </div>
       ${result.leftSha256 ? `<p class="of-setting-sub of-prop-path">整包 SHA-256<br>基准　${esc(result.leftSha256)}<br>对照　${esc(result.rightSha256 ?? '')}</p>` : ''}
-      <div class="of-super-controls">
-        <button class="md3-btn md3-btn-outlined" data-result-dir="${esc(result.reportDir)}">打开对比报告目录</button>
-        <span class="of-setting-sub">JSON / Markdown · ${result.changes?.length ? '展开条目查看两侧详情' : '条目内容一致'}</span>
+      <div class="of-super-controls" style="margin-bottom:10px;">
+        <button class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(result.reportDir)}">打开对比报告目录</button>
+        <span class="of-setting-sub">已生成 JSON / Markdown（含 Prop 变更明细） · 点击任意条目「查看精确差异」可读逐行 Diff</span>
       </div>
-      ${result.added + result.modified + result.removed > 100 ? '<p>下方显示前 100 项变化，完整清单见报告。</p>' : ''}
-      <div class="of-super-partitions of-compare-list">${(result.changes ?? [])
-        .map(
-          (row) => `
-        <details class="of-prop-path"><summary><strong>${labels[row.status]}</strong>　${esc(row.path)}</summary>
-          <p>基准　${describe(row.before)}</p><p>对照　${describe(row.after)}</p>
+
+      ${
+        result.propSummaries?.length
+          ? `<details class="md3-card-filled" open style="padding:10px 14px; margin-bottom:12px;">
+              <summary style="cursor:pointer; font-weight:600; font-size:13.5px;">
+                Prop 属性变更总览（${result.propSummaries.length} 个文件 · 共 ${result.propSummaries.reduce((a, p) => a + (p.changes?.length ?? 0), 0)} 项键值变化）
+              </summary>
+              <div style="display:flex; flex-direction:column; gap:10px; margin-top:8px;">
+                ${result.propSummaries
+                  .map(
+                    (pf) => `
+                  <div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px;">
+                      <strong class="md3-mono" style="font-size:12px;">${esc(pf.path)}</strong>
+                      <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-compare-inspect-path="${esc(pf.path)}">查看逐行 Diff</button>
+                    </div>
+                    <div class="of-super-partitions" style="max-height:220px; margin:0;">
+                      <table class="of-table">
+                        <thead><tr><th style="width:68px;">状态</th><th>属性键 (Key)</th><th>基准值</th><th>对照值</th></tr></thead>
+                        <tbody>
+                          ${(pf.changes ?? [])
+                            .slice(0, 80)
+                            .map(
+                              (pc) => `
+                            <tr>
+                              <td><span class="of-diff-tag of-diff-tag-${pc.status}">${labels[pc.status]}</span></td>
+                              <td class="md3-mono" style="font-size:11.5px;">${esc(pc.key)}</td>
+                              <td class="md3-mono of-prop-path" style="font-size:11.5px; color:var(--of-danger);">${esc(pc.before ?? '—')}</td>
+                              <td class="md3-mono of-prop-path" style="font-size:11.5px; color:var(--of-ok);">${esc(pc.after ?? '—')}</td>
+                            </tr>`,
+                            )
+                            .join('')}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>`,
+                  )
+                  .join('')}
+              </div>
+            </details>`
+          : ''
+      }
+
+      ${
+        app.compareInspectLoading || inspectDiff
+          ? `<div class="md3-card-filled of-diff-viewer-panel" style="padding:12px 14px; margin-bottom:12px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+                <div>
+                  <strong class="md3-mono" style="font-size:13px;">${esc(inspectDiff?.path || app.compareInspectPath)}</strong>
+                  ${
+                    inspectDiff
+                      ? `<span class="of-badge of-badge-scheme" style="margin-left:6px;">${esc(compareCategoryLabel(inspectDiff.category))}</span>
+                         <span class="of-badge of-badge-global">${esc(inspectDiff.kind.toUpperCase())}</span>
+                         ${inspectDiff.addedLines || inspectDiff.removedLines ? `<span class="md3-mono" style="margin-left:6px; font-size:12px;"><span style="color:var(--of-ok);">+${inspectDiff.addedLines}</span> / <span style="color:var(--of-danger);">-${inspectDiff.removedLines}</span></span>` : ''}`
+                      : ''
+                  }
+                </div>
+                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-compare-inspect-close>关闭差异视图</button>
+              </div>
+              ${
+                app.compareInspectLoading
+                  ? `<p class="of-setting-sub" style="margin:4px 0;">正在计算文件内容精确差异…</p>`
+                  : inspectDiff
+                    ? `
+                    <p class="of-setting-sub" style="margin:0 0 8px;">${esc(inspectDiff.summary)}${inspectDiff.note ? ` · ${esc(inspectDiff.note)}` : ''}</p>
+                    ${
+                      inspectDiff.propChanges?.length
+                        ? `<div class="of-super-partitions" style="max-height:220px; margin:0 0 8px;">
+                            <table class="of-table">
+                              <thead><tr><th style="width:68px;">状态</th><th>Prop 键</th><th>基准</th><th>对照</th></tr></thead>
+                              <tbody>
+                                ${inspectDiff.propChanges
+                                  .map(
+                                    (pc) => `
+                                  <tr>
+                                    <td><span class="of-diff-tag of-diff-tag-${pc.status}">${labels[pc.status]}</span></td>
+                                    <td class="md3-mono" style="font-size:11.5px;">${esc(pc.key)}</td>
+                                    <td class="md3-mono of-prop-path" style="font-size:11.5px; color:var(--of-danger);">${esc(pc.before ?? '—')}</td>
+                                    <td class="md3-mono of-prop-path" style="font-size:11.5px; color:var(--of-ok);">${esc(pc.after ?? '—')}</td>
+                                  </tr>`,
+                                  )
+                                  .join('')}
+                              </tbody>
+                            </table>
+                          </div>`
+                        : ''
+                    }
+                    ${
+                      inspectDiff.lines?.length
+                        ? `<div class="of-diff-code-box md3-mono">
+                            ${inspectDiff.lines
+                              .map((ln) => {
+                                const prefix =
+                                  ln.op === 'add' ? '+' : ln.op === 'del' ? '-' : ln.op === 'hunk' ? '' : ' ';
+                                return `<div class="of-diff-line of-diff-line-${ln.op}"><span class="of-diff-ln">${ln.oldLine || ''}</span><span class="of-diff-ln">${ln.newLine || ''}</span><span class="of-diff-tx">${prefix}${esc(ln.text)}</span></div>`;
+                              })
+                              .join('')}
+                          </div>`
+                        : ''
+                    }`
+                    : ''
+              }
+            </div>`
+          : ''
+      }
+
+      <div class="md3-card-filled" style="padding:10px 12px; margin-bottom:10px; display:flex; flex-direction:column; gap:8px;">
+        <div class="of-super-controls">
+          <button type="button" class="md3-btn ${catFilter === 'all' ? 'md3-btn-filled' : 'md3-btn-outlined'} md3-btn-sm" data-compare-cat="all">全部分类 (${allChanges.length})</button>
+          ${orderedCats
+            .map(
+              (c) =>
+                `<button type="button" class="md3-btn ${catFilter === c ? 'md3-btn-filled' : 'md3-btn-outlined'} md3-btn-sm" data-compare-cat="${esc(c)}">${esc(compareCategoryLabel(c))} (${catCounts[c]})</button>`,
+            )
+            .join('')}
+        </div>
+        <div class="of-super-controls" style="justify-content:space-between;">
+          <div class="of-super-controls">
+            ${(['all', 'modified', 'added', 'removed'] as const)
+              .map((st) => {
+                const lbl = st === 'all' ? '全部状态' : labels[st];
+                return `<button type="button" class="md3-btn ${statusFilter === st ? 'md3-btn-tonal' : 'md3-btn-outlined'} md3-btn-sm" data-compare-status="${st}">${lbl}</button>`;
+              })
+              .join('')}
+          </div>
+          <input type="search" class="md3-input md3-mono" style="min-width:min(100%, 240px); max-width:100%; height:30px;"
+            data-compare-filter-kw placeholder="按路径 / Prop 键 / 摘要过滤…" value="${esc(app.compareKeyword || '')}" />
+        </div>
+      </div>
+
+      ${totalChanges > 500 ? `<p class="of-setting-sub">下方展示前 500 项变化（总计 ${totalChanges} 项），完整清单见报告目录。</p>` : ''}
+      <div class="of-super-partitions of-compare-list">${
+        filteredChanges.length
+          ? filteredChanges
+              .map(
+                (row) => `
+        <details class="of-prop-path of-compare-item">
+          <summary>
+            <span class="of-diff-tag of-diff-tag-${row.status}">${labels[row.status]}</span>
+            <span class="of-badge of-badge-global" style="font-size:10.5px;">${esc(compareCategoryLabel(row.category))}</span>
+            <strong class="md3-mono" style="font-size:12px;">${esc(row.path)}</strong>
+            ${row.deltaBytes ? `<span class="md3-mono of-setting-sub" style="font-size:11px;">(${esc(formatSignedDelta(row.deltaBytes))})</span>` : ''}
+            ${row.diffHint ? `<span class="of-setting-sub" style="font-size:11.5px;">· ${esc(row.diffHint)}</span>` : ''}
+          </summary>
+          <div style="padding:6px 0 4px 12px; display:flex; flex-direction:column; gap:6px;">
+            <div class="of-super-controls">
+              <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-compare-inspect-path="${esc(row.path)}">查看精确差异 (Prop / 逐行 Diff)</button>
+            </div>
+            <p style="margin:0;">基准　${describe(row.before)}</p>
+            <p style="margin:0;">对照　${describe(row.after)}</p>
+          </div>
         </details>`,
-        )
-        .join('')}</div>`
+              )
+              .join('')
+          : '<p class="of-setting-sub" style="padding:12px; text-align:center;">当前筛选条件下无差异条目。</p>'
+      }</div>`
         : ''
     }
   </div>`;

@@ -741,6 +741,54 @@ func (s *Service) AnalyzeCurrentDeviceLogs() Response[devicelog.LogAnalysis] {
 	return okResp(devicelog.AnalyzeLines(snapshot))
 }
 
+// ExtractSELinuxRulesFromDeviceLogs extracts deduplicated SELinux allow rules from captured avc: denied logs.
+func (s *Service) ExtractSELinuxRulesFromDeviceLogs() Response[devicelog.SELinuxPolicyExtract] {
+	s.devLog.mu.Lock()
+	snapshot := make([]devicelog.ParsedLine, len(s.devLog.lines))
+	copy(snapshot, s.devLog.lines)
+	s.devLog.mu.Unlock()
+	if len(snapshot) == 0 {
+		return errResp[devicelog.SELinuxPolicyExtract](s.logger, "devicelog", apperr.New(apperr.CodeFileNotFound, "当前没有设备日志，无法提取 SELinux avc: denied 策略。", ""))
+	}
+	ext := devicelog.ExtractSELinuxPolicy(snapshot)
+	if ext.UniqueRules == 0 {
+		return errResp[devicelog.SELinuxPolicyExtract](s.logger, "devicelog", apperr.New(apperr.CodeFileNotFound, "当前日志中未发现可解析的 avc: denied 审计记录。", ""))
+	}
+	return okResp(ext)
+}
+
+// ExportSELinuxRulesDialog opens a Save dialog and exports extracted SELinux .te allow rules.
+func (s *Service) ExportSELinuxRulesDialog() Response[string] {
+	ctx := s.wailsCtx()
+	if ctx == nil {
+		return errResp[string](s.logger, "devicelog", apperr.New(apperr.CodeInternalError, "桌面窗口上下文尚未就绪。", ""))
+	}
+	extRes := s.ExtractSELinuxRulesFromDeviceLogs()
+	if !extRes.OK {
+		return Response[string]{OK: false, Error: extRes.Error}
+	}
+	dst, err := wailsruntime.SaveFileDialog(ctx, wailsruntime.SaveDialogOptions{
+		Title:           "导出 SELinux allow 补丁规则 (.te)",
+		DefaultFilename: fmt.Sprintf("omniforge-selinux-avc-%s.te", time.Now().Format("20060102-150405")),
+		Filters: []wailsruntime.FileFilter{
+			{DisplayName: "SELinux 策略文件 (*.te)", Pattern: "*.te"},
+			{DisplayName: "全部文件", Pattern: "*.*"},
+		},
+	})
+	if err != nil {
+		return errResp[string](s.logger, "devicelog", apperr.Wrap(apperr.CodeInvalidPath, "打开保存文件对话框失败。", "", err))
+	}
+	dst = strings.TrimSpace(dst)
+	if dst == "" {
+		return okResp("")
+	}
+	if err := os.WriteFile(dst, []byte(extRes.Data.PolicyText), 0o644); err != nil {
+		return errResp[string](s.logger, "devicelog", apperr.Wrap(apperr.CodeStateSaveFailed, "保存 SELinux .te 文件失败。", dst, err))
+	}
+	s.logger.Info("devicelog", fmt.Sprintf("已导出 %d 条 SELinux allow 规则", extRes.Data.UniqueRules), dst)
+	return okResp(dst)
+}
+
 // ExportDeviceLogs writes either raw device logs or a separate translated log file to dstPath.
 // When a backing raw source file exists on disk, it streams the complete file (never truncated to
 // the 20,000-line in-memory UI buffer) and strictly refuses overwriting the original source file.

@@ -1984,3 +1984,288 @@ export function bindProjectsEditEvents(app: OmniForgeApp, root: HTMLElement): vo
     else app.showNotice('已提交通用无损模块 ZIP 生成任务。');
   });
 }
+
+const DEFAULT_FORCE_ADB_PRESETS = [
+  {
+    id: 'coloros_15_16',
+    name: 'ColorOS 15/16（eng prop + 移除 lockstate）',
+    scope: 'worktree',
+    summary:
+      '写入核心 ADB 调试属性与 ro.build.type=eng，并自动删除 ro.secureboot.lockstate 防止改完自动退出 USB 调试。',
+    warning: '仅用于调试包！ro.adb.secure=0 会免授权允许任意主机连接 ADB；副作用：部分系统安全补丁日期可能显示异常。',
+    setProps: {
+      'ro.adb.secure': '0',
+      'ro.debuggable': '1',
+      'ro.build.type': 'eng',
+      'persist.sys.usb.config': 'mtp,adb',
+      'persist.sys.usb.configfs': '1',
+      'persist.service.adb.enable': '1',
+    },
+    deleteKeys: ['ro.secureboot.lockstate'],
+    needsCodename: false,
+  },
+  {
+    id: 'hyperos_2',
+    name: '澎湃 HyperOS 2.0/2.2（eng prop + 统一机型代号）',
+    scope: 'worktree',
+    summary:
+      '写入 ADB 调试与 eng 属性，同时统一各分区 ro.build.product / ro.product.device 为同一代号，防止 init 拦截启动 adbd。',
+    warning: '仅用于调试包！若不统一代号，澎湃 2.0/2.2 改 eng 可能被 init 拦截导致强开失效。',
+    setProps: {
+      'ro.adb.secure': '0',
+      'ro.debuggable': '1',
+      'ro.build.type': 'eng',
+      'persist.sys.usb.config': 'mtp,adb',
+      'persist.sys.usb.configfs': '1',
+    },
+    needsCodename: true,
+  },
+  {
+    id: 'generic_userdebug',
+    name: '通用 userdebug 模式（跨 ROM 调试）',
+    scope: 'worktree',
+    summary: '将各分区 build.type 设为 userdebug 并写入通用 ADB 调试四件套（不改为 eng，兼容性较好）。',
+    warning: '仅用于调试包，切勿将 ro.adb.secure=0 用于公开发布包。',
+    setProps: {
+      'ro.adb.secure': '0',
+      'ro.debuggable': '1',
+      'ro.build.type': 'userdebug',
+      'persist.sys.usb.config': 'mtp,adb',
+      'persist.sys.usb.configfs': '1',
+    },
+    needsCodename: false,
+  },
+  {
+    id: 'ramdisk_rescue',
+    name: 'Recovery / Boot Ramdisk 急救模式（prop.default）',
+    scope: 'ramdisk',
+    summary:
+      '最小改动原则：仅修改解包 ramdisk 中的 prop.default 追加核心 ADB 四件套，系统不开机时也可在 Recovery 连 ADB 救砖。',
+    warning: '加密 data 无法解密且 MTP 可能不可用，但可通过 ADB 拉日志与操作 /data/media。',
+    setProps: {
+      'ro.adb.secure': '0',
+      'ro.debuggable': '1',
+      'persist.sys.usb.config': 'mtp,adb',
+      'persist.sys.usb.configfs': '1',
+    },
+    needsCodename: false,
+  },
+];
+
+export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, outRoot: string): string {
+  const presets = app.forceADBPresets.length ? app.forceADBPresets : DEFAULT_FORCE_ADB_PRESETS;
+  const activeId = app.forceADBPresetId || 'coloros_15_16';
+  const spec = presets.find((p) => p.id === activeId) || presets[0];
+  const isRamdisk = spec.id === 'ramdisk_rescue';
+  const effectiveDir = app.forceADBWorkTree || recentWorkTree;
+  const res = app.forceADBResult;
+
+  return `
+    <div class="md3-card">
+      <div class="md3-card-header">
+        <div>
+          <h2 class="md3-card-title">强开 ADB 调试注入</h2>
+          <p class="md3-card-desc">ColorOS 15/16 · 澎湃 HyperOS 2.0/2.2 · 通用 userdebug · Recovery Ramdisk 急救</p>
+        </div>
+        <span class="of-risk-pill of-risk-high">仅限调试与救砖</span>
+      </div>
+
+      <div class="of-alert-error" style="margin-bottom:12px;">
+        <strong>安全警告：</strong><code>ro.adb.secure=0</code> 会免弹窗授权允许任意 USB 主机直接连入 ADB，<strong>严禁用于公开发布的日常包</strong>；调试排查完毕后请务必移除模块或还原属性。
+      </div>
+
+      <div class="of-bento-split of-bento-split-58">
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div class="md3-card-filled" style="display:flex; flex-direction:column; gap:10px;">
+            <label class="of-param-field">
+              <strong>强开策略预设</strong>
+              <select class="md3-input" data-forceadb-field="presetId" ${app.forceADBBusy ? 'disabled' : ''}>
+                ${presets.map((p) => `<option value="${esc(p.id)}" ${p.id === spec.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+              </select>
+            </label>
+            <p class="of-setting-sub" style="margin:0;">${esc(spec.summary)}</p>
+            <p class="of-setting-sub" style="margin:0; color:var(--of-warn);">⚠ ${esc(spec.warning)}</p>
+
+            ${
+              !isRamdisk
+                ? `<label style="display:flex; align-items:center; gap:7px; font-size:13px; cursor:pointer;">
+                    <input type="checkbox" data-forceadb-bool="exportAsModule" ${app.forceADBExportModule ? 'checked' : ''} />
+                    <span><strong>无损导出为 Magisk / KernelSU / APatch 模块 ZIP</strong>（推荐：通过 system.prop 生效，不破坏分区完整性）</span>
+                  </label>`
+                : `<label style="display:flex; align-items:center; gap:7px; font-size:13px; cursor:pointer;">
+                    <input type="checkbox" data-forceadb-bool="patchInitRc" ${app.forceADBPatchInitRc ? 'checked' : ''} />
+                    <span>若存在 <code>init.rc</code>，同时追加 USB configfs 触发段（仅当单独改 prop.default 无效时启用）</span>
+                  </label>`
+            }
+
+            ${
+              spec.needsCodename
+                ? `<label class="of-param-field">
+                    <strong>统一机型代号（澎湃 2.0/2.2 必填）</strong>
+                    <input type="text" class="md3-input md3-mono" data-forceadb-field="codename"
+                      placeholder="例如：houji / shennong / vermeer" value="${esc(app.forceADBCodename)}" />
+                  </label>`
+                : ''
+            }
+
+            ${
+              !isRamdisk && app.forceADBExportModule
+                ? `<label class="of-param-field">
+                    <strong>模块名称（可选）</strong>
+                    <input type="text" class="md3-input" data-forceadb-field="moduleName"
+                      placeholder="OmniForge 强开 ADB 调试模块" value="${esc(app.forceADBModuleName)}" />
+                  </label>
+                  <div class="of-setting-sub of-prop-path">输出目录：${esc(outRoot)}</div>`
+                : `<div style="display:flex; flex-direction:column; gap:6px;">
+                    <strong style="font-size:12.5px;">${isRamdisk ? '已解包 Boot / Recovery Ramdisk 目录（含 prop.default）' : '已解包系统分区工作树目录'}</strong>
+                    <div class="of-super-controls">
+                      ${!isRamdisk ? renderWorkTreeSelectHtml(app.partitionWorkTrees, effectiveDir, 'data-forceadb-wt-select', '选择已解包分区…', app.forceADBBusy) : ''}
+                      <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="forceadb-pick-dir" ${app.forceADBBusy ? 'disabled' : ''}>手动选目录</button>
+                    </div>
+                    <div class="of-setting-sub md3-mono of-prop-path">${esc(effectiveDir || '尚未选择目录')}</div>
+                  </div>`
+            }
+
+            <div class="of-super-controls" style="margin-top:4px;">
+              <button type="button" class="md3-btn md3-btn-filled" data-action="forceadb-apply" ${app.forceADBBusy ? 'disabled' : ''}>
+                ${app.forceADBBusy ? '正在执行…' : !isRamdisk && app.forceADBExportModule ? '生成无损强开 ADB 模块 ZIP' : isRamdisk ? '写入 Ramdisk prop.default' : '写入分区 .prop 文件'}
+              </button>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-nav="device_log">前往 ADB 设备分层体检</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div class="md3-card-filled">
+            <strong style="font-size:13px; display:block; margin-bottom:6px;">将要写入 / 删除的属性清单</strong>
+            <div class="of-super-partitions" style="max-height:240px; margin:0;">
+              <table class="of-table">
+                <thead><tr><th>操作</th><th>属性键</th><th>目标值</th></tr></thead>
+                <tbody>
+                  ${Object.entries(spec.setProps)
+                    .map(
+                      ([k, v]) =>
+                        `<tr><td><span class="of-diff-tag of-diff-tag-added">设置</span></td><td class="md3-mono" style="font-size:11.5px;">${esc(k)}</td><td class="md3-mono">${esc(v)}</td></tr>`,
+                    )
+                    .join('')}
+                  ${(spec.deleteKeys ?? [])
+                    .map(
+                      (k) =>
+                        `<tr><td><span class="of-diff-tag of-diff-tag-removed">删除</span></td><td class="md3-mono" style="font-size:11.5px;">${esc(k)}</td><td class="of-setting-sub">移除整行</td></tr>`,
+                    )
+                    .join('')}
+                  ${
+                    spec.needsCodename && app.forceADBCodename.trim()
+                      ? `<tr><td><span class="of-diff-tag of-diff-tag-modified">统一</span></td><td class="md3-mono" style="font-size:11.5px;">ro.build.product / ro.product.*.device</td><td class="md3-mono">${esc(app.forceADBCodename.trim())}</td></tr>`
+                      : ''
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          ${
+            res
+              ? `<div class="md3-card-filled">
+                  <strong style="font-size:13px;">最近执行结果</strong>
+                  <p style="margin:6px 0 4px; font-size:12.5px;">${esc(res.summary)}</p>
+                  ${
+                    res.outputZipPath
+                      ? `<div class="of-setting-sub md3-mono of-prop-path" style="margin-bottom:6px;">模块路径：${esc(res.outputZipPath)}</div>
+                         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(res.outputZipPath.replace(/[\\/][^\\/]+$/, ''))}">打开输出目录</button>`
+                      : ''
+                  }
+                  ${
+                    res.modifiedFiles?.length
+                      ? `<div class="of-setting-sub" style="margin-top:4px;">改动文件：${res.modifiedFiles.map((f) => `<code>${esc(f)}</code>`).join(' · ')}</div>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>`;
+}
+
+export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
+  root.querySelectorAll<HTMLSelectElement | HTMLInputElement>('[data-forceadb-field]').forEach((el) => {
+    const handler = () => {
+      const f = el.dataset.forceadbField;
+      if (f === 'presetId') {
+        app.forceADBPresetId = el.value;
+        app.render();
+      } else if (f === 'codename') {
+        app.forceADBCodename = el.value;
+      } else if (f === 'moduleName') {
+        app.forceADBModuleName = el.value;
+      }
+    };
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', handler);
+  });
+
+  root.querySelectorAll<HTMLInputElement>('[data-forceadb-bool]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const f = cb.dataset.forceadbBool;
+      if (f === 'exportAsModule') app.forceADBExportModule = cb.checked;
+      else if (f === 'patchInitRc') app.forceADBPatchInitRc = cb.checked;
+      app.render();
+    });
+  });
+
+  root.querySelector<HTMLSelectElement>('[data-forceadb-wt-select]')?.addEventListener('change', (ev) => {
+    app.forceADBWorkTree = (ev.currentTarget as HTMLSelectElement).value;
+    app.render();
+  });
+
+  root.querySelector('[data-action="forceadb-pick-dir"]')?.addEventListener('click', async () => {
+    const picked = await Backend.pickDirectoryDialog(
+      app.forceADBPresetId === 'ramdisk_rescue' ? '选择已解包 Ramdisk 目录' : '选择已解包分区目录',
+      app.forceADBWorkTree || app.unpackOutputRoot || '',
+    );
+    if (picked.error) return app.showError(picked.error);
+    if (picked.data) {
+      app.forceADBWorkTree = picked.data;
+      app.render();
+    }
+  });
+
+  root.querySelector('[data-action="forceadb-apply"]')?.addEventListener('click', async () => {
+    if (app.forceADBBusy) return;
+    const isRamdisk = app.forceADBPresetId === 'ramdisk_rescue';
+    const exportMod = !isRamdisk && app.forceADBExportModule;
+    const workTree = app.forceADBWorkTree || app.getActiveEditWorkTree();
+    if (!exportMod && !workTree) {
+      app.showNotice(
+        isRamdisk
+          ? '请先选择解包后的 Boot/Recovery Ramdisk 目录。'
+          : '请先选择目标已解包分区目录，或勾选无损导出模块 ZIP。',
+      );
+      return;
+    }
+    if (app.forceADBPresetId === 'hyperos_2' && !app.forceADBCodename.trim()) {
+      app.showNotice('澎湃 HyperOS 2.0/2.2 预设需要填写统一的机型代号（如 houji / vermeer），否则可能被 init 拦截。');
+      return;
+    }
+    app.forceADBBusy = true;
+    app.render();
+    try {
+      const outRoot = app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '';
+      const res = await Backend.applyForceADB({
+        presetId: app.forceADBPresetId,
+        workTreeDir: exportMod ? '' : workTree,
+        outputDir: exportMod ? outRoot : '',
+        deviceCodename: app.forceADBCodename.trim(),
+        exportAsModule: exportMod,
+        patchInitRc: isRamdisk && app.forceADBPatchInitRc,
+        moduleName: app.forceADBModuleName.trim(),
+      });
+      if (res.error) return app.showError(res.error);
+      app.forceADBResult = res.data ?? null;
+      app.showNotice(res.data?.summary || '强开 ADB 操作完成');
+    } finally {
+      app.forceADBBusy = false;
+      app.render();
+    }
+  });
+}

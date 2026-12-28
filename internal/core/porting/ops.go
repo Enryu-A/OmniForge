@@ -120,11 +120,21 @@ func ValidateBoardBeforeRun(b Board) []ValidationIssue {
 		case CardModifySELinux:
 			permissive, _ := c.Config["permissive"].(bool)
 			policyPath := strings.TrimSpace(stringFromMap(c.Config, "policyPatchPath"))
+			inlineRules := strings.TrimSpace(stringFromMap(c.Config, "inlineRules"))
 			if strings.TrimSpace(stringFromMap(c.Config, "targetRoot")) == "" && !hasValidInputDir {
 				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "缺少目标已解包工作树目录"})
 			}
-			if !permissive && policyPath == "" {
-				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "未开启 Permissive 且未指定策略补丁文件"})
+			if !permissive && policyPath == "" && inlineRules == "" {
+				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "未开启 Permissive 且未指定策略补丁文件或内联 .te 规则"})
+			}
+		case CardModifyForceADB:
+			preset := strings.TrimSpace(stringFromMap(c.Config, "presetId"))
+			exportMod, _ := c.Config["exportAsModule"].(bool)
+			wt := strings.TrimSpace(stringFromMap(c.Config, "workTree"))
+			if preset == "" {
+				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "请选择强开 ADB 预设模式"})
+			} else if !exportMod && wt == "" && !hasValidInputDir {
+				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "未指定目标工作树 / ramdisk 目录"})
 			}
 		case CardModifyDebloat:
 			wt := strings.TrimSpace(stringFromMap(c.Config, "workTree"))
@@ -1071,10 +1081,21 @@ func ExportRecoveryZip(imagePaths []string, desiredZipPath, boardName string) (s
 	return outPath, nil
 }
 
+// FastbootExportOptions controls additional safety scripts generated alongside flash_all.bat/.sh.
+type FastbootExportOptions struct {
+	InactiveSlotSafe bool `json:"inactiveSlotSafe"`
+}
+
 // ExportFastbootFolder creates a fastboot-flashable directory containing images/ + flash_all.bat + flash_all.sh.
 // Both scripts flash the current active slot by default and accept optional slot arguments (a / b / all),
 // while keeping super partition un-suffixed.
 func ExportFastbootFolder(imagePaths []string, desiredDir, boardName string) (string, error) {
+	return ExportFastbootFolderWithOptions(imagePaths, desiredDir, boardName, FastbootExportOptions{})
+}
+
+// ExportFastbootFolderWithOptions exports a fastboot folder and optionally generates A/B inactive-slot
+// safe-flashing scripts (flash_inactive_slot.bat/.sh) plus rollback templates (rollback_original.bat/.sh).
+func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName string, opts FastbootExportOptions) (string, error) {
 	if len(imagePaths) == 0 {
 		return "", apperr.New(apperr.CodeInvalidPath, "导出线刷包至少需要一个分区镜像。", "")
 	}
@@ -1160,13 +1181,21 @@ func ExportFastbootFolder(imagePaths []string, desiredDir, boardName string) (st
 	fmt.Fprintf(&sh, "echo %s\n", shellSingleQuote("OmniForge Porting Fastboot Package: "+strings.TrimSpace(boardName)))
 	sh.WriteString("echo \"Target slot: $SLOT_MODE\"\n")
 
+	type partImg struct {
+		part string
+		base string
+	}
+	entries := make([]partImg, 0, len(imagePaths))
+	hasSuper := false
 	for _, img := range imagePaths {
 		base := filepath.Base(img)
 		part := normalizePartName(base)
 		if err := copyFileSimple(img, filepath.Join(imgDir, base)); err != nil {
 			return "", err
 		}
+		entries = append(entries, partImg{part: part, base: base})
 		if part == "super" {
+			hasSuper = true
 			fmt.Fprintf(&bat, "fastboot flash super \"%%~dp0images\\%s\" || exit /b 1\r\n", base)
 		} else {
 			fmt.Fprintf(&bat, "fastboot %%SLOT_FLAG%%flash %s%%SLOT_SUFFIX%% \"%%~dp0images\\%s\" || exit /b 1\r\n", part, base)
@@ -1183,6 +1212,127 @@ func ExportFastbootFolder(imagePaths []string, desiredDir, boardName string) (st
 	if err := os.WriteFile(filepath.Join(outDir, "flash_all.sh"), []byte(sh.String()), 0o755); err != nil {
 		return "", err
 	}
+
+	if opts.InactiveSlotSafe {
+		var inBat, inSh, rbBat, rbSh strings.Builder
+
+		inBat.WriteString("@echo off\r\n")
+		inBat.WriteString("setlocal EnableDelayedExpansion\r\n")
+		fmt.Fprintf(&inBat, "rem OmniForge A/B Inactive-Slot Safe Flasher: %s\r\n", safeBatBoard)
+		inBat.WriteString("rem Detects current active slot and flashes ONLY the opposite slot so your working slot remains intact.\r\n")
+		if hasSuper {
+			inBat.WriteString("echo [WARNING] super.img is shared between A and B slots! Back up original super before flashing.\r\n")
+		}
+		inBat.WriteString("set \"CUR_SLOT=\"\r\n")
+		inBat.WriteString("for /f \"tokens=2 delims=: \" %%A in ('fastboot getvar current-slot 2^>^&1 ^| findstr /I \"current-slot\"') do set \"CUR_SLOT=%%A\"\r\n")
+		inBat.WriteString("set \"CUR_SLOT=%CUR_SLOT:_=%\"\r\n")
+		inBat.WriteString("if /I \"%CUR_SLOT%\"==\"a\" (\r\n")
+		inBat.WriteString("  set \"TARGET_SLOT=b\"\r\n")
+		inBat.WriteString(") else if /I \"%CUR_SLOT%\"==\"b\" (\r\n")
+		inBat.WriteString("  set \"TARGET_SLOT=a\"\r\n")
+		inBat.WriteString(") else (\r\n")
+		inBat.WriteString("  echo [ERROR] Unable to detect A/B current-slot via fastboot ^(got: %CUR_SLOT%^). Aborted safely.\r\n")
+		inBat.WriteString("  exit /b 1\r\n")
+		inBat.WriteString(")\r\n")
+		inBat.WriteString("echo Current active slot: _%CUR_SLOT%  ^|  Safe target (inactive) slot: _%TARGET_SLOT%\r\n")
+		for _, e := range entries {
+			if e.part == "super" {
+				fmt.Fprintf(&inBat, "fastboot flash super \"%%~dp0images\\%s\" || exit /b 1\r\n", e.base)
+			} else {
+				fmt.Fprintf(&inBat, "fastboot flash %s_%%TARGET_SLOT%% \"%%~dp0images\\%s\" || exit /b 1\r\n", e.part, e.base)
+			}
+		}
+		inBat.WriteString("fastboot set_active %TARGET_SLOT% || exit /b 1\r\n")
+		inBat.WriteString("echo Done! If boot fails, enter fastboot and run: fastboot set_active %CUR_SLOT%\r\n")
+		inBat.WriteString("fastboot reboot\r\n")
+		inBat.WriteString("endlocal\r\n")
+
+		inSh.WriteString("#!/usr/bin/env sh\n")
+		fmt.Fprintf(&inSh, "# OmniForge A/B Inactive-Slot Safe Flasher: %s\n", strings.ReplaceAll(boardName, "\n", " "))
+		inSh.WriteString("SCRIPT_DIR=\"$(dirname \"$0\")\"\n")
+		if hasSuper {
+			inSh.WriteString("echo \"[WARNING] super.img is shared across slots A/B! Back up original super before flashing.\"\n")
+		}
+		inSh.WriteString("CUR_SLOT=\"$(fastboot getvar current-slot 2>&1 | awk -F': ' '/current-slot/{print $2}' | tr -d '\\r\\n _')\"\n")
+		inSh.WriteString("case \"$CUR_SLOT\" in\n")
+		inSh.WriteString("  a|A) TARGET_SLOT=\"b\"; CUR_SLOT=\"a\" ;;\n")
+		inSh.WriteString("  b|B) TARGET_SLOT=\"a\"; CUR_SLOT=\"b\" ;;\n")
+		inSh.WriteString("  *)\n")
+		inSh.WriteString("    echo \"[ERROR] Unable to detect A/B current-slot (got: '$CUR_SLOT'). Aborted safely.\" >&2\n")
+		inSh.WriteString("    exit 1\n")
+		inSh.WriteString("    ;;\n")
+		inSh.WriteString("esac\n")
+		inSh.WriteString("echo \"Current active slot: _${CUR_SLOT} | Safe target (inactive) slot: _${TARGET_SLOT}\"\n")
+		for _, e := range entries {
+			if e.part == "super" {
+				fmt.Fprintf(&inSh, "fastboot flash super \"$SCRIPT_DIR/images/%s\" || exit 1\n", e.base)
+			} else {
+				fmt.Fprintf(&inSh, "fastboot flash %s_${TARGET_SLOT} \"$SCRIPT_DIR/images/%s\" || exit 1\n", e.part, e.base)
+			}
+		}
+		inSh.WriteString("fastboot set_active \"$TARGET_SLOT\" || exit 1\n")
+		inSh.WriteString("echo \"Done! If boot fails, enter fastboot and run: fastboot set_active ${CUR_SLOT}\"\n")
+		inSh.WriteString("fastboot reboot\n")
+
+		rbBat.WriteString("@echo off\r\n")
+		rbBat.WriteString("setlocal\r\n")
+		fmt.Fprintf(&rbBat, "rem OmniForge Rollback Script: %s\r\n", safeBatBoard)
+		rbBat.WriteString("rem Usage:\r\n")
+		rbBat.WriteString("rem   1) Slot rollback only: rollback_original.bat a   (or b)\r\n")
+		rbBat.WriteString("rem   2) Image rollback: put your stock backup .img files into backup_images\\ then run rollback_original.bat\r\n\r\n")
+		rbBat.WriteString("set \"SWITCH_SLOT=%~1\"\r\n")
+		rbBat.WriteString("if /I \"%SWITCH_SLOT%\"==\"a\" (\r\n")
+		rbBat.WriteString("  fastboot set_active a || exit /b 1\r\n")
+		rbBat.WriteString("  fastboot reboot\r\n")
+		rbBat.WriteString("  exit /b 0\r\n")
+		rbBat.WriteString(")\r\n")
+		rbBat.WriteString("if /I \"%SWITCH_SLOT%\"==\"b\" (\r\n")
+		rbBat.WriteString("  fastboot set_active b || exit /b 1\r\n")
+		rbBat.WriteString("  fastboot reboot\r\n")
+		rbBat.WriteString("  exit /b 0\r\n")
+		rbBat.WriteString(")\r\n")
+		rbBat.WriteString("if not exist \"%~dp0backup_images\\\" (\r\n")
+		rbBat.WriteString("  echo [ERROR] backup_images\\ folder not found. Place stock backup .img files there or pass slot a/b.\r\n")
+		rbBat.WriteString("  exit /b 1\r\n")
+		rbBat.WriteString(")\r\n")
+		for _, e := range entries {
+			fmt.Fprintf(&rbBat, "if exist \"%%~dp0backup_images\\%s\" fastboot flash %s \"%%~dp0backup_images\\%s\" || exit /b 1\r\n", e.base, e.part, e.base)
+		}
+		rbBat.WriteString("fastboot reboot\r\n")
+		rbBat.WriteString("endlocal\r\n")
+
+		rbSh.WriteString("#!/usr/bin/env sh\n")
+		fmt.Fprintf(&rbSh, "# OmniForge Rollback Script: %s\n", strings.ReplaceAll(boardName, "\n", " "))
+		rbSh.WriteString("SCRIPT_DIR=\"$(dirname \"$0\")\"\n")
+		rbSh.WriteString("if [ \"$1\" = \"a\" ] || [ \"$1\" = \"b\" ]; then\n")
+		rbSh.WriteString("  fastboot set_active \"$1\" || exit 1\n")
+		rbSh.WriteString("  fastboot reboot\n")
+		rbSh.WriteString("  exit 0\n")
+		rbSh.WriteString("fi\n")
+		rbSh.WriteString("if [ ! -d \"$SCRIPT_DIR/backup_images\" ]; then\n")
+		rbSh.WriteString("  echo \"[ERROR] backup_images/ folder not found. Place stock backup .img files there or pass slot a/b.\" >&2\n")
+		rbSh.WriteString("  exit 1\n")
+		rbSh.WriteString("fi\n")
+		for _, e := range entries {
+			fmt.Fprintf(&rbSh, "if [ -f \"$SCRIPT_DIR/backup_images/%s\" ]; then fastboot flash %s \"$SCRIPT_DIR/backup_images/%s\" || exit 1; fi\n", e.base, e.part, e.base)
+		}
+		rbSh.WriteString("fastboot reboot\n")
+
+		if err := os.WriteFile(filepath.Join(outDir, "flash_inactive_slot.bat"), []byte(inBat.String()), 0o644); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "flash_inactive_slot.sh"), []byte(inSh.String()), 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "rollback_original.bat"), []byte(rbBat.String()), 0o644); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "rollback_original.sh"), []byte(rbSh.String()), 0o755); err != nil {
+			return "", err
+		}
+		_ = os.MkdirAll(filepath.Join(outDir, "backup_images"), 0o755)
+	}
+
 	return outDir, nil
 }
 

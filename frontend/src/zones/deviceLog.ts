@@ -571,6 +571,7 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
           ${app.devDevices.map((d) => `<option value="${esc(d.serial)}" ${app.devSelectedSerial === d.serial ? 'selected' : ''}>${esc(d.serial)} [${esc(d.state)}] ${esc(d.model || d.device || '')}</option>`).join('')}
         </select>
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-read-info" ${app.devSelectedSerial ? '' : 'disabled'}>读取设备全景概览</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-forceadb-diagnose" ${app.devSelectedSerial && !app.devForceADBDiagBusy ? '' : 'disabled'}>${app.devForceADBDiagBusy ? '体检中…' : '强开 ADB 分层体检'}</button>
         <input type="text" class="md3-input md3-mono" style="width:min(100%, 170px); max-width:100%;" data-dev-field="wirelessAddr" placeholder="无线 IP:端口" value="${esc(app.devWirelessAddr)}" />
         <input type="text" class="md3-input md3-mono" style="width:110px;" data-dev-field="wirelessCode" placeholder="配对码(选填)" value="${esc(app.devWirelessCode)}" />
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-pair" ${app.devWirelessAddr && app.devWirelessCode ? '' : 'disabled'}>无线配对</button>
@@ -579,12 +580,40 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
 
       ${info ? renderDeviceOverviewPanel(app, info) : `<p class="of-setting-sub" style="margin-top:8px;">连接设备后点击「刷新设备」或「读取设备全景概览」。</p>`}
 
+      ${
+        app.devForceADBDiag
+          ? `<div class="md3-card-filled" style="margin-top:10px; padding:10px 14px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>
+                  <strong>强开 ADB 双层体检（Prop 层 vs USB Gadget 层）</strong>
+                  <span class="of-risk-pill ${app.devForceADBDiag.status === 'ok' ? 'of-risk-low' : 'of-risk-high'}" style="margin-left:6px;">
+                    ${app.devForceADBDiag.status === 'ok' ? '正常' : app.devForceADBDiag.status === 'prop_blocked' ? 'Prop / adbd 层阻塞' : app.devForceADBDiag.status === 'gadget_blocked' ? 'USB Gadget 层阻塞' : '未读取'}
+                  </span>
+                </div>
+                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-forceadb-clear">关闭</button>
+              </div>
+              <p style="margin:6px 0 4px; font-size:12.5px;">${esc(app.devForceADBDiag.summary)}</p>
+              ${
+                app.devForceADBDiag.findings?.length
+                  ? `<ul style="margin:4px 0 6px; padding-left:18px; font-size:12px;">${app.devForceADBDiag.findings.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>`
+                  : ''
+              }
+              ${
+                app.devForceADBDiag.suggestions?.length
+                  ? `<div class="of-setting-sub" style="font-size:12px;"><strong>排查建议：</strong>${app.devForceADBDiag.suggestions.map((s) => esc(s)).join('；')}</div>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
       <div class="of-super-controls" style="margin-top:12px; padding-top:12px; border-top:1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);">
         <input type="text" class="md3-input md3-mono" style="width:min(100%, 200px); max-width:100%;" data-dev-field="filterSpec" placeholder="可选 logcat 过滤 (如 *:W)" value="${esc(app.devFilterSpec)}" />
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-start-capture" ${app.devSelectedSerial ? '' : 'disabled'} style="${st.capturing ? 'display:none;' : ''}">开始实时抓取</button>
         <button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-action="dev-stop-capture" style="${st.capturing ? '' : 'display:none;'}">停止抓取</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-load-replay">打开日志回放 (.log)</button>
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-analyze" ${st.totalLines > 0 ? '' : 'disabled'}>运行崩溃与开机分析</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-extract-selinux" ${st.totalLines > 0 ? '' : 'disabled'}>提取 SELinux 策略 (.te)</button>
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-retranslate" ${st.totalLines > 0 ? '' : 'disabled'}>重译当前日志</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-export-raw" ${st.totalLines > 0 || st.sourceFile ? '' : 'disabled'}>导出原始日志</button>
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-export-translated" ${st.totalLines > 0 || st.sourceFile ? '' : 'disabled'}>导出中文翻译版</button>
@@ -635,6 +664,26 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
               : '<p class="of-setting-sub" style="margin-top:4px;">未检出 FATAL / panic / bootloop / avc denied 异常。</p>'
           }
           ${
+            analysis.portingDiagnostics?.length
+              ? `<div style="margin-top:10px; display:flex; flex-direction:column; gap:6px;">
+                  <strong style="font-size:12.5px;">高频移植 / 卡米自动排错诊断（命中 ${analysis.portingDiagnostics.length} 类）</strong>
+                  ${analysis.portingDiagnostics
+                    .map(
+                      (d) => `
+                    <div class="of-diag-hint of-diag-hint-${esc(d.severity)}">
+                      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                        <strong>${esc(d.title)}</strong>
+                        <span class="of-badge of-badge-global">命中 ${d.hits} 次</span>
+                      </div>
+                      <div style="font-size:12px; margin-top:3px;">${esc(d.suggestion)}</div>
+                      ${d.sampleLine ? `<div class="of-setting-sub md3-mono" style="font-size:11px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(d.sampleLine)}</div>` : ''}
+                    </div>`,
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+          ${
             analysis.bootFailureSegments.length
               ? `
             <div style="margin-top:8px;">
@@ -654,6 +703,25 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
         </div>`
           : ''
       }
+
+      ${(() => {
+        const se = app.devSELinuxExtract || analysis?.selinuxExtract;
+        if (!se || !se.uniqueRules) return '';
+        return `
+          <div class="md3-card-filled" style="margin-top:10px; padding:10px 14px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <div>
+                <strong>SELinux avc: denied 策略自动提取</strong>
+                <span class="of-badge of-badge-scheme" style="margin-left:6px;">拦截 ${se.totalDenials} 条 → 合并去重 ${se.uniqueRules} 条 allow 规则</span>
+              </div>
+              <div class="of-super-controls">
+                <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-send-selinux-porting">发送到移植看板 SELinux 卡</button>
+                <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-export-selinux">导出 .te 策略文件</button>
+              </div>
+            </div>
+            <textarea class="md3-input md3-mono" style="width:100%; height:130px; padding:8px; margin-top:8px; font-size:11.5px;" readonly>${esc(se.policyText)}</textarea>
+          </div>`;
+      })()}
     </div>
 
     ${renderADBPackageAuditCard(app)}
@@ -1072,7 +1140,87 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     const res = await Backend.analyzeCurrentDeviceLogs();
     if (res.error) return app.showError(res.error);
     app.devAnalysis = res.data ?? null;
+    if (res.data?.selinuxExtract?.uniqueRules) {
+      app.devSELinuxExtract = res.data.selinuxExtract;
+    }
     app.render();
+  });
+  root.querySelector('[data-action="dev-forceadb-diagnose"]')?.addEventListener('click', async () => {
+    if (!app.devSelectedSerial || app.devForceADBDiagBusy) return;
+    app.devForceADBDiagBusy = true;
+    app.render();
+    try {
+      const res = await Backend.diagnoseDeviceForceADB(
+        app.devBackend,
+        app.devADBPath,
+        app.devServerAddr,
+        app.devSelectedSerial,
+      );
+      if (res.error) return app.showError(res.error);
+      app.devForceADBDiag = res.data ?? null;
+      app.showNotice(res.data?.summary || '强开 ADB 分层体检完成');
+    } finally {
+      app.devForceADBDiagBusy = false;
+      app.render();
+    }
+  });
+  root.querySelector('[data-action="dev-forceadb-clear"]')?.addEventListener('click', () => {
+    app.devForceADBDiag = null;
+    app.render();
+  });
+  root.querySelector('[data-action="dev-extract-selinux"]')?.addEventListener('click', async () => {
+    const res = await Backend.extractSELinuxRulesFromDeviceLogs();
+    if (res.error) return app.showError(res.error);
+    app.devSELinuxExtract = res.data ?? null;
+    if (!res.data?.uniqueRules) {
+      app.showNotice('当前日志中未发现可解析的 avc: denied 拦截记录。');
+    } else {
+      app.showNotice(
+        `已提取并合并 ${res.data.uniqueRules} 条 SELinux allow 规则（共 ${res.data.totalDenials} 次拦截）。`,
+      );
+    }
+    app.render();
+  });
+  root.querySelector('[data-action="dev-export-selinux"]')?.addEventListener('click', async () => {
+    const res = await Backend.exportSELinuxRulesDialog();
+    if (res.error) return app.showError(res.error);
+    if (res.data) app.showNotice(`SELinux .te 策略已导出至：${res.data}`);
+  });
+  root.querySelector('[data-action="dev-send-selinux-porting"]')?.addEventListener('click', async () => {
+    const se = app.devSELinuxExtract || app.devAnalysis?.selinuxExtract;
+    if (!se?.policyText) return;
+    await app.ensurePortingLoaded();
+    const board = app.getActivePortingBoard();
+    if (!board) {
+      app.showNotice('请先在「移植看板」中创建一个看板，再发送 SELinux 策略。');
+      app.switchZone('porting');
+      return;
+    }
+    app.mutateActivePortingBoard((b) => {
+      let seCard = b.cards.find((c) => c.type === 'modify_selinux');
+      if (!seCard) {
+        seCard = {
+          id: `card-${Date.now().toString(36)}`,
+          type: 'modify_selinux',
+          column: 'modify',
+          title: 'SELinux 处理',
+          status: 'configured',
+          enabled: true,
+          config: {},
+        };
+        b.cards.push(seCard);
+      }
+      const prev = String(seCard.config.inlineRules || '').trim();
+      seCard.config = {
+        ...seCard.config,
+        inlineRules: prev ? `${prev}\n\n${se.policyText}` : se.policyText,
+      };
+      seCard.status = 'configured';
+      seCard.subtitle = `已导入 ${se.uniqueRules} 条 AVC allow 策略`;
+      app.portingSelectedCardId = seCard.id;
+    });
+    app.switchZone('porting');
+    app.showNotice(`已将 ${se.uniqueRules} 条 SELinux 规则发送至移植看板「SELinux 处理」卡片。`);
   });
   root.querySelector('[data-action="dev-retranslate"]')?.addEventListener('click', async () => {
     await syncRetranslateCurrentLogs(app, false);

@@ -36,6 +36,11 @@ import type {
   FastbootProject,
   FastbootProjectBaseline,
   FastbootProjectSummary,
+  FileContentDiff,
+  ForceADBApplyRequest,
+  ForceADBApplyResult,
+  ForceADBLayerDiagnosis,
+  ForceADBPresetSpec,
   FstabFileInfo,
   FstabPatchOptions,
   FstabPatchResult,
@@ -84,6 +89,7 @@ import type {
   SchemeMatchResult,
   SchemeRunRequest,
   SdatToImgRequest,
+  SELinuxPolicyExtract,
   SemanticReplaceResult,
   StagedUpdate,
   SuperReplacementItem,
@@ -188,6 +194,22 @@ interface WailsServiceBinding {
   ExportFirmwareHashes(dir: string): Promise<ApiResponse<string>>;
   BrowsePartition(source: string, dir: string, leaf: string, page: number): Promise<ApiResponse<string>>;
   CompareFirmware(mode: string, left: string, right: string): Promise<ApiResponse<string>>;
+  InspectCompareFileDiff(
+    mode: string,
+    left: string,
+    right: string,
+    relPath: string,
+  ): Promise<ApiResponse<FileContentDiff>>;
+  ListForceADBPresets(): Promise<ApiResponse<ForceADBPresetSpec[]>>;
+  ApplyForceADB(req: ForceADBApplyRequest): Promise<ApiResponse<ForceADBApplyResult>>;
+  DiagnoseDeviceForceADB(
+    backend: string,
+    adbPath: string,
+    serverAddr: string,
+    serial: string,
+  ): Promise<ApiResponse<ForceADBLayerDiagnosis>>;
+  ExtractSELinuxRulesFromDeviceLogs(): Promise<ApiResponse<SELinuxPolicyExtract>>;
+  ExportSELinuxRulesDialog(): Promise<ApiResponse<string>>;
   PreviewFastboot(source: string): Promise<ApiResponse<string>>;
   InspectPartitionAVB(source: string): Promise<ApiResponse<string>>;
   InspectVBMetaForSigning(source: string): Promise<ApiResponse<string>>;
@@ -934,6 +956,14 @@ export const Backend = {
   getDeviceLogStatus: () => getService().GetDeviceLogStatus(),
   loadDeviceLogFileDialog: () => getService().LoadDeviceLogFileDialog(),
   analyzeCurrentDeviceLogs: () => getService().AnalyzeCurrentDeviceLogs(),
+  extractSELinuxRulesFromDeviceLogs: () => getService().ExtractSELinuxRulesFromDeviceLogs(),
+  exportSELinuxRulesDialog: () => getService().ExportSELinuxRulesDialog(),
+  inspectCompareFileDiff: (mode: string, left: string, right: string, relPath: string) =>
+    getService().InspectCompareFileDiff(mode, left, right, relPath),
+  listForceADBPresets: () => getService().ListForceADBPresets(),
+  applyForceADB: (req: ForceADBApplyRequest) => getService().ApplyForceADB(req),
+  diagnoseDeviceForceADB: (backend: string, adbPath: string, serverAddr: string, serial: string) =>
+    getService().DiagnoseDeviceForceADB(backend, adbPath, serverAddr, serial),
   exportDeviceLogsDialog: (translated: boolean) => getService().ExportDeviceLogsDialog(translated),
   exportFilteredDeviceLogsDialog: (filter: LogFilter) => getService().ExportFilteredDeviceLogsDialog(filter),
   openDeviceLogDirectory: () => getService().OpenDeviceLogDirectory(),

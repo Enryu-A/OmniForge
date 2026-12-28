@@ -28,7 +28,7 @@ func (r Report) WriteReports(ctx context.Context, jsonOut, markdownOut io.Writer
 	} else {
 		fmt.Fprintln(m, "\n按相对路径和文件内容对比。原生链接按目标路径对比，Cygwin 链接文件按原始字节对比。")
 	}
-	fmt.Fprintln(m, "\n| 路径 | 结果 | 基准 | 对照 |\n| --- | --- | --- | --- |")
+	fmt.Fprintln(m, "\n| 路径 | 类别 | 结果 | 变化摘要 | 基准 | 对照 |\n| --- | --- | --- | --- | --- | --- |")
 	labels := map[string]string{"added": "新增", "removed": "删除", "modified": "修改", "same": "相同"}
 	for i, row := range r.Entries {
 		if err := ctx.Err(); err != nil {
@@ -40,8 +40,17 @@ func (r Report) WriteReports(ctx context.Context, jsonOut, markdownOut io.Writer
 		if err := enc.Encode(row); err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(m, "| %s | %s | %s | %s |\n", cell(row.Path), labels[row.Status], describe(row.Before), describe(row.After)); err != nil {
+		if _, err := fmt.Fprintf(m, "| %s | %s | %s | %s | %s | %s |\n", cell(row.Path), cell(row.Category), labels[row.Status], cell(row.DiffHint), describe(row.Before), describe(row.After)); err != nil {
 			return err
+		}
+	}
+	if len(r.PropSummaries) > 0 {
+		fmt.Fprintln(m, "\n## Prop 属性变更明细")
+		for _, pf := range r.PropSummaries {
+			fmt.Fprintf(m, "\n### %s\n\n| 键 | 变化 | 基准值 | 对照值 |\n| --- | --- | --- | --- |\n", cell(pf.Path))
+			for _, pc := range pf.Changes {
+				_, _ = fmt.Fprintf(m, "| %s | %s | %s | %s |\n", cell(pc.Key), labels[pc.Status], cell(pc.Before), cell(pc.After))
+			}
 		}
 	}
 	j.WriteString("]}\n")

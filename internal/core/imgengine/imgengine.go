@@ -40,26 +40,29 @@ import (
 )
 
 const (
-	erofsSuperMagic uint32 = 0xE0F5E1E2
-	ext4SuperMagic  uint16 = 0xEF53
-	superblockOff   int64  = 1024
+	erofsSuperMagic      uint32 = 0xE0F5E1E2
+	ext4SuperMagic       uint16 = 0xEF53
+	ext4RoCompatShared   uint32 = 0x4000 // AOSP EXT4_FEATURE_RO_COMPAT_SHARED_BLOCKS
+	superblockOff        int64  = 1024
 )
 
 // ImageSummary describes the detected container and filesystem properties of a partition .img file.
 type ImageSummary struct {
-	Path            string `json:"path"`
-	FileName        string `json:"fileName"`
-	FileBytes       int64  `json:"fileBytes"`
-	LogicalBytes    int64  `json:"logicalBytes"`
-	IsSparse        bool   `json:"isSparse"`
-	SparseBlockSize uint32 `json:"sparseBlockSize,omitempty"`
-	Filesystem      string `json:"filesystem"` // "erofs" | "ext4" | "unknown"
-	BlockSize       uint32 `json:"blockSize"`
-	UUID            string `json:"uuid"`
-	VolumeLabel     string `json:"volumeLabel"`
-	BuildTimestamp  int64  `json:"buildTimestamp"`
-	IsCompressed    bool   `json:"isCompressed"`
-	TotalBlocks     uint64 `json:"totalBlocks"`
+	Path            string   `json:"path"`
+	FileName        string   `json:"fileName"`
+	FileBytes       int64    `json:"fileBytes"`
+	LogicalBytes    int64    `json:"logicalBytes"`
+	IsSparse        bool     `json:"isSparse"`
+	SparseBlockSize uint32   `json:"sparseBlockSize,omitempty"`
+	Filesystem      string   `json:"filesystem"` // "erofs" | "ext4" | "unknown"
+	BlockSize       uint32   `json:"blockSize"`
+	UUID            string   `json:"uuid"`
+	VolumeLabel     string   `json:"volumeLabel"`
+	BuildTimestamp  int64    `json:"buildTimestamp"`
+	IsCompressed    bool     `json:"isCompressed"`
+	HasSharedBlocks bool     `json:"hasSharedBlocks,omitempty"`
+	TotalBlocks     uint64   `json:"totalBlocks"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // UnpackRequest specifies inputs and output locations for unpacking a single partition image.
@@ -216,6 +219,9 @@ func parseSuperblockBytes(sb []byte, sum *ImageSummary) {
 			comprMask := binary.LittleEndian.Uint16(sb[84:86])
 			sum.IsCompressed = comprMask != 0 || binary.LittleEndian.Uint32(sb[80:84])&1 != 0
 		}
+		if !sum.IsCompressed {
+			sum.Warnings = append(sum.Warnings, "EROFS 镜像未启用压缩：回打包 EROFS 时建议显式指定 lz4hc 压缩算法，避免部分机型开机卡 Logo。")
+		}
 		return
 	}
 
@@ -233,6 +239,10 @@ func parseSuperblockBytes(sb []byte, sum *ImageSummary) {
 			blocksLo |= uint64(binary.LittleEndian.Uint32(sb[0x150:0x154])) << 32
 		}
 		sum.TotalBlocks = blocksLo
+		if len(sb) >= 104 && binary.LittleEndian.Uint32(sb[100:104])&ext4RoCompatShared != 0 {
+			sum.HasSharedBlocks = true
+			sum.Warnings = append(sum.Warnings, "检测到 ext4 shared_blocks 共享块特性（0x4000）：直接原地修改易触发 fs_mgr 拒挂卡 Logo；通过 OmniForge 解包后重打会生成全新展开的非共享块 ext4 镜像。")
+		}
 		mkfsTime := int64(binary.LittleEndian.Uint32(sb[264:268]))
 		if mkfsTime == 0 {
 			mkfsTime = int64(binary.LittleEndian.Uint32(sb[48:52]))

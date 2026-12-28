@@ -213,6 +213,52 @@ export interface ComparisonEntry {
   avb?: string;
 }
 
+export interface PropKeyChange {
+  key: string;
+  status: 'added' | 'removed' | 'modified';
+  before?: string;
+  after?: string;
+}
+
+export interface DiffLine {
+  op: 'hunk' | 'ctx' | 'add' | 'del';
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface FileContentDiff {
+  path: string;
+  category: string;
+  kind: 'prop' | 'text' | 'binary' | 'symlink';
+  summary: string;
+  beforeBytes: number;
+  afterBytes: number;
+  addedLines: number;
+  removedLines: number;
+  truncated?: boolean;
+  note?: string;
+  propChanges?: PropKeyChange[];
+  lines?: DiffLine[];
+}
+
+export interface PropFileDiffSummary {
+  path: string;
+  status: 'added' | 'removed' | 'modified';
+  changes: PropKeyChange[];
+}
+
+export interface FirmwareComparisonChange {
+  path: string;
+  status: 'added' | 'removed' | 'modified';
+  category?: string;
+  deltaBytes?: number;
+  diffHint?: string;
+  propChanges?: PropKeyChange[];
+  before?: ComparisonEntry;
+  after?: ComparisonEntry;
+}
+
 export interface FirmwareComparison {
   reportDir: string;
   leftSha256?: string;
@@ -223,12 +269,9 @@ export interface FirmwareComparison {
   same: number;
   partitions: number;
   changedPartitions: number;
-  changes: {
-    path: string;
-    status: 'added' | 'removed' | 'modified';
-    before?: ComparisonEntry;
-    after?: ComparisonEntry;
-  }[];
+  categoryCounts?: Record<string, number>;
+  propSummaries?: PropFileDiffSummary[];
+  changes: FirmwareComparisonChange[];
 }
 
 export interface TaskSnapshot {
@@ -354,6 +397,8 @@ export interface QuickImageSummary {
   uuid?: string;
   volumeLabel?: string;
   isCompressed?: boolean;
+  hasSharedBlocks?: boolean;
+  warnings?: string[];
 }
 
 export interface BatchUnpackItem {
@@ -1746,6 +1791,71 @@ export interface DeviceBootFailureSegment {
   lines: string[];
 }
 
+export interface SELinuxAllowRule {
+  sourceContext: string;
+  targetContext: string;
+  tclass: string;
+  permissions: string[];
+  hitCount: number;
+  ruleText: string;
+}
+
+export interface SELinuxPolicyExtract {
+  totalDenials: number;
+  uniqueRules: number;
+  rules: SELinuxAllowRule[];
+  policyText: string;
+}
+
+export interface PortingDiagnosticHint {
+  id: string;
+  severity: 'error' | 'warn' | 'info';
+  title: string;
+  hits: number;
+  sampleLine: string;
+  suggestion: string;
+}
+
+export interface ForceADBPresetSpec {
+  id: 'coloros_15_16' | 'hyperos_2' | 'generic_userdebug' | 'ramdisk_rescue';
+  name: string;
+  scope: string;
+  summary: string;
+  warning: string;
+  setProps: Record<string, string>;
+  deleteKeys?: string[];
+  needsCodename?: boolean;
+}
+
+export interface ForceADBApplyRequest {
+  presetId: string;
+  workTreeDir?: string;
+  outputDir?: string;
+  deviceCodename?: string;
+  exportAsModule?: boolean;
+  patchInitRc?: boolean;
+  moduleName?: string;
+}
+
+export interface ForceADBApplyResult {
+  presetId: string;
+  mode: string;
+  modifiedFiles?: string[];
+  outputZipPath?: string;
+  appliedKeys: string[];
+  removedKeys?: string[];
+  summary: string;
+  securityNote: string;
+}
+
+export interface ForceADBLayerDiagnosis {
+  status: 'ok' | 'prop_blocked' | 'gadget_blocked' | 'unknown';
+  summary: string;
+  checkedProps: Record<string, string>;
+  findings?: string[];
+  suggestions?: string[];
+}
+
 export interface DeviceLogAnalysis {
   totalLines: number;
   crashCount: number;
@@ -1753,6 +1863,8 @@ export interface DeviceLogAnalysis {
   bootMilestones: string[];
   crashes: DeviceCrashMarker[];
   bootFailureSegments: DeviceBootFailureSegment[];
+  portingDiagnostics?: PortingDiagnosticHint[];
+  selinuxExtract?: SELinuxPolicyExtract;
 }
 
 export interface DeviceLogReplayResult {
