@@ -1216,6 +1216,20 @@ details li {
   flex: 1 1 200px;
 }
 
+.of-alert-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.14);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 /* Mobile-style Heads-Up Drop-Down Notification Toast Stack */
 .of-toast-stack {
   position: fixed;
@@ -1223,6 +1237,8 @@ details li {
   left: 50%;
   transform: translateX(-50%);
   width: min(580px, calc(100vw - 32px));
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
   z-index: 1200;
   display: flex;
   flex-direction: column;
@@ -1374,6 +1390,7 @@ details li {
 .of-logviewer-list {
   flex: 1;
   overflow-y: auto;
+  overflow-x: auto;
   font-family: var(--md-font-mono);
   font-size: 12.5px;
   line-height: 1.55;
@@ -1387,6 +1404,25 @@ details li {
   gap: 8px;
   padding: 4px 14px;
   border-bottom: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.05);
+}
+
+/* Compact 2-row layout when LogViewer is embedded in the narrow sticky overview side column */
+.of-bento-sticky .of-log-row {
+  grid-template-columns: 22px auto auto minmax(0, 1fr);
+  gap: 4px 6px;
+  padding: 6px 10px;
+}
+
+.of-bento-sticky .of-log-row .of-log-ts {
+  font-size: 11px;
+}
+
+.of-bento-sticky .of-log-row .of-log-msg {
+  grid-column: 1 / -1;
+  padding-left: 26px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .of-log-row:hover {
@@ -1515,13 +1551,16 @@ mark.md3-log-mark {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow-y: auto;
   z-index: 1000;
-  padding: 24px;
+  padding: 20px;
 }
 
 .md3-dialog {
   width: 100%;
   max-width: 460px;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
   border-radius: var(--md-sys-shape-corner-xl);
@@ -1783,8 +1822,8 @@ mark.md3-log-mark {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  min-width: 310px;
-  max-width: min(420px, 85vw);
+  min-width: min(310px, calc(100vw - 48px));
+  max-width: min(420px, calc(100vw - 48px));
   z-index: 40;
   background: var(--md-sys-color-surface-container-high);
   border: 1px solid var(--md-sys-color-outline-variant);
@@ -1796,6 +1835,13 @@ mark.md3-log-mark {
   gap: 2px;
   max-height: 320px;
   overflow-y: auto;
+}
+
+@media (max-width: 1180px) {
+  .of-quick-results {
+    left: 0;
+    right: auto;
+  }
 }
 
 .of-quick-result-item {
@@ -2552,13 +2598,20 @@ mark.md3-log-mark {
   border-radius: 18px;
   background: var(--md-sys-color-surface-container-low);
   border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.09);
-  min-height: 420px;
-  max-height: calc(100vh - 290px);
+  min-height: min(340px, max(240px, calc(100vh - 260px)));
+  max-height: max(300px, calc(100vh - 250px));
   scroll-snap-align: start;
   transition:
     border-color 150ms ease,
     background-color 150ms ease,
     box-shadow 150ms ease;
+}
+
+.of-kanban-tab-title,
+.of-kanban-card-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .of-kanban-col.drag-over {
@@ -2842,9 +2895,16 @@ mark.md3-log-mark {
 .of-kanban-drawer {
   position: sticky;
   top: 0;
-  max-height: calc(100vh - 290px);
+  max-height: max(360px, calc(100vh - 240px));
   overflow-y: auto;
   border-radius: 20px;
+}
+
+@media (max-width: 1120px) {
+  .of-kanban-drawer {
+    position: static;
+    max-height: none;
+  }
 }
 
 .of-kanban-drawer-body {

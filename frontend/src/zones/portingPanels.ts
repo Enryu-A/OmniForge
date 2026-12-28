@@ -826,13 +826,16 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
   });
 
   root.querySelector<HTMLInputElement>('[data-porting-prop-search]')?.addEventListener('input', (ev) => {
-    app.portingPropSearch = (ev.currentTarget as HTMLInputElement).value;
+    const el = ev.currentTarget as HTMLInputElement;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    app.portingPropSearch = el.value;
     if (app.imeComposing) return;
     app.render();
     const inp = document.querySelector<HTMLInputElement>('[data-porting-prop-search]');
     if (inp) {
       inp.focus();
-      inp.setSelectionRange(inp.value.length, inp.value.length);
+      inp.setSelectionRange(start, end);
     }
   });
 
@@ -913,13 +916,16 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
   });
 
   root.querySelector<HTMLInputElement>('[data-porting-feat-search]')?.addEventListener('input', (ev) => {
-    app.portingFeatureSearch = (ev.currentTarget as HTMLInputElement).value;
+    const el = ev.currentTarget as HTMLInputElement;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    app.portingFeatureSearch = el.value;
     if (app.imeComposing) return;
     app.render();
     const inp = document.querySelector<HTMLInputElement>('[data-porting-feat-search]');
     if (inp) {
       inp.focus();
-      inp.setSelectionRange(inp.value.length, inp.value.length);
+      inp.setSelectionRange(start, end);
     }
   });
 

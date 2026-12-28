@@ -39,6 +39,56 @@ function filterAuditItems(
   });
 }
 
+function renderADBPackageAuditRowsHtml(
+  items: DevicePackageAuditItem[],
+  safetyFilter: string,
+  keyword: string,
+  systemOnly: boolean,
+  selectedPaths: Set<string>,
+): string {
+  const visible = filterAuditItems(items, safetyFilter, keyword, systemOnly);
+  const shown = visible.slice(0, 200);
+  const body = shown.length
+    ? shown
+        .map((item) => {
+          const badge = adbSafetyBadge(item.removalSafety);
+          const repPath = item.suggestedReplacePath || '';
+          const canSelect = Boolean(repPath && item.removalSafety !== 'unsafe');
+          return `
+                      <tr>
+                        <td>
+                          ${
+                            canSelect
+                              ? `<input type="checkbox" data-adb-pkg-pick="${esc(repPath)}" ${selectedPaths.has(repPath) ? 'checked' : ''} />`
+                              : '<span class="of-setting-sub" title="高危或非系统分区应用不支持 REPLACE">—</span>'
+                          }
+                        </td>
+                        <td>
+                          <div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
+                            <strong>${esc(item.displayName || item.packageName)}</strong>
+                            ${item.ecosystem ? `<span class="of-eco-badge">${esc(item.ecosystem)}</span>` : ''}
+                            ${!item.isSystem ? '<span class="of-badge of-badge-global">第三方</span>' : ''}
+                          </div>
+                          <div class="of-setting-sub md3-mono" style="font-size:11.5px;">${esc(item.packageName)}</div>
+                        </td>
+                        <td><span class="of-risk-pill ${badge.cls}">${badge.label}</span></td>
+                        <td>
+                          ${item.descriptionZh ? `<div style="font-size:12px;">${esc(item.descriptionZh)}</div>` : '<div class="of-setting-sub">百科未收录，请谨慎核对</div>'}
+                          ${item.impactWarningZh ? `<div style="font-size:11.5px; color:var(--of-danger); margin-top:2px;">⚠ ${esc(item.impactWarningZh)}</div>` : ''}
+                          ${item.dependencies?.length ? `<div style="margin-top:2px;">${item.dependencies.map((d) => `<span class="of-dep-tag">依赖: ${esc(d)}</span>`).join('')}</div>` : ''}
+                          <div class="of-setting-sub md3-mono of-prop-path" style="font-size:10.5px; margin-top:2px;">${esc(repPath || item.apkPath)}</div>
+                        </td>
+                      </tr>`;
+        })
+        .join('')
+    : '<tr><td colspan="4" class="of-setting-sub" style="text-align:center; padding:14px;">当前筛选条件下无匹配应用。</td></tr>';
+  const tail =
+    visible.length > shown.length
+      ? `<tr><td colspan="4" class="of-setting-sub" style="text-align:center;">已展示前 ${shown.length} 项（共 ${visible.length} 项），请输入关键词进一步过滤。</td></tr>`
+      : '';
+  return body + tail;
+}
+
 function renderADBPackageAuditCard(app: OmniForgeApp): string {
   const report = app.adbPkgAuditReport;
   const safetyFilter = app.adbPkgSafetyFilter || 'recommended';
@@ -46,8 +96,6 @@ function renderADBPackageAuditCard(app: OmniForgeApp): string {
   const selectedPaths = app.adbPkgSelectedPaths ?? new Set<string>();
   const lastMod = (app.state?.tasks ?? []).find((t) => t.kind === 'sysmodule_build' && t.status === 'succeeded')
     ?.resultData as UniversalModuleResult | undefined;
-  const visible = report ? filterAuditItems(report.items ?? [], safetyFilter, app.adbPkgKeyword || '', systemOnly) : [];
-  const shown = visible.slice(0, 200);
   const presets = app.debloatPresets ?? [];
   const selectedPresetId =
     app.selectedDebloatPresetId && presets.some((p) => p.id === app.selectedDebloatPresetId)
@@ -116,44 +164,8 @@ function renderADBPackageAuditCard(app: OmniForgeApp): string {
             <div class="of-super-partitions" style="max-height:420px; margin:0;">
               <table class="of-table">
                 <thead><tr><th style="width:36px;">选</th><th>应用与包名</th><th>安全级别</th><th>百科说明与挂载路径</th></tr></thead>
-                <tbody>
-                  ${
-                    shown.length
-                      ? shown
-                          .map((item) => {
-                            const badge = adbSafetyBadge(item.removalSafety);
-                            const repPath = item.suggestedReplacePath || '';
-                            const canSelect = Boolean(repPath && item.removalSafety !== 'unsafe');
-                            return `
-                      <tr>
-                        <td>
-                          ${
-                            canSelect
-                              ? `<input type="checkbox" data-adb-pkg-pick="${esc(repPath)}" ${selectedPaths.has(repPath) ? 'checked' : ''} />`
-                              : '<span class="of-setting-sub" title="高危或非系统分区应用不支持 REPLACE">—</span>'
-                          }
-                        </td>
-                        <td>
-                          <div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
-                            <strong>${esc(item.displayName || item.packageName)}</strong>
-                            ${item.ecosystem ? `<span class="of-eco-badge">${esc(item.ecosystem)}</span>` : ''}
-                            ${!item.isSystem ? '<span class="of-badge of-badge-global">第三方</span>' : ''}
-                          </div>
-                          <div class="of-setting-sub md3-mono" style="font-size:11.5px;">${esc(item.packageName)}</div>
-                        </td>
-                        <td><span class="of-risk-pill ${badge.cls}">${badge.label}</span></td>
-                        <td>
-                          ${item.descriptionZh ? `<div style="font-size:12px;">${esc(item.descriptionZh)}</div>` : '<div class="of-setting-sub">百科未收录，请谨慎核对</div>'}
-                          ${item.impactWarningZh ? `<div style="font-size:11.5px; color:var(--of-danger); margin-top:2px;">⚠ ${esc(item.impactWarningZh)}</div>` : ''}
-                          ${item.dependencies?.length ? `<div style="margin-top:2px;">${item.dependencies.map((d) => `<span class="of-dep-tag">依赖: ${esc(d)}</span>`).join('')}</div>` : ''}
-                          <div class="of-setting-sub md3-mono of-prop-path" style="font-size:10.5px; margin-top:2px;">${esc(repPath || item.apkPath)}</div>
-                        </td>
-                      </tr>`;
-                          })
-                          .join('')
-                      : '<tr><td colspan="4" class="of-setting-sub" style="text-align:center; padding:14px;">当前筛选条件下无匹配应用。</td></tr>'
-                  }
-                  ${visible.length > shown.length ? `<tr><td colspan="4" class="of-setting-sub" style="text-align:center;">已展示前 ${shown.length} 项（共 ${visible.length} 项），请输入关键词进一步过滤。</td></tr>` : ''}
+                <tbody data-role="adb-pkg-tbody">
+                  ${renderADBPackageAuditRowsHtml(report.items ?? [], safetyFilter, app.adbPkgKeyword || '', systemOnly, selectedPaths)}
                 </tbody>
               </table>
             </div>
@@ -891,12 +903,34 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
       app.render();
     });
   });
+  const bindAdbPkgPickCheckboxes = (container: ParentNode) => {
+    container.querySelectorAll<HTMLInputElement>('[data-adb-pkg-pick]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const p = cb.dataset.adbPkgPick!;
+        if (cb.checked) app.adbPkgSelectedPaths.add(p);
+        else app.adbPkgSelectedPaths.delete(p);
+        app.render();
+      });
+    });
+  };
   root.querySelector<HTMLInputElement>('[data-adb-pkg-kw]')?.addEventListener('input', (ev) => {
     if (app.imeComposing) return;
     const el = ev.currentTarget as HTMLInputElement;
+    app.adbPkgKeyword = el.value;
+    const tbody = root.querySelector<HTMLElement>('[data-role="adb-pkg-tbody"]');
+    if (tbody && app.adbPkgAuditReport) {
+      tbody.innerHTML = renderADBPackageAuditRowsHtml(
+        app.adbPkgAuditReport.items ?? [],
+        app.adbPkgSafetyFilter || 'recommended',
+        app.adbPkgKeyword,
+        app.adbPkgSystemOnly !== false,
+        app.adbPkgSelectedPaths ?? new Set<string>(),
+      );
+      bindAdbPkgPickCheckboxes(tbody);
+      return;
+    }
     const start = el.selectionStart ?? el.value.length;
     const end = el.selectionEnd ?? el.value.length;
-    app.adbPkgKeyword = el.value;
     app.render();
     const next = document.querySelector<HTMLInputElement>('[data-adb-pkg-kw]');
     if (next) {
@@ -908,14 +942,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     app.adbPkgSystemOnly = (ev.currentTarget as HTMLInputElement).checked;
     app.render();
   });
-  root.querySelectorAll<HTMLInputElement>('[data-adb-pkg-pick]').forEach((cb) => {
-    cb.addEventListener('change', () => {
-      const p = cb.dataset.adbPkgPick!;
-      if (cb.checked) app.adbPkgSelectedPaths.add(p);
-      else app.adbPkgSelectedPaths.delete(p);
-      app.render();
-    });
-  });
+  bindAdbPkgPickCheckboxes(root);
   root.querySelector('[data-action="adb-pkg-select-recommended"]')?.addEventListener('click', () => {
     for (const it of app.adbPkgAuditReport?.items ?? []) {
       if (it.removalSafety === 'recommended' && it.suggestedReplacePath) {

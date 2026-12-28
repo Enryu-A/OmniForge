@@ -712,13 +712,16 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
   });
 
   root.querySelector<HTMLInputElement>('[data-porting-role="card-search"]')?.addEventListener('input', (ev) => {
-    app.portingCardSearch = (ev.currentTarget as HTMLInputElement).value;
+    const el = ev.currentTarget as HTMLInputElement;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    app.portingCardSearch = el.value;
     if (app.imeComposing) return;
     app.render();
     const nextInput = document.querySelector<HTMLInputElement>('[data-porting-role="card-search"]');
     if (nextInput) {
       nextInput.focus();
-      nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+      nextInput.setSelectionRange(start, end);
     }
   });
 

@@ -27,7 +27,7 @@ const (
 	StatusProtocolMismatch = "protocol_mismatch"
 	StatusError            = "error"
 
-	defaultProbeTimeout = 15 * time.Second
+	defaultProbeTimeout = 30 * time.Second
 	defaultTaskTimeout  = 15 * time.Minute
 	maxStderrBytes      = 64 << 10
 )

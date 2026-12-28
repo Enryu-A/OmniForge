@@ -485,6 +485,26 @@ func (s *Service) runSchemePipelineWithCheckpoint(req SchemeRunRequest, resumeCP
 			return nil, execErr
 		}
 
+		if runReport.SucceededCount == 0 && runReport.FailedCount == 0 {
+			blockErr := apperr.New(apperr.CodeBlocked, fmt.Sprintf("方案管线未执行任何有效步骤（共 %d 步全部被条件跳过），请检查输入包、目标分区或方案条件。", runReport.SkippedCount), doc.Meta.Name)
+			if cpID != "" && s.checkpoints != nil {
+				if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
+					latest.Status = checkpoint.StatusFailed
+					latest.LastError = apperr.ToPublic(blockErr).UserMessage
+					if sErr := s.checkpoints.Save(latest); sErr != nil {
+						s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "标记方案跳过失败检查点失败", sErr.Error())
+					}
+				}
+			}
+			finished = true
+			return SchemeRunExport{
+				RunReport:    runReport,
+				ReportDir:    reportDir,
+				ReportPath:   reportPath,
+				MarkdownPath: mdPath,
+			}, blockErr
+		}
+
 		if cpID != "" && s.checkpoints != nil {
 			if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
 				latest.Status = checkpoint.StatusCompleted
@@ -497,14 +517,6 @@ func (s *Service) runSchemePipelineWithCheckpoint(req SchemeRunRequest, resumeCP
 			}
 		}
 		finished = true
-		if runReport.SucceededCount == 0 && runReport.FailedCount == 0 {
-			return SchemeRunExport{
-				RunReport:    runReport,
-				ReportDir:    reportDir,
-				ReportPath:   reportPath,
-				MarkdownPath: mdPath,
-			}, apperr.New(apperr.CodeBlocked, fmt.Sprintf("方案管线未执行任何有效步骤（共 %d 步全部被条件跳过），请检查输入包、目标分区或方案条件。", runReport.SkippedCount), doc.Meta.Name)
-		}
 
 		s.logger.Info("scheme", "方案管线执行完成",
 			fmt.Sprintf("scheme=%s succeeded=%d skipped=%d artifacts=%d out=%s report=%s",

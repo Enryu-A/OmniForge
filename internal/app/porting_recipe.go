@@ -69,11 +69,21 @@ func (s *Service) ExportPortingRecipeFileDialog(boardID, author, changeSummary s
 	if ctx == nil {
 		return errResp[string](s.logger, "porting", apperr.New(apperr.CodeInternalError, "桌面窗口上下文尚未就绪。", ""))
 	}
-	exp := s.ExportPortingRecipe(boardID, author, changeSummary)
-	if !exp.OK {
-		return Response[string]{OK: false, Error: exp.Error}
+	s.workspaceMu.RLock()
+	if s.portingStore == nil {
+		s.workspaceMu.RUnlock()
+		return errResp[string](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植看板存储未初始化。", ""))
 	}
-	defaultName := sanitizeDirToken(exp.Data.Recipe.Name, "omniforge-porting-recipe") + fmt.Sprintf("-v%d.json", exp.Data.Recipe.Version)
+	board, gErr := s.portingStore.Get(boardID)
+	s.workspaceMu.RUnlock()
+	if gErr != nil {
+		return errResp[string](s.logger, "porting", gErr)
+	}
+	nextVersion := board.Version + 1
+	if nextVersion < 1 {
+		nextVersion = 1
+	}
+	defaultName := sanitizeDirToken(board.Name, "omniforge-porting-recipe") + fmt.Sprintf("-v%d.json", nextVersion)
 	dst, err := wailsruntime.SaveFileDialog(ctx, wailsruntime.SaveDialogOptions{
 		Title:           "导出移植看板配方 JSON",
 		DefaultFilename: defaultName,
@@ -88,6 +98,10 @@ func (s *Service) ExportPortingRecipeFileDialog(boardID, author, changeSummary s
 	dst = strings.TrimSpace(dst)
 	if dst == "" {
 		return okResp("")
+	}
+	exp := s.ExportPortingRecipe(boardID, author, changeSummary)
+	if !exp.OK {
+		return Response[string]{OK: false, Error: exp.Error}
 	}
 	if err := os.WriteFile(dst, []byte(exp.Data.JSON), 0o644); err != nil {
 		return errResp[string](s.logger, "porting", apperr.Wrap(apperr.CodeStateSaveFailed, "写入配方文件失败。", dst, err))

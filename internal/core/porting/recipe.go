@@ -76,6 +76,7 @@ var localPathConfigKeys = map[string]bool{
 	"unpackedRoot":    true,
 	"donorRoot":       true,
 	"baseRoot":        true,
+	"targetRoot":      true,
 	"rootDir":         true,
 	"workTree":        true,
 	"outputDir":       true,

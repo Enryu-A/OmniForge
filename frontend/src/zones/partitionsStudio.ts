@@ -1162,7 +1162,7 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
           内核版本：${esc(selected.meta.kernelBanner || '未读到')} · 原大小：${formatBytes(selected.meta.originalFileSize)} · 页大小：${selected.meta.pageSize} B
         </div>
         <div class="of-param-grid">
-          <label class="of-param-field" style="grid-column: span 2;">
+          <label class="of-param-field" style="grid-column: 1 / -1;">
             <strong>内核启动参数 (cmdline)</strong>
             <input type="text" class="md3-input md3-mono" data-boot-field="cmdline" placeholder="直接修改启动参数；删空或勾选下方清空选项即可清除原 cmdline" value="${esc(app.bootRepackCmdline)}" ${app.bootRepackClearCmdline ? 'disabled' : ''} />
           </label>
@@ -1304,7 +1304,7 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
         </div>
 
         <div class="of-param-grid">
-          <label class="of-param-field" style="grid-column: span 2;">
+          <label class="of-param-field" style="grid-column: 1 / -1;">
             <strong>Vendor Cmdline 覆盖</strong>
             <input type="text" class="md3-input md3-mono" data-vboot-field="cmdline" placeholder="直接修改启动参数；删空或勾选下方清空选项即可清除原 cmdline" value="${esc(app.vendorBootCmdline)}" ${app.vendorBootClearCmdline ? 'disabled' : ''} />
           </label>

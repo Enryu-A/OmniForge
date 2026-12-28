@@ -143,8 +143,8 @@ export class PropEditor {
       </table></div>
       ${
         count > 1
-          ? `<div class="of-super-controls"><button type="button" data-shift="-1" ${this.linkPage === 0 ? 'disabled' : ''}>上一页</button>
-      ${this.linkPage + 1} / ${count}<button type="button" data-shift="1" ${this.linkPage + 1 === count ? 'disabled' : ''}>下一页</button></div>`
+          ? `<div class="of-super-controls"><button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-shift="-1" ${this.linkPage === 0 ? 'disabled' : ''}>上一页</button>
+      ${this.linkPage + 1} / ${count}<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-shift="1" ${this.linkPage + 1 === count ? 'disabled' : ''}>下一页</button></div>`
           : ''
       }
     </div>`;

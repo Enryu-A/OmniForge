@@ -243,6 +243,8 @@ export class OmniForgeApp {
   public bannerNotice: string | null = null;
   public startupNotice: string | null = null;
   private bannerNoticeTimer: number | null = null;
+  private bannerNoticeLeaveTimer: number | null = null;
+  private bannerNoticeSeq = 0;
   private alertAnimatePending = false;
   public showResetConfirm = false;
   public showFactoryConfirm = false;
@@ -269,6 +271,8 @@ export class OmniForgeApp {
   public portingConfirmDeleteId = '';
   public portingDirty = false;
   public portingSaving = false;
+  private portingSavePromise: Promise<void> | null = null;
+  private portingMutationSeq = 0;
   public portingUndoStack: string[] = [];
   public portingRedoStack: string[] = [];
   public portingPropGroupFilter = '';
@@ -698,7 +702,10 @@ export class OmniForgeApp {
               target instanceof HTMLInputElement &&
               (target.hasAttribute('data-browse-filter') ||
                 target.hasAttribute('data-adb-pkg-kw') ||
-                target.hasAttribute('data-debloat-filter'))
+                target.hasAttribute('data-debloat-filter') ||
+                target.dataset.portingRole === 'card-search' ||
+                target.hasAttribute('data-porting-prop-search') ||
+                target.hasAttribute('data-porting-feat-search'))
             ) {
               target.dispatchEvent(new Event('input', { bubbles: true }));
             }
@@ -866,14 +873,34 @@ export class OmniForgeApp {
           inp.focus();
           inp.select();
         }
-      } else if (ev.key === 'Escape' && this.showUpdateApplyConfirm && !this.updateApplying) {
-        this.showUpdateApplyConfirm = false;
-        this.render();
-      } else if (ev.key === 'Escape' && this.droppedAnalysis) {
-        this.droppedAnalysis = null;
-        this.render();
-      } else if (ev.key === 'Escape' && this.featureSearchQuery) {
-        this.closeQuickSearchInPlace();
+      } else if (ev.key === 'Escape') {
+        if (this.closePrompt) {
+          this.closePrompt = null;
+          this.closePromptRemember = false;
+          this.render();
+        } else if (this.showUpdateApplyConfirm && !this.updateApplying) {
+          this.showUpdateApplyConfirm = false;
+          this.render();
+        } else if (this.diagExportPreview && !this.diagExporting) {
+          this.diagExportPreview = null;
+          this.diagExportFilter = null;
+          this.render();
+        } else if (this.showFactoryConfirm && !this.factoryResetting) {
+          this.showFactoryConfirm = false;
+          this.factoryConfirmText = '';
+          this.render();
+        } else if (this.showResetConfirm) {
+          this.showResetConfirm = false;
+          this.render();
+        } else if (this.portingShareModalOpen) {
+          this.portingShareModalOpen = false;
+          this.render();
+        } else if (this.droppedAnalysis) {
+          this.droppedAnalysis = null;
+          this.render();
+        } else if (this.featureSearchQuery) {
+          this.closeQuickSearchInPlace();
+        }
       }
     });
     document.addEventListener('mousedown', (ev) => {
@@ -956,6 +983,8 @@ export class OmniForgeApp {
 
       // Subscribe to backend live events before first paint
       Backend.onFileDropped((analysis) => {
+        // Do not hijack file drops when the Porting Share/Import modal is open for recipe dropzone imports.
+        if (this.portingShareModalOpen) return;
         this.droppedAnalysis = analysis;
         this.render();
       });
@@ -1006,6 +1035,11 @@ export class OmniForgeApp {
         }
         if (stopBtn) {
           stopBtn.style.display = status.capturing ? '' : 'none';
+        }
+        const hasLogs = status.totalLines > 0 || Boolean(status.sourceFile);
+        for (const act of ['dev-analyze', 'dev-retranslate', 'dev-export-raw', 'dev-export-translated']) {
+          const btn = document.querySelector<HTMLButtonElement>(`[data-action="${act}"]`);
+          if (btn) btn.disabled = !hasLogs;
         }
       });
 
@@ -1251,9 +1285,7 @@ export class OmniForgeApp {
 
       Backend.onTrayAction((action) => {
         if (action === 'check_updates') {
-          this.activeZone = 'settings';
-          this.highlightedAnchor = 'settings-updates';
-          this.render();
+          this.jumpToFeatureById('updates');
           void this.checkForUpdates(false);
         }
       });
@@ -1300,7 +1332,18 @@ export class OmniForgeApp {
       if (res.ok && res.data) {
         this.dataCleanupSummary = res.data;
         if (rerender && !this.shouldPreserveEmbeddedViewer()) {
+          const scrollEl = document.querySelector<HTMLElement>('[data-role="zone-body"]');
+          const prevScrollTop = scrollEl?.scrollTop ?? 0;
+          const anchor = this.activeZone === 'settings' ? this.highlightedAnchor : '';
           this.render();
+          if (anchor) {
+            requestAnimationFrame(() => {
+              document.getElementById(anchor)?.scrollIntoView({ behavior: 'auto', block: 'start' });
+            });
+          } else if (prevScrollTop > 0) {
+            const nextScrollEl = document.querySelector<HTMLElement>('[data-role="zone-body"]');
+            if (nextScrollEl) nextScrollEl.scrollTop = prevScrollTop;
+          }
         }
       }
     } catch {
@@ -1399,20 +1442,27 @@ export class OmniForgeApp {
       window.clearTimeout(this.bannerNoticeTimer);
       this.bannerNoticeTimer = null;
     }
+    if (this.bannerNoticeLeaveTimer !== null) {
+      window.clearTimeout(this.bannerNoticeLeaveTimer);
+      this.bannerNoticeLeaveTimer = null;
+    }
   }
 
   private scheduleBannerNoticeAutoDismiss(delayMs = 4800): void {
     this.clearBannerNoticeTimer();
     if (!this.bannerNotice || this.bannerError) return;
+    const seq = ++this.bannerNoticeSeq;
     this.bannerNoticeTimer = window.setTimeout(() => {
       this.bannerNoticeTimer = null;
-      if (!this.bannerNotice || this.bannerError) return;
+      if (seq !== this.bannerNoticeSeq || !this.bannerNotice || this.bannerError) return;
       const toast = document.querySelector<HTMLElement>(
         '[data-role="alerts-host"] .of-alert-info:not([role="status"])',
       );
       if (toast) {
         toast.classList.add('of-toast-leaving');
-        window.setTimeout(() => {
+        this.bannerNoticeLeaveTimer = window.setTimeout(() => {
+          this.bannerNoticeLeaveTimer = null;
+          if (seq !== this.bannerNoticeSeq) return;
           this.bannerNotice = null;
           this.renderAlertsOnly();
         }, 180);
@@ -1606,6 +1656,7 @@ export class OmniForgeApp {
       this.portingRedoStack = [];
     }
     mutator(active);
+    this.portingMutationSeq++;
     this.portingDirty = true;
     this.portingConfirmDeleteId = '';
     this.render();
@@ -1715,26 +1766,54 @@ export class OmniForgeApp {
   }
 
   public async saveActivePortingBoard(notify = false): Promise<void> {
+    if (this.portingSavePromise) {
+      await this.portingSavePromise;
+      if (!this.portingDirty && !notify) return;
+    }
     const active = this.getActivePortingBoard();
-    if (!active || this.portingSaving) return;
+    if (!active) return;
     if (this.portingAutoSaveTimer !== null) {
       window.clearTimeout(this.portingAutoSaveTimer);
       this.portingAutoSaveTimer = null;
     }
-    this.portingSaving = true;
-    try {
-      const res = await Backend.savePortingBoard(active);
-      if (!res.ok || !res.data) {
-        if (notify && res.error) this.showError(res.error);
-        return;
+    const runSave = async () => {
+      this.portingSaving = true;
+      const seqAtStart = this.portingMutationSeq;
+      try {
+        const current = this.getActivePortingBoard();
+        if (!current) return;
+        const res = await Backend.savePortingBoard(current);
+        if (!res.ok || !res.data) {
+          if (notify && res.error) this.showError(res.error);
+          return;
+        }
+        if (this.portingMutationSeq === seqAtStart) {
+          const idx = this.portingBoards.findIndex((b) => b.id === res.data.id);
+          if (idx >= 0) this.portingBoards[idx] = res.data;
+          this.portingDirty = false;
+        } else {
+          // Newer local edits occurred while save was in flight: keep local edits and persist again.
+          this.schedulePortingAutoSave();
+        }
+        if (notify) {
+          this.showNotice(`已保存移植看板「${res.data.name}」。`);
+        } else if (this.activeZone === 'porting') {
+          if (this.isTextEntryElement(document.activeElement) || this.imeComposing) {
+            this.pendingRenderAfterTyping = true;
+          } else {
+            this.render();
+          }
+        }
+      } finally {
+        this.portingSaving = false;
       }
-      const idx = this.portingBoards.findIndex((b) => b.id === res.data.id);
-      if (idx >= 0) this.portingBoards[idx] = res.data;
-      this.portingDirty = false;
-      if (notify) this.showNotice(`已保存移植看板「${res.data.name}」。`);
-      else if (this.activeZone === 'porting') this.render();
+    };
+    const p = runSave();
+    this.portingSavePromise = p;
+    try {
+      await p;
     } finally {
-      this.portingSaving = false;
+      if (this.portingSavePromise === p) this.portingSavePromise = null;
     }
   }
 
@@ -2159,6 +2238,9 @@ export class OmniForgeApp {
       }
       this.projectTab = target.tab;
       this.highlightedAnchor = target.anchor || '';
+      this.render();
+    } else if (target.anchor) {
+      this.highlightedAnchor = target.anchor;
       this.render();
     }
     if (target.anchor) {
@@ -5075,13 +5157,16 @@ export class OmniForgeApp {
       if (result.error) this.showError(result.error);
     });
     root.querySelector<HTMLInputElement>('[data-browse-filter]')?.addEventListener('input', (ev) => {
-      this.browseFilter = (ev.currentTarget as HTMLInputElement).value;
+      const el = ev.currentTarget as HTMLInputElement;
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      this.browseFilter = el.value;
       if (this.imeComposing) return;
       this.render();
       const inp = document.querySelector<HTMLInputElement>('[data-browse-filter]');
       if (inp) {
         inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
+        inp.setSelectionRange(start, end);
       }
     });
     root.querySelector<HTMLInputElement>('[data-fastboot-filter]')?.addEventListener('input', (ev) => {
@@ -5437,6 +5522,34 @@ export class OmniForgeApp {
         this.render();
         this.showError({ code: 'OF-9002', userMessage: err instanceof Error ? err.message : '导出诊断包失败。' });
       }
+    });
+
+    root.querySelectorAll<HTMLElement>('.md3-dialog-backdrop').forEach((backdrop) => {
+      backdrop.addEventListener('mousedown', (ev) => {
+        if (ev.target !== backdrop) return;
+        if (this.closePrompt) {
+          this.closePrompt = null;
+          this.closePromptRemember = false;
+          this.render();
+        } else if (this.showUpdateApplyConfirm && !this.updateApplying) {
+          this.showUpdateApplyConfirm = false;
+          this.render();
+        } else if (this.diagExportPreview && !this.diagExporting) {
+          this.diagExportPreview = null;
+          this.diagExportFilter = null;
+          this.render();
+        } else if (this.showFactoryConfirm && !this.factoryResetting) {
+          this.showFactoryConfirm = false;
+          this.factoryConfirmText = '';
+          this.render();
+        } else if (this.showResetConfirm) {
+          this.showResetConfirm = false;
+          this.render();
+        } else if (this.droppedAnalysis) {
+          this.droppedAnalysis = null;
+          this.render();
+        }
+      });
     });
 
     root.querySelector('[data-action="quick-hide-tray"]')?.addEventListener('click', async () => {

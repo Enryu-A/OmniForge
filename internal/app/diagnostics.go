@@ -191,28 +191,14 @@ func (r *diagnosticRedactor) redactText(input string) string {
 }
 
 func replaceAllFold(s, old, replacement string) string {
-	if old == "" || len(old) > len(s) {
+	if old == "" || s == "" {
 		return s
 	}
-	lowerS := strings.ToLower(s)
-	lowerOld := strings.ToLower(old)
-	if !strings.Contains(lowerS, lowerOld) {
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(old))
+	if err != nil {
 		return s
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	start := 0
-	for {
-		idx := strings.Index(lowerS[start:], lowerOld)
-		if idx < 0 {
-			b.WriteString(s[start:])
-			break
-		}
-		b.WriteString(s[start : start+idx])
-		b.WriteString(replacement)
-		start += idx + len(old)
-	}
-	return b.String()
+	return re.ReplaceAllLiteralString(s, replacement)
 }
 
 func (s *Service) diagnosticLogFilePaths() []string {

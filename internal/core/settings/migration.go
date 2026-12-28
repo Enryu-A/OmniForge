@@ -285,7 +285,10 @@ func ImportMigrationPack(
 	var relocatedFields []string
 	var missingPaths []string
 	if len(settingsBytes) > 0 {
-		s := GlobalSettings{Updates: UpdatesConfig{CheckOnStartup: true}}
+		s := GlobalSettings{
+			Updates:  UpdatesConfig{CheckOnStartup: true},
+			Behavior: DefaultBehaviorConfig(),
+		}
 		if err := yaml.Unmarshal(settingsBytes, &s); err != nil {
 			return MigrationImportResult{}, apperr.Wrap(apperr.CodeConfigParseFailed, "迁移包中的 settings.yaml 格式无效，已中止导入。", srcZipPath, err)
 		}

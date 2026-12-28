@@ -334,7 +334,7 @@ export function renderSettingsZone(app: OmniForgeApp): string {
     </div>
 
     <!-- 5. App Version & Safe In-Place Updates -->
-    <div class="md3-card" id="settings-updates">
+    <div class="md3-card of-mod-anchor ${app.highlightedAnchor === 'settings-updates' ? 'of-mod-highlight' : ''}" id="settings-updates">
       <div class="md3-card-header">
         <div>
           <h2 class="md3-card-title">程序版本与检查更新</h2>
@@ -376,7 +376,7 @@ export function renderSettingsZone(app: OmniForgeApp): string {
     </div>
 
     <!-- 5.5 Window Close & System Tray Behavior -->
-    <div class="md3-card" id="settings-behavior">
+    <div class="md3-card of-mod-anchor ${app.highlightedAnchor === 'settings-behavior' ? 'of-mod-highlight' : ''}" id="settings-behavior">
       <div class="md3-card-header">
         <div>
           <h2 class="md3-card-title">窗口关闭与系统托盘</h2>
@@ -449,7 +449,7 @@ export function renderSettingsZone(app: OmniForgeApp): string {
     </div>
 
     <!-- 6. OmniForge_Data Subdirectory Usage & Safe Cleanup -->
-    <div class="md3-card" id="settings-cleanup">
+    <div class="md3-card of-mod-anchor ${app.highlightedAnchor === 'settings-cleanup' ? 'of-mod-highlight' : ''}" id="settings-cleanup">
       <div class="md3-card-header">
         <div>
           <h2 class="md3-card-title">运行数据占用与一键安全清理</h2>

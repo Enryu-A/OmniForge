@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,13 +20,17 @@ import (
 )
 
 var (
-	user32DLL             = windows.NewLazySystemDLL("user32.dll")
-	procFindWindowW       = user32DLL.NewProc("FindWindowW")
-	procIsIconic          = user32DLL.NewProc("IsIconic")
-	procIsWindowVisible   = user32DLL.NewProc("IsWindowVisible")
-	procShowWindow        = user32DLL.NewProc("ShowWindow")
-	procSetForegroundWnd  = user32DLL.NewProc("SetForegroundWindow")
-	procMessageBoxW       = user32DLL.NewProc("MessageBoxW")
+	user32DLL               = windows.NewLazySystemDLL("user32.dll")
+	procFindWindowW         = user32DLL.NewProc("FindWindowW")
+	procEnumWindows         = user32DLL.NewProc("EnumWindows")
+	procGetWindowTextW      = user32DLL.NewProc("GetWindowTextW")
+	procGetWindowTextLenW   = user32DLL.NewProc("GetWindowTextLengthW")
+	procGetWindowThreadPID  = user32DLL.NewProc("GetWindowThreadProcessId")
+	procIsIconic            = user32DLL.NewProc("IsIconic")
+	procIsWindowVisible     = user32DLL.NewProc("IsWindowVisible")
+	procShowWindow          = user32DLL.NewProc("ShowWindow")
+	procSetForegroundWnd    = user32DLL.NewProc("SetForegroundWindow")
+	procMessageBoxW         = user32DLL.NewProc("MessageBoxW")
 )
 
 const (
@@ -77,17 +82,34 @@ func (l *InstanceLock) Release() {
 	l.handle = 0
 }
 
-// FocusExistingWindow restores (including hidden system-tray windows) and brings
-// an existing top-level window matching title to the foreground.
-func FocusExistingWindow(title string) bool {
+func findWindowByTitleAndPID(title string, pid uint32) uintptr {
 	if strings.TrimSpace(title) == "" {
-		return false
+		return 0
 	}
-	titlePtr, err := windows.UTF16PtrFromString(title)
-	if err != nil {
-		return false
-	}
-	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	var matched uintptr
+	cb := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+		var winPID uint32
+		_, _, _ = procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&winPID)))
+		if pid != 0 && winPID != pid {
+			return 1 // continue
+		}
+		textLen, _, _ := procGetWindowTextLenW.Call(hwnd)
+		if textLen == 0 || textLen > 512 {
+			return 1
+		}
+		buf := make([]uint16, textLen+1)
+		n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if n > 0 && windows.UTF16ToString(buf[:n]) == title {
+			matched = hwnd
+			return 0 // stop
+		}
+		return 1
+	})
+	_, _, _ = procEnumWindows.Call(cb, 0)
+	return matched
+}
+
+func focusHWND(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
 	}
@@ -103,6 +125,25 @@ func FocusExistingWindow(title string) bool {
 	return true
 }
 
+// FocusExistingWindow restores (including hidden system-tray windows) and brings
+// an existing top-level window matching title to the foreground.
+func FocusExistingWindow(title string) bool {
+	if strings.TrimSpace(title) == "" {
+		return false
+	}
+	titlePtr, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return false
+	}
+	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	return focusHWND(hwnd)
+}
+
+// FocusProcessWindowByTitle restores and focuses a top-level window matching title owned by pid.
+func FocusProcessWindowByTitle(title string, pid uint32) bool {
+	return focusHWND(findWindowByTitleAndPID(title, pid))
+}
+
 // IsWindowVisibleByTitle reports whether a top-level window with the given title exists and is visible.
 func IsWindowVisibleByTitle(title string) bool {
 	if strings.TrimSpace(title) == "" {
@@ -113,6 +154,16 @@ func IsWindowVisibleByTitle(title string) bool {
 		return false
 	}
 	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	if hwnd == 0 {
+		return false
+	}
+	visible, _, _ := procIsWindowVisible.Call(hwnd)
+	return visible != 0
+}
+
+// IsProcessWindowVisibleByTitle reports whether a top-level window matching title owned by pid is visible.
+func IsProcessWindowVisibleByTitle(title string, pid uint32) bool {
+	hwnd := findWindowByTitleAndPID(title, pid)
 	if hwnd == 0 {
 		return false
 	}

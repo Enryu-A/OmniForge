@@ -231,16 +231,19 @@ func InspectInputSource(ctx context.Context, sourcePath, role string) (InputInsp
 		if zr, zErr := zip.OpenReader(cleaned); zErr == nil {
 			defer zr.Close()
 			seen := make(map[string]bool)
+			hasTransferList := false
 			for _, zf := range zr.File {
 				bn := strings.ToLower(path.Base(zf.Name))
 				if strings.HasSuffix(bn, ".transfer.list") {
+					hasTransferList = true
 					pn := normalizePartName(strings.TrimSuffix(bn, ".transfer.list"))
 					if !seen[pn] {
 						seen[pn] = true
 						out.Partitions = append(out.Partitions, PartitionSpec{
-							Name:      pn,
-							SizeBytes: int64(zf.UncompressedSize64),
-							InSuper:   isDynamicPartition(pn),
+							Name:       pn,
+							SizeBytes:  int64(zf.UncompressedSize64),
+							Filesystem: "sdat",
+							InSuper:    isDynamicPartition(pn),
 						})
 					}
 				} else if strings.HasSuffix(bn, ".img") {
@@ -256,7 +259,11 @@ func InspectInputSource(ctx context.Context, sourcePath, role string) (InputInsp
 				}
 			}
 			if len(out.Partitions) > 0 {
-				out.Kind = "sdat_zip"
+				if hasTransferList {
+					out.Kind = "sdat_zip"
+				} else {
+					out.Kind = "fastboot_zip"
+				}
 				sort.Slice(out.Partitions, func(i, j int) bool { return out.Partitions[i].Name < out.Partitions[j].Name })
 				out.PartitionCount = len(out.Partitions)
 				return out, nil
@@ -279,7 +286,6 @@ func InspectInputSource(ctx context.Context, sourcePath, role string) (InputInsp
 					Name:      pn,
 					SizeBytes: p.SizeBytes,
 					InSuper:   true,
-					ImagePath: cleaned,
 				})
 			}
 			out.PartitionCount = len(out.Partitions)

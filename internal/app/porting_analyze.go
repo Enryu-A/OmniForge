@@ -87,12 +87,19 @@ func (s *Service) UnpackPortingInput(sourcePath, role string) Response[string] {
 	case "sdat_zip":
 		var parts []string
 		for _, p := range insp.Partitions {
-			parts = append(parts, p.Name)
+			if p.Filesystem == "sdat" {
+				parts = append(parts, p.Name)
+			}
+		}
+		if len(parts) == 0 {
+			for _, p := range insp.Partitions {
+				parts = append(parts, p.Name)
+			}
 		}
 		return s.RunSdatZipBatch(cleaned, parts, "", true, outRoot)
 	case "super_img", "partition_img":
 		return s.SmartUnpackImages([]string{cleaned}, true, outRoot)
-	case "fastboot_tgz":
+	case "fastboot_tgz", "fastboot_zip":
 		return s.unpackFastbootArchiveDirect(cleaned, outRoot)
 	default:
 		return errResp[string](s.logger, "porting", apperr.New(apperr.CodeUnsupportedFormat, fmt.Sprintf("当前输入文件类型（%s）不支持自动解包，可直接作为外部文件使用。", filepath.Base(cleaned)), cleaned))
@@ -136,7 +143,7 @@ func (s *Service) unpackFastbootArchiveDirect(archivePath, outputRoot string) Re
 		if err != nil {
 			return nil, err
 		}
-		extractDir := filepath.Join(outDir, "01-提取镜像")
+		extractDir := filepath.Join(outDir, wsDirRawImages)
 		if err := os.MkdirAll(extractDir, 0o755); err != nil {
 			return nil, err
 		}
@@ -165,7 +172,7 @@ func (s *Service) unpackFastbootArchiveDirect(archivePath, outputRoot string) Re
 		if exErr != nil {
 			return nil, exErr
 		}
-		return s.smartUnpackFileList(ctx, rep, "fastboot_archive", filepath.Base(archivePath), archivePath, extractedPaths, true, outDir, 50, 100)
+		return s.smartUnpackFileList(ctx, rep, "fastboot_archive", filepath.Base(archivePath), outDir, extractedPaths, true, canonRoot, 50, 50)
 	})
 	if err != nil {
 		return errResp[string](s.logger, "porting", err)

@@ -470,12 +470,14 @@ export function renderShareCardCanvas(canvas: HTMLCanvasElement, board: PortingB
   const colTop = 152;
   const colH = H - colTop - 44;
 
+  const colBorder = cs.getPropertyValue('--md-sys-color-outline-variant').trim() || 'rgba(128,128,128,0.28)';
+
   PORTING_COLUMNS.forEach((col, ci) => {
     const x = 28 + ci * (colW + colGap);
     ctx.fillStyle = surfaceLow;
     drawRoundedRect(ctx, x, colTop, colW, colH, 14);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.09)';
+    ctx.strokeStyle = colBorder;
     ctx.lineWidth = 1;
     ctx.stroke();
 

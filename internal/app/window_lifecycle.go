@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -39,10 +41,14 @@ func (s *Service) activeTasksSummary() (int, []string) {
 
 func (s *Service) isWindowHidden() bool {
 	if s.windowHidden.Load() {
-		// Cross-check real Win32 visibility in case a second instance woke the window via FocusExistingWindow.
-		if sysinfo.IsWindowVisibleByTitle(AppWindowTitle) {
-			s.windowHidden.Store(false)
-			return false
+		// Allow brief grace window while async WindowHide completes on the Wails UI thread so
+		// concurrent task updates or tray clicks do not prematurely flip windowHidden back to false.
+		hiddenAt := s.windowHiddenAt.Load()
+		if hiddenAt == 0 || time.Since(time.Unix(0, hiddenAt)) >= 500*time.Millisecond {
+			if sysinfo.IsProcessWindowVisibleByTitle(AppWindowTitle, uint32(os.Getpid())) {
+				s.windowHidden.Store(false)
+				return false
+			}
 		}
 		return true
 	}
@@ -216,9 +222,15 @@ func (s *Service) BeforeClose(ctx context.Context) bool {
 }
 
 func (s *Service) hideToTrayInternal(ctx context.Context) {
+	gen := s.hideGen.Add(1)
+	s.windowHiddenAt.Store(time.Now().UnixNano())
 	s.windowHidden.Store(true)
 	if ctx != nil {
-		go wailsruntime.WindowHide(ctx)
+		go func(expected uint64) {
+			if s.hideGen.Load() == expected {
+				wailsruntime.WindowHide(ctx)
+			}
+		}(gen)
 	}
 	s.logger.Info("gui", "窗口已最小化到系统托盘，后台服务与任务队列继续运行", "")
 
@@ -250,13 +262,14 @@ func (s *Service) HideToTray() Response[bool] {
 
 // ShowMainWindow restores and brings the main OmniForge window to the foreground.
 func (s *Service) ShowMainWindow() Response[bool] {
+	s.hideGen.Add(1) // Cancel any in-flight deferred WindowHide goroutine.
 	s.windowHidden.Store(false)
 	ctx := s.wailsCtx()
 	if ctx != nil {
 		wailsruntime.WindowShow(ctx)
 		wailsruntime.WindowUnminimise(ctx)
 	}
-	sysinfo.FocusExistingWindow(AppWindowTitle)
+	sysinfo.FocusProcessWindowByTitle(AppWindowTitle, uint32(os.Getpid()))
 	return okResp(true)
 }
 

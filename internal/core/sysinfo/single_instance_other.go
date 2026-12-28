@@ -22,8 +22,14 @@ func (l *InstanceLock) Release() {}
 // FocusExistingWindow is a no-op on non-Windows platforms.
 func FocusExistingWindow(_ string) bool { return false }
 
+// FocusProcessWindowByTitle is a no-op stub on non-Windows platforms.
+func FocusProcessWindowByTitle(_ string, _ uint32) bool { return false }
+
 // IsWindowVisibleByTitle is a no-op stub on non-Windows platforms.
 func IsWindowVisibleByTitle(_ string) bool { return false }
+
+// IsProcessWindowVisibleByTitle is a no-op stub on non-Windows platforms.
+func IsProcessWindowVisibleByTitle(_ string, _ uint32) bool { return false }
 
 // ShowInfoMessageBox is a no-op on non-Windows platforms.
 func ShowInfoMessageBox(_, _ string) {}

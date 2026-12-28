@@ -920,12 +920,8 @@ func (s *Service) executeSinglePortingCard(
 				if uErr != nil {
 					return porting.CardRunSummary{}, "", uErr
 				}
-				raw, rErr := os.ReadFile(img)
-				if rErr != nil {
-					return porting.CardRunSummary{}, "", rErr
-				}
-				if wErr := os.WriteFile(dst, raw, 0o644); wErr != nil {
-					return porting.CardRunSummary{}, "", wErr
+				if cpErr := copyFilePorting(img, dst); cpErr != nil {
+					return porting.CardRunSummary{}, "", cpErr
 				}
 				exported = append(exported, dst)
 			}
@@ -1217,8 +1213,14 @@ func collectExportImagePaths(board *porting.Board, card *porting.Card) []string 
 	}
 
 	list := make([]string, 0, len(order))
+	seenPaths := make(map[string]bool, len(order))
 	for _, pn := range order {
 		if p := byPart[pn]; p != "" {
+			id := pathIdentity(p)
+			if seenPaths[id] {
+				continue
+			}
+			seenPaths[id] = true
 			list = append(list, p)
 		}
 	}

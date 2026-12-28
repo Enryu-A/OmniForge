@@ -134,6 +134,8 @@ type Service struct {
 	trayMu           sync.Mutex
 	tray             *systemTray
 	windowHidden     atomic.Bool
+	windowHiddenAt   atomic.Int64
+	hideGen          atomic.Uint64
 	forceQuit        atomic.Bool
 	minimizeTipShown atomic.Bool
 }
@@ -351,9 +353,9 @@ func (s *Service) Startup(ctx context.Context) {
 // Shutdown gracefully stops background workers and flushes application logs on exit.
 func (s *Service) Shutdown(_ context.Context) {
 	s.closeSystemTray()
-	s.workspaceMu.Lock()
-	defer s.workspaceMu.Unlock()
-	s.logger.Info("boot", "正在关闭 OmniForge 后台任务队列与日志服务", "")
+	if s.logger != nil {
+		s.logger.Info("boot", "正在关闭 OmniForge 后台任务队列与日志服务", "")
+	}
 	s.ctxMu.RLock()
 	cancel := s.cancel
 	s.ctxMu.RUnlock()
@@ -363,9 +365,13 @@ func (s *Service) Shutdown(_ context.Context) {
 	if s.devLog != nil {
 		s.devLog.stop()
 	}
+	// Release/avoid holding workspaceMu across queue.Shutdown() so in-flight porting_run /
+	// scheme_run workers that lock workspaceMu on exit never AB-BA deadlock with Shutdown.
 	if s.queue != nil {
 		s.queue.Shutdown()
 	}
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
 	if s.logger != nil {
 		_ = s.logger.Close()
 	}
