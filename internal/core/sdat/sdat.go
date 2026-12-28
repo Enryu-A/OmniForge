@@ -129,17 +129,31 @@ func parseRangeSet(raw string) ([]blockRange, error) {
 }
 
 func parseTransferListReader(r io.Reader, label string) (*parsedTransferList, error) {
-	scanner := bufio.NewScanner(r)
+	const (
+		maxTransferListBytes = 64 << 20 // 64 MiB safety cap
+		maxTransferListLines = 500_000
+	)
+	limited := &io.LimitedReader{R: r, N: maxTransferListBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	// Allow very large single-line range sets (up to 16 MiB).
 	scanner.Buffer(make([]byte, 64<<10), 16<<20)
 
 	var lines []string
 	for scanner.Scan() {
+		if limited.N <= 0 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "transfer.list 文件体积超过安全上限（64 MiB）。", label)
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
+		if len(lines) >= maxTransferListLines {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "transfer.list 指令行数超过安全上限（500000）。", label)
+		}
 		lines = append(lines, line)
+	}
+	if limited.N <= 0 {
+		return nil, apperr.New(apperr.CodeCorruptedInput, "transfer.list 文件体积超过安全上限（64 MiB）。", label)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, apperr.Wrap(apperr.CodeCorruptedInput, "读取 transfer.list 失败。", label, err)
@@ -883,6 +897,13 @@ func ConvertImgToSdat(ctx context.Context, req ImgToSdatRequest, progress func(p
 	totalBlocks := (uint64(st.Size()) + BlockSize - 1) / BlockSize
 	newDatPath := filepath.Join(cleanOutDir, partName+".new.dat")
 	transferListPath := filepath.Join(cleanOutDir, partName+".transfer.list")
+	brotliTargetPath := filepath.Join(cleanOutDir, partName+".new.dat.br")
+	absIn, _ := filepath.Abs(cleanIn)
+	for _, outCand := range []string{newDatPath, transferListPath, brotliTargetPath} {
+		if absOut, aErr := filepath.Abs(outCand); aErr == nil && strings.EqualFold(absIn, absOut) {
+			return ImgToSdatResult{}, apperr.New(apperr.CodeInvalidPath, "输出路径不能覆盖源输入镜像，请更换输出目录或分区名。", outCand)
+		}
+	}
 
 	tmpDat, err := os.CreateTemp(cleanOutDir, ".img2sdat-dat-*.tmp")
 	if err != nil {
@@ -952,10 +973,6 @@ func ConvertImgToSdat(ctx context.Context, req ImgToSdatRequest, progress func(p
 	if err := tmpDat.Close(); err != nil {
 		return ImgToSdatResult{}, err
 	}
-	if err := os.Rename(tmpDatPath, newDatPath); err != nil {
-		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 .new.dat 失败。", newDatPath, err)
-	}
-	datCommitted = true
 
 	var tl strings.Builder
 	tl.WriteString("4\n")
@@ -987,10 +1004,18 @@ func ConvertImgToSdat(ctx context.Context, req ImgToSdatRequest, progress func(p
 	if _, err := tmpList.WriteString(tl.String()); err != nil {
 		return ImgToSdatResult{}, err
 	}
+	if err := tmpList.Sync(); err != nil {
+		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "同步落盘 transfer.list 失败。", tmpListPath, err)
+	}
 	if err := tmpList.Close(); err != nil {
 		return ImgToSdatResult{}, err
 	}
+	if err := os.Rename(tmpDatPath, newDatPath); err != nil {
+		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 .new.dat 失败。", newDatPath, err)
+	}
+	datCommitted = true
 	if err := os.Rename(tmpListPath, transferListPath); err != nil {
+		_ = os.Remove(newDatPath)
 		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 transfer.list 失败。", transferListPath, err)
 	}
 	listCommitted = true

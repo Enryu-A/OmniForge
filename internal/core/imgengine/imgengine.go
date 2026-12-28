@@ -654,6 +654,7 @@ func (e *Engine) unpackExt4(
 	var fileCount, dirCount, linkCount int
 	hostMapper := fsctx.NewHostPathMapper()
 	seenDirs := map[uint32]struct{}{rootStat.Ino: {}}
+	firstHostByInode := make(map[uint32]string)
 
 	report(60, "正在流式提取 ext4 目录树、权限与 SELinux xattr...")
 	var walkExt4 func(extPath string) error
@@ -773,9 +774,13 @@ func (e *Engine) unpackExt4(
 				}
 				continue
 			}
+			var ext4HardLinkFirstHost string
+			var ext4HardLinkIno uint32
 			if stat, ok := fullStat.Sys().(*ext4.StatT); ok && stat.Nlink > 1 {
+				ext4HardLinkIno = stat.Ino
 				if first, exists := firstFileByInode[stat.Ino]; exists {
 					hardLinks[relPosix] = first
+					ext4HardLinkFirstHost = firstHostByInode[stat.Ino]
 				} else {
 					firstFileByInode[stat.Ino] = relPosix
 				}
@@ -784,23 +789,34 @@ func (e *Engine) unpackExt4(
 			if err := os.MkdirAll(filepath.Dir(hostDest), 0o755); err != nil {
 				return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建文件父目录失败。", hostDest, err)
 			}
-			srcF, err := fsys.OpenFile(childExtPath, os.O_RDONLY)
-			if err != nil {
-				return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("打开 ext4 内文件失败: %s", childExtPath), "", err)
+			linkedOnHost := false
+			if ext4HardLinkFirstHost != "" {
+				if lErr := os.Link(ext4HardLinkFirstHost, hostDest); lErr == nil {
+					linkedOnHost = true
+				}
 			}
-			dstF, err := os.OpenFile(hostDest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-			if err != nil {
+			if !linkedOnHost {
+				srcF, err := fsys.OpenFile(childExtPath, os.O_RDONLY)
+				if err != nil {
+					return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("打开 ext4 内文件失败: %s", childExtPath), "", err)
+				}
+				dstF, err := os.OpenFile(hostDest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+				if err != nil {
+					_ = srcF.Close()
+					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地输出文件失败。", hostDest, err)
+				}
+				_, cpErr := io.CopyBuffer(dstF, srcF, copyBuf)
+				closeDstErr := dstF.Close()
 				_ = srcF.Close()
-				return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地输出文件失败。", hostDest, err)
+				if cpErr != nil {
+					return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("流式写出文件失败: %s", childExtPath), "", cpErr)
+				}
+				if closeDstErr != nil {
+					return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("关闭输出文件失败: %s", childExtPath), "", closeDstErr)
+				}
 			}
-			_, cpErr := io.CopyBuffer(dstF, srcF, copyBuf)
-			closeDstErr := dstF.Close()
-			_ = srcF.Close()
-			if cpErr != nil {
-				return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("流式写出文件失败: %s", childExtPath), "", cpErr)
-			}
-			if closeDstErr != nil {
-				return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("关闭输出文件失败: %s", childExtPath), "", closeDstErr)
+			if ext4HardLinkIno != 0 && ext4HardLinkFirstHost == "" {
+				firstHostByInode[ext4HardLinkIno] = hostDest
 			}
 
 			fsCfgMap[relPosix] = fsctx.FsConfigEntry{

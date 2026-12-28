@@ -420,6 +420,9 @@ export function renderSchemesZone(app: OmniForgeApp): string {
 export function bindSchemesEvents(app: OmniForgeApp, root: HTMLElement): void {
   // Schemes zone actions (Phase 2 Configurable Scheme System)
   root.querySelector('[data-action="scheme-refresh"]')?.addEventListener('click', () => {
+    if (app.isSchemeDraftDirty()) {
+      app.showNotice('当前方案有未保存草稿，已仅刷新列表并保留草稿。');
+    }
     void app.reloadSchemes();
   });
   root.querySelector('[data-action="scheme-import"]')?.addEventListener('click', async () => {
@@ -501,11 +504,16 @@ export function bindSchemesEvents(app: OmniForgeApp, root: HTMLElement): void {
       const res = await Backend.deleteUserScheme(id);
       if (res.error) return app.showError(res.error);
       app.deletingSchemeId = '';
-      if (app.selectedSchemeId === id) app.selectedSchemeId = '';
+      const deletedSelected = app.selectedSchemeId === id;
+      if (deletedSelected) {
+        app.selectedSchemeId = '';
+        app.schemeDraftYaml = '';
+        app.schemeDraftDoc = null;
+      }
       app.showNotice('已删除用户方案。');
       const boot = await Backend.getBootstrapState();
       if (boot.ok && boot.data) app.state = boot.data;
-      await app.reloadSchemes();
+      await app.reloadSchemes(undefined, deletedSelected);
     });
   });
   const splitCSV = (s: string) =>

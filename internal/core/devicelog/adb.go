@@ -524,6 +524,13 @@ func (c *Client) StreamLogcat(ctx context.Context, serial, filterSpec string, on
 		if err := cmd.Start(); err != nil {
 			return apperr.Wrap(apperr.CodeADBNotConnected, "无法启动官方 adb.exe 抓取 logcat。", c.effectiveADBBin(), err)
 		}
+		stopCLI := context.AfterFunc(ctx, func() {
+			_ = stdout.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+		defer stopCLI()
 		readErr := scanLines(ctx, stdout, onLine)
 		if readErr != nil && ctx.Err() == nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()

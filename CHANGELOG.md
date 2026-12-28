@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-28
+
+### Fixed
+- **完成 v2.0.1 60 项审计任务单剩余全部收尾项**：
+  - `scheme_runner.go`（#26）：`export` 步骤透传 `ctx` 支持大包导出实时取消；采用 `O_CREATE|O_EXCL` 与原子 `Mkdir` 消除并发导出 `allocateUniquePath` TOCTOU 同名互覆。
+  - `f2fs.go`（#34）：补齐 `writeInodeDataTo` `ctx` 取消检查、单文件 16 GiB / 累计 64 GiB 上限、截断显式报错，以及同 inode 硬链接 `os.Link` 去重提取。
+  - `sdat.go`（#37）：`transfer.list` 增加 64 MiB / 50 万行上限防 OOM；`ImgToSdat` 拦截输出覆盖源输入镜像，并先完成 `.new.dat` 与 `.transfer.list` 双临时文件落盘后再原子提交。
+  - `imgengine.go`（#39）：ext4 解包遇到 `Nlink > 1` 硬链接文件时通过 `os.Link` 复用首个宿主机文件，避免重复流式复制放大磁盘占用。
+  - `payload/xz.go`（#42）：纯 Go LZMA Range Decoder 在输入字节耗尽时标记 `truncated` 并显式报错，不再以零字节静默继续解码。
+  - `device_log.go` / `devicelog/adb.go`（#47）：CLI `adb logcat` 取消时通过 `context.AfterFunc` 立即关闭管道并终止子进程，并将停止等待超时提高至 6 秒，消除 goroutine/句柄残留。
+  - `fastboot/archive.go`（#52）：预览缓存键增加首尾 4 KiB 内容 SHA-256 指纹，避免同大小同 mtime 修改文件命中旧预览。
+  - `portingPanels.ts` / `main.ts` / `schemes.ts`（#46）：移植面板所有异步选择/探测/分析操作在发起时锁定 `targetBoardId` 与 `targetCardId` 防止结果落错看板或卡片；方案编辑器在刷新/激活/删除其他方案时自动保留未保存草稿。
+
 ## [2.0.3] - 2026-12-28
 
 ### Fixed

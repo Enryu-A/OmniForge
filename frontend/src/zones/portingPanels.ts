@@ -540,16 +540,17 @@ function renderFeatureTogglePanel(app: OmniForgeApp, board: PortingBoard, card: 
 }
 
 export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): void {
-  const applyInspectedInput = async (sourcePath: string, role: string) => {
+  const applyInspectedInput = async (sourcePath: string, role: string, targetBoardId: string, targetCardId: string) => {
     const res = await Backend.inspectPortingInput(sourcePath, role);
     if (!res.ok || !res.data) {
       if (res.error) app.showError(res.error);
       return;
     }
+    if ((app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
     const insp = res.data;
-    const cardId = app.portingSelectedCardId;
     app.mutateActivePortingBoard((b) => {
-      const card = b.cards.find((c) => c.id === cardId);
+      if (b.id !== targetBoardId) return;
+      const card = b.cards.find((c) => c.id === targetCardId);
       if (!card) return;
       card.config = {
         ...card.config,
@@ -577,19 +578,23 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
   root.querySelectorAll<HTMLButtonElement>('[data-porting-pick-file]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const role = btn.dataset.portingPickFile || 'donor';
+      const targetBoardId = app.getActivePortingBoard()?.id || '';
+      const targetCardId = app.portingSelectedCardId;
       const picked = await Backend.pickPortingInputFile(role === 'gsi' ? 'gsi' : 'firmware');
       if (!picked.ok) {
         if (picked.error) app.showError(picked.error);
         return;
       }
-      if (!picked.data) return;
-      await applyInspectedInput(picked.data, role);
+      if (!picked.data || (app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
+      await applyInspectedInput(picked.data, role, targetBoardId, targetCardId);
     });
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-pick-dir]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const role = btn.dataset.portingPickDir || 'donor';
+      const targetBoardId = app.getActivePortingBoard()?.id || '';
+      const targetCardId = app.portingSelectedCardId;
       const picked = await Backend.pickDirectoryDialog(
         '选择已解包固件工程目录',
         app.state?.settings.paths.projectsDir || '',
@@ -598,8 +603,8 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
         if (picked.error) app.showError(picked.error);
         return;
       }
-      if (!picked.data) return;
-      await applyInspectedInput(picked.data, role);
+      if (!picked.data || (app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
+      await applyInspectedInput(picked.data, role, targetBoardId, targetCardId);
     });
   });
 
@@ -607,8 +612,10 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
     sel.addEventListener('change', async () => {
       const val = sel.value;
       const role = sel.dataset.portingPickExistingWs || 'donor';
+      const targetBoardId = app.getActivePortingBoard()?.id || '';
+      const targetCardId = app.portingSelectedCardId;
       if (!val) return;
-      await applyInspectedInput(val, role);
+      await applyInspectedInput(val, role, targetBoardId, targetCardId);
     });
   });
 
@@ -643,15 +650,17 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
 
   // External files
   root.querySelector('[data-porting-add-external]')?.addEventListener('click', async () => {
+    const targetBoardId = app.getActivePortingBoard()?.id || '';
+    const targetCardId = app.portingSelectedCardId;
     const picked = await Backend.pickPortingInputFile('external');
     if (!picked.ok) {
       if (picked.error) app.showError(picked.error);
       return;
     }
-    if (!picked.data) return;
-    const cardId = app.portingSelectedCardId;
+    if (!picked.data || (app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
     app.mutateActivePortingBoard((b) => {
-      const card = b.cards.find((c) => c.id === cardId);
+      if (b.id !== targetBoardId) return;
+      const card = b.cards.find((c) => c.id === targetCardId);
       if (!card) return;
       const files = (Array.isArray(card.config.files) ? [...card.config.files] : []) as ExternalFileItem[];
       files.push({ path: picked.data, target: '' });
@@ -693,6 +702,8 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
   root.querySelector('[data-porting-analyze-partitions]')?.addEventListener('click', async () => {
     const active = app.getActivePortingBoard();
     if (!active) return;
+    const targetBoardId = active.id;
+    const targetCardId = app.portingSelectedCardId;
     const { donorPath, basePath, gsiPath } = resolveBoardInputPaths(active);
     if (!donorPath && !basePath && !gsiPath) {
       app.showError({ code: 'OF-1005', userMessage: '请先在「输入」列中至少配置供体、底包或 GSI。' });
@@ -703,10 +714,11 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
       if (res.error) app.showError(res.error);
       return;
     }
+    if ((app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
     const plan = res.data;
-    const cardId = app.portingSelectedCardId;
     app.mutateActivePortingBoard((b) => {
-      const card = b.cards.find((c) => c.id === cardId);
+      if (b.id !== targetBoardId) return;
+      const card = b.cards.find((c) => c.id === targetCardId);
       if (!card) return;
       const budget = plan.superBudgetBytes || b.superBudgetBytes || 0;
       card.config = { ...card.config, rows: plan.rows, superBudgetBytes: budget };
@@ -781,14 +793,16 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
   root.querySelectorAll<HTMLButtonElement>('[data-porting-pick-prop-dir]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const side = btn.dataset.portingPickPropDir === 'base' ? 'baseRoot' : 'donorRoot';
+      const targetBoardId = app.getActivePortingBoard()?.id || '';
+      const targetCardId = app.portingSelectedCardId;
       const picked = await Backend.pickDirectoryDialog(
         '选择已解包工程目录',
         app.state?.settings.paths.projectsDir || '',
       );
-      if (!picked.ok || !picked.data) return;
-      const cardId = app.portingSelectedCardId;
+      if (!picked.ok || !picked.data || (app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
       app.mutateActivePortingBoard((b) => {
-        const card = b.cards.find((c) => c.id === cardId);
+        if (b.id !== targetBoardId) return;
+        const card = b.cards.find((c) => c.id === targetCardId);
         if (card) card.config = { ...card.config, [side]: picked.data };
       });
     });
@@ -798,6 +812,8 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
     const active = app.getActivePortingBoard();
     const card = active?.cards.find((c) => c.id === app.portingSelectedCardId);
     if (!active || !card) return;
+    const targetBoardId = active.id;
+    const targetCardId = card.id;
     const resolved = resolveBoardInputPaths(active);
     const donorRoot = String(card.config.donorRoot || resolved.donorUnpacked || resolved.donorPath || '');
     const baseRoot = String(card.config.baseRoot || resolved.baseUnpacked || resolved.basePath || '');
@@ -806,10 +822,11 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
       if (res.error) app.showError(res.error);
       return;
     }
+    if ((app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
     const rep = res.data;
-    const cardId = card.id;
     app.mutateActivePortingBoard((b) => {
-      const target = b.cards.find((c) => c.id === cardId);
+      if (b.id !== targetBoardId) return;
+      const target = b.cards.find((c) => c.id === targetCardId);
       if (!target) return;
       target.config = {
         ...target.config,
@@ -991,6 +1008,8 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
     const active = app.getActivePortingBoard();
     const card = active?.cards.find((c) => c.id === app.portingSelectedCardId);
     if (!active || !card) return;
+    const targetBoardId = active.id;
+    const targetCardId = card.id;
     const resolved = resolveBoardInputPaths(active);
     const donorRoot = String(card.config.donorRoot || resolved.donorUnpacked || resolved.donorPath || '');
     const baseRoot = String(card.config.baseRoot || resolved.baseUnpacked || resolved.basePath || '');
@@ -999,10 +1018,11 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
       if (res.error) app.showError(res.error);
       return;
     }
+    if ((app.getActivePortingBoard()?.id || '') !== targetBoardId) return;
     const rep = res.data;
-    const cardId = card.id;
     app.mutateActivePortingBoard((b) => {
-      const target = b.cards.find((c) => c.id === cardId);
+      if (b.id !== targetBoardId) return;
+      const target = b.cards.find((c) => c.id === targetCardId);
       if (!target) return;
       target.config = { ...target.config, donorRoot, baseRoot, items: rep.items };
       target.subtitle = `${rep.totalItems} 项特性差异（${rep.conflictCount} 项冲突）`;

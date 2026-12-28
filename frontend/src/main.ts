@@ -4765,6 +4765,21 @@ export class OmniForgeApp {
       </div>`;
   }
 
+  public isSchemeDraftDirty(): boolean {
+    if (!this.selectedSchemeId) {
+      return this.schemeDraftDoc !== null || this.schemeDraftYaml.trim() !== '';
+    }
+    const found = this.schemes.find((item) => item.id === this.selectedSchemeId);
+    if (!found) {
+      return this.schemeDraftDoc !== null || this.schemeDraftYaml.trim() !== '';
+    }
+    if (this.schemeDraftYaml !== found.rawYaml) return true;
+    if (this.schemeDraftDoc && JSON.stringify(this.schemeDraftDoc) !== JSON.stringify(found.document)) {
+      return true;
+    }
+    return false;
+  }
+
   public selectSchemeForEditor(id: string): void {
     this.schemeStepParamDrafts = {};
     const found = this.schemes.find((item) => item.id === id);
@@ -4783,14 +4798,34 @@ export class OmniForgeApp {
     this.deletingSchemeId = '';
   }
 
-  public async reloadSchemes(selectId?: string): Promise<void> {
+  public async reloadSchemes(selectId?: string, force = false): Promise<void> {
     const res = await Backend.listSchemes();
     if (!res.ok || !res.data) {
       if (res.error) this.showError(res.error);
       return;
     }
+    const hadDirtyDraft = !force && this.isSchemeDraftDirty();
     this.schemes = res.data;
-    const targetId = selectId ?? this.selectedSchemeId;
+    if (selectId !== undefined) {
+      if (selectId && this.schemes.some((s) => s.id === selectId)) {
+        this.selectSchemeForEditor(selectId);
+      } else if (this.schemes.length > 0) {
+        this.selectSchemeForEditor(this.schemes[0].id);
+      } else {
+        this.selectSchemeForEditor('');
+      }
+      this.render();
+      return;
+    }
+    if (hadDirtyDraft) {
+      if (this.selectedSchemeId && !this.schemes.some((s) => s.id === this.selectedSchemeId)) {
+        this.selectedSchemeId = '';
+        this.showNotice('当前正在编辑的方案已被移除，已将未保存草稿保留为新建草稿。');
+      }
+      this.render();
+      return;
+    }
+    const targetId = this.selectedSchemeId;
     if (targetId && this.schemes.some((s) => s.id === targetId)) {
       this.selectSchemeForEditor(targetId);
     } else if (this.schemes.length > 0 && !this.selectedSchemeId) {

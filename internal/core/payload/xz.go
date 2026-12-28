@@ -327,10 +327,11 @@ const (
 )
 
 type lzmaRangeDecoder struct {
-	buf   []byte
-	pos   int
-	rg    uint32
-	code  uint32
+	buf       []byte
+	pos       int
+	rg        uint32
+	code      uint32
+	truncated bool
 }
 
 func newRangeDecoder(src []byte) (*lzmaRangeDecoder, error) {
@@ -353,6 +354,8 @@ func (rd *lzmaRangeDecoder) normalize() {
 		if rd.pos < len(rd.buf) {
 			b = rd.buf[rd.pos]
 			rd.pos++
+		} else {
+			rd.truncated = true
 		}
 		rd.code = (rd.code << 8) | uint32(b)
 	}
@@ -715,6 +718,9 @@ func (s *lzma1State) decodeChunk(rd *lzmaRangeDecoder, dict *lzmaRingDict, uncom
 			}
 		}
 
+		if rd.truncated {
+			return apperr.New(apperr.CodeCorruptedInput, "LZMA 压缩流提前截断（输入字节耗尽）。", "")
+		}
 		if int(length) > remaining {
 			return apperr.New(apperr.CodeCorruptedInput, "LZMA 匹配长度超出声明的块解压大小。", "")
 		}
@@ -722,6 +728,9 @@ func (s *lzma1State) decodeChunk(rd *lzmaRangeDecoder, dict *lzmaRingDict, uncom
 			return err
 		}
 		remaining -= int(length)
+	}
+	if rd.truncated {
+		return apperr.New(apperr.CodeCorruptedInput, "LZMA 压缩流提前截断（输入字节耗尽）。", "")
 	}
 	return nil
 }

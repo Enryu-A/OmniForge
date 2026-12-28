@@ -115,7 +115,7 @@ func (m *deviceLogManager) stopLocked() {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(6 * time.Second):
 		}
 	}
 }

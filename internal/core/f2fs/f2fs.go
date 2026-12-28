@@ -639,20 +639,20 @@ func (fs *f2fsFS) collectDataBlockAddrs(in *parsedInode, maxBlocks uint64) ([]ui
 	return out, nil
 }
 
-func (fs *f2fsFS) writeInodeDataTo(in *parsedInode, dst io.Writer) (int64, error) {
+func (fs *f2fsFS) writeInodeDataTo(ctx context.Context, in *parsedInode, dst io.Writer) (int64, error) {
 	if in.size == 0 {
 		return 0, nil
 	}
+	const maxSingleF2FSFileBytes uint64 = 16 << 30 // 16 GiB safety cap per file
+	if in.size > maxSingleF2FSFileBytes {
+		return 0, fmt.Errorf("inode %d size %d exceeds single-file safety limit (%d bytes)", in.ino, in.size, maxSingleF2FSFileBytes)
+	}
 	if in.inlineFlags&inodeInlineData != 0 {
 		area := in.inlineArea()
-		if len(area) == 0 {
-			return 0, nil
+		if in.size > uint64(len(area)) {
+			return 0, fmt.Errorf("inode %d inline data truncated (declared %d bytes, inline area %d bytes)", in.ino, in.size, len(area))
 		}
-		toWrite := in.size
-		if toWrite > uint64(len(area)) {
-			toWrite = uint64(len(area))
-		}
-		n, err := dst.Write(area[:toWrite])
+		n, err := dst.Write(area[:in.size])
 		return int64(n), err
 	}
 
@@ -675,7 +675,12 @@ func (fs *f2fsFS) writeInodeDataTo(in *parsedInode, dst io.Writer) (int64, error
 	zeroBlk := make([]byte, fs.sb.blockSize)
 	var written int64
 	remaining := in.size
-	for _, addr := range addrs {
+	for idx, addr := range addrs {
+		if idx%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return written, err
+			}
+		}
 		if remaining == 0 {
 			break
 		}
@@ -699,6 +704,9 @@ func (fs *f2fsFS) writeInodeDataTo(in *parsedInode, dst io.Writer) (int64, error
 			return written, wErr
 		}
 		remaining -= toCopy
+	}
+	if remaining > 0 {
+		return written, fmt.Errorf("inode %d data truncated: %d bytes missing out of %d", in.ino, remaining, in.size)
 	}
 	return written, nil
 }
@@ -864,6 +872,8 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 	}
 	var symlinks []symlinkRecord
 	seenInos := make(map[uint32]bool)
+	extractedRegByIno := make(map[uint32]string)
+	const maxTotalF2FSExtractBytes int64 = 64 << 30 // 64 GiB cumulative extraction cap
 
 	if progress != nil {
 		progress(5, "正在解析 F2FS 超级块、检查点与 NAT 表")
@@ -926,11 +936,21 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 				if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建父目录失败。", targetPath, err)
 				}
+				if firstHost, isHardLink := extractedRegByIno[ch.ino]; isHardLink {
+					_ = os.Remove(targetPath)
+					if err := os.Link(firstHost, targetPath); err == nil {
+						res.FilesExtracted++
+						continue
+					}
+				}
+				if res.BytesExtracted+int64(childInode.size) > maxTotalF2FSExtractBytes {
+					return apperr.New(apperr.CodeCorruptedInput, "F2FS 累计解包体积超过安全上限（64 GiB）。", childRel)
+				}
 				outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 				if err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建解包文件失败。", targetPath, err)
 				}
-				n, wErr := fs.writeInodeDataTo(childInode, outFile)
+				n, wErr := fs.writeInodeDataTo(ctx, childInode, outFile)
 				cErr := outFile.Close()
 				if wErr != nil {
 					_ = os.Remove(targetPath)
@@ -939,6 +959,7 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 				if cErr != nil {
 					return cErr
 				}
+				extractedRegByIno[ch.ino] = targetPath
 				res.FilesExtracted++
 				res.BytesExtracted += n
 				if progress != nil && res.FilesExtracted%32 == 0 {
@@ -950,7 +971,7 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 					return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("F2FS 符号链接 %s 目标长度超出安全上限。", childRel), childRel)
 				}
 				var sb strings.Builder
-				if _, wErr := fs.writeInodeDataTo(childInode, &sb); wErr == nil {
+				if _, wErr := fs.writeInodeDataTo(ctx, childInode, &sb); wErr == nil {
 					symlinks = append(symlinks, symlinkRecord{
 						Path:   childRel,
 						Target: sb.String(),

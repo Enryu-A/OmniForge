@@ -37,9 +37,39 @@ const (
 var errStopScan = errors.New("stop scan early")
 
 type previewCacheKey struct {
-	path    string
-	size    int64
-	modNano int64
+	path     string
+	size     int64
+	modNano  int64
+	headHash [16]byte
+	tailHash [16]byte
+}
+
+func computeArchiveEdgeFingerprint(path string, size int64) ([16]byte, [16]byte, bool) {
+	var headH, tailH [16]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return headH, tailH, false
+	}
+	defer f.Close()
+	var buf [4096]byte
+	nHead, err := f.ReadAt(buf[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return headH, tailH, false
+	}
+	sumHead := sha256.Sum256(buf[:nHead])
+	copy(headH[:], sumHead[:16])
+
+	tailOff := size - int64(len(buf))
+	if tailOff < 0 {
+		tailOff = 0
+	}
+	nTail, err := f.ReadAt(buf[:], tailOff)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return headH, tailH, false
+	}
+	sumTail := sha256.Sum256(buf[:nTail])
+	copy(tailH[:], sumTail[:16])
+	return headH, tailH, true
 }
 
 type previewCacheEntry struct {
@@ -237,14 +267,23 @@ func inspectArchive(ctx context.Context, source, scratch string, progress func(i
 	var preKey previewCacheKey
 	var hasPreStat bool
 	if st, stErr := os.Stat(abs); stErr == nil && st.Mode().IsRegular() {
-		preKey = previewCacheKey{path: abs, size: st.Size(), modNano: st.ModTime().UnixNano()}
-		hasPreStat = true
-		if inventory == nil {
-			if cached, hit := getCachedPreview(preKey); hit {
-				if progress != nil {
-					progress(100)
+		headH, tailH, fpOK := computeArchiveEdgeFingerprint(abs, st.Size())
+		if fpOK {
+			preKey = previewCacheKey{
+				path:     abs,
+				size:     st.Size(),
+				modNano:  st.ModTime().UnixNano(),
+				headHash: headH,
+				tailHash: tailH,
+			}
+			hasPreStat = true
+			if inventory == nil {
+				if cached, hit := getCachedPreview(preKey); hit {
+					if progress != nil {
+						progress(100)
+					}
+					return cached, nil
 				}
-				return cached, nil
 			}
 		}
 	}
@@ -434,10 +473,13 @@ func inspectArchive(ctx context.Context, source, scratch string, progress func(i
 	if hasPreStat {
 		if postSt, stErr := os.Stat(abs); stErr == nil && postSt.Mode().IsRegular() &&
 			postSt.Size() == preKey.size && postSt.ModTime().UnixNano() == preKey.modNano {
-			preview.sourceSize = postSt.Size()
-			preview.sourceModNano = postSt.ModTime().UnixNano()
-			if inventory == nil {
-				putCachedPreview(preKey, preview)
+			if postHead, postTail, fpOK := computeArchiveEdgeFingerprint(abs, postSt.Size()); fpOK &&
+				postHead == preKey.headHash && postTail == preKey.tailHash {
+				preview.sourceSize = postSt.Size()
+				preview.sourceModNano = postSt.ModTime().UnixNano()
+				if inventory == nil {
+					putCachedPreview(preKey, preview)
+				}
 			}
 		}
 	}

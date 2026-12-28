@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -561,7 +562,7 @@ func (s *Service) buildSchemeStepHandler(cfg settings.GlobalSettings, doc scheme
 		case "verify_by_reunpack":
 			return s.execSchemeVerifyByReunpack(ctx, cfg, sctx, runOutDir)
 		case "export":
-			return s.execSchemeExport(cfg, sctx, runOutDir)
+			return s.execSchemeExport(ctx, cfg, sctx, runOutDir)
 		case "inject_root":
 			return s.execSchemeInjectRoot(ctx, sctx, runOutDir)
 		case "repack_super":
@@ -1268,7 +1269,10 @@ func (s *Service) execSchemeVerifyByReunpack(ctx context.Context, cfg settings.G
 	return fmt.Sprintf("多分区成品解回校验全部通过（%d 个分区 · 共 %d 个普通文件）", len(targets), totalFiles), nil, nil
 }
 
-func (s *Service) execSchemeExport(cfg settings.GlobalSettings, sctx *scheme.StepContext, runOutDir string) (string, []string, error) {
+func (s *Service) execSchemeExport(ctx context.Context, cfg settings.GlobalSettings, sctx *scheme.StepContext, runOutDir string) (string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
 	destDir := strings.TrimSpace(sctx.ResolvedParams["dest"])
 	if destDir == "" {
 		destDir = filepath.Join(runOutDir, "export")
@@ -1300,17 +1304,21 @@ func (s *Service) execSchemeExport(cfg settings.GlobalSettings, sctx *scheme.Ste
 			Format:       fmtTag,
 			FallbackStem: filepath.Base(srcPkg),
 		}, now)
-		destPath := allocateUniquePath(destDir, stem, ext)
 		if ext == ".tgz" {
-			sha, n, err := copyFileWithSHA256(srcPkg, destPath)
+			destPath, sha, n, err := copyFileToUniqueWithSHA256(ctx, srcPkg, destDir, stem, ext)
 			if err != nil {
-				return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "导出整包线刷包失败。", destPath, err)
+				return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "导出整包线刷包失败。", destDir, err)
 			}
 			sctx.State.ExportedArtifacts = append(sctx.State.ExportedArtifacts, destPath)
 			return fmt.Sprintf("已按命名模板导出整包 %s（%d 字节，SHA-256 %s…）", filepath.Base(destPath), n, sha[:12]), []string{destPath}, nil
 		}
-		filesCopied, err := copyDirRecursive(srcPkg, destPath)
+		destPath, err := allocateUniqueDir(destDir, stem)
 		if err != nil {
+			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建唯一导出目录。", destDir, err)
+		}
+		filesCopied, err := copyDirRecursive(ctx, srcPkg, destPath)
+		if err != nil {
+			_ = os.RemoveAll(destPath)
 			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "导出整包 fastboot 脚本包目录失败。", destPath, err)
 		}
 		sctx.State.ExportedArtifacts = append(sctx.State.ExportedArtifacts, destPath)
@@ -1355,10 +1363,9 @@ func (s *Service) execSchemeExport(cfg settings.GlobalSettings, sctx *scheme.Ste
 			Partition:    part,
 			FallbackStem: strings.TrimSuffix(filepath.Base(srcImg), ext),
 		}, now, multiPart)
-		destFile := allocateUniquePath(destDir, stem, ext)
-		sha, n, err := copyFileWithSHA256(srcImg, destFile)
+		destFile, sha, n, err := copyFileToUniqueWithSHA256(ctx, srcImg, destDir, stem, ext)
 		if err != nil {
-			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "导出成品文件失败。", destFile, err)
+			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "导出成品文件失败。", destDir, err)
 		}
 		sctx.State.ExportedArtifacts = append(sctx.State.ExportedArtifacts, destFile)
 		exported = append(exported, destFile)
@@ -1893,7 +1900,10 @@ func toStringSlice(raw any, vars map[string]string) []string {
 	return out
 }
 
-func copyFileWithSHA256(src, dst string) (string, int64, error) {
+func copyFileWithSHA256(ctx context.Context, src, dst string) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return "", 0, err
@@ -1903,8 +1913,60 @@ func copyFileWithSHA256(src, dst string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
+	return streamCopyWithSHA256(ctx, in, out, dst)
+}
+
+func copyFileToUniqueWithSHA256(ctx context.Context, src, dir, stem, ext string) (string, string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", 0, err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return "", "", 0, err
+	}
+	defer in.Close()
+	out, dst, err := createUniqueFile(dir, stem, ext)
+	if err != nil {
+		return "", "", 0, err
+	}
+	sha, n, err := streamCopyWithSHA256(ctx, in, out, dst)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return dst, sha, n, nil
+}
+
+func streamCopyWithSHA256(ctx context.Context, in io.Reader, out *os.File, dst string) (string, int64, error) {
 	h := sha256.New()
-	n, cErr := io.Copy(io.MultiWriter(out, h), in)
+	buf := make([]byte, 256<<10)
+	var total int64
+	var cErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			cErr = err
+			break
+		}
+		nr, rErr := in.Read(buf)
+		if nr > 0 {
+			nw, wErr := out.Write(buf[:nr])
+			total += int64(nw)
+			_, _ = h.Write(buf[:nw])
+			if wErr != nil {
+				cErr = wErr
+				break
+			}
+			if nw != nr {
+				cErr = io.ErrShortWrite
+				break
+			}
+		}
+		if rErr != nil {
+			if rErr != io.EOF {
+				cErr = rErr
+			}
+			break
+		}
+	}
 	closeErr := out.Close()
 	if cErr != nil || closeErr != nil {
 		_ = os.Remove(dst)
@@ -1913,7 +1975,52 @@ func copyFileWithSHA256(src, dst string) (string, int64, error) {
 		}
 		return "", 0, closeErr
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	return hex.EncodeToString(h.Sum(nil)), total, nil
+}
+
+func createUniqueFile(dir, stem, ext string) (*os.File, string, error) {
+	candidate := filepath.Join(dir, stem+ext)
+	if f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		return f, candidate, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, "", err
+	}
+	for n := 2; n < 10000; n++ {
+		next := filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, n, ext))
+		if f, err := os.OpenFile(next, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+			return f, next, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	fallback := filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext))
+	f, err := os.OpenFile(fallback, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, fallback, nil
+}
+
+func allocateUniqueDir(dir, stem string) (string, error) {
+	candidate := filepath.Join(dir, stem)
+	if err := os.Mkdir(candidate, 0o755); err == nil {
+		return candidate, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	for n := 2; n < 10000; n++ {
+		next := filepath.Join(dir, fmt.Sprintf("%s_%d", stem, n))
+		if err := os.Mkdir(next, 0o755); err == nil {
+			return next, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	fallback := filepath.Join(dir, fmt.Sprintf("%s_%d", stem, time.Now().UnixNano()))
+	if err := os.Mkdir(fallback, 0o755); err != nil {
+		return "", err
+	}
+	return fallback, nil
 }
 
 func initialSchemeCheckpointSteps(pipeline []scheme.PipelineStep, partitions []string) []checkpoint.StepRecord {
@@ -2230,12 +2337,18 @@ func allocateUniquePath(dir, stem, ext string) string {
 	return filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext))
 }
 
-func copyDirRecursive(srcDir, dstDir string) (int, error) {
+func copyDirRecursive(ctx context.Context, srcDir, dstDir string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
 		return 0, err
 	}
 	count := 0
 	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, wErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if wErr != nil {
 			return wErr
 		}
@@ -2257,7 +2370,7 @@ func copyDirRecursive(srcDir, dstDir string) (int, error) {
 			}
 			return os.Symlink(linkTarget, target)
 		}
-		if _, _, err := copyFileWithSHA256(path, target); err != nil {
+		if _, _, err := copyFileWithSHA256(ctx, path, target); err != nil {
 			return err
 		}
 		count++
