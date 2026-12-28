@@ -2,7 +2,20 @@ import './style.css';
 import { Backend } from './bridge/backend';
 import { ReusableLogViewer } from './components/LogViewer';
 import { PropEditor } from './components/PropEditor';
-import { applyMonetThemeToDocument, computeMonetTheme, type ResolvedMonetTheme } from './theme/monet';
+import {
+  applyMonetThemeToDocument,
+  computeMonetTheme,
+  markUserChosenTheme,
+  type ResolvedMonetTheme,
+} from './theme/monet';
+import {
+  bindIdePanelEvents,
+  renderIdeBottomConsoleHtml,
+  renderIdeLeftTreeHtml,
+  renderIdeRightInspectorHtml,
+  renderIdeTopBarHtml,
+  renderIdeWorkspaceTabsHtml,
+} from './ide/idePanels';
 import type {
   ADBDeviceInfo,
   ADBDeviceSummary,
@@ -96,7 +109,6 @@ import {
   type ProjectSubTab,
 } from './ui/catalog';
 import {
-  NAV_ICONS,
   describeAVBFlags,
   describeFlashScript,
   esc,
@@ -273,6 +285,11 @@ export class OmniForgeApp {
   public portingSaving = false;
   private portingSavePromise: Promise<void> | null = null;
   private portingMutationSeq = 0;
+  public ideRightCollapsed = false;
+  public ideConsoleOpen = true;
+  public ideConsoleLevel: 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' = 'ALL';
+  public ideTreeFilter = '';
+  private globalConsoleLogs: LogEntry[] = [];
   public portingUndoStack: string[] = [];
   public portingRedoStack: string[] = [];
   public portingPropGroupFilter = '';
@@ -703,6 +720,7 @@ export class OmniForgeApp {
               (target.hasAttribute('data-browse-filter') ||
                 target.hasAttribute('data-adb-pkg-kw') ||
                 target.hasAttribute('data-debloat-filter') ||
+                target.dataset.action === 'ide-tree-filter' ||
                 target.dataset.portingRole === 'card-search' ||
                 target.hasAttribute('data-porting-prop-search') ||
                 target.hasAttribute('data-porting-feat-search'))
@@ -849,6 +867,22 @@ export class OmniForgeApp {
       this.devDict = dictSettled.value.data;
       changed = true;
     }
+    try {
+      const logInit = await Backend.queryAppLogs({
+        minLevel: 'DEBUG',
+        tag: '',
+        keyword: '',
+        useRegex: false,
+        afterId: 0,
+        limit: 80,
+      });
+      if (logInit.ok && Array.isArray(logInit.data) && logInit.data.length > 0 && this.globalConsoleLogs.length === 0) {
+        this.globalConsoleLogs = logInit.data.slice(-200);
+        this.patchIdeConsoleBodyInPlace();
+      }
+    } catch {
+      // Ignore initial console log hydration error
+    }
 
     const activeTag = document.activeElement?.tagName;
     const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
@@ -860,7 +894,12 @@ export class OmniForgeApp {
   public async init(): Promise<void> {
     this.bindGlobalDiagnosticsAndIME();
     try {
-      this.sidebarCollapsed = window.localStorage.getItem('of_sidebar_collapsed') === '1';
+      const savedLeft = window.localStorage.getItem('of_sidebar_collapsed');
+      const savedRight = window.localStorage.getItem('of_ide_right_collapsed');
+      const savedConsole = window.localStorage.getItem('of_ide_console_open');
+      this.sidebarCollapsed = savedLeft !== null ? savedLeft === '1' : window.innerWidth < 1040;
+      this.ideRightCollapsed = savedRight !== null ? savedRight === '1' : window.innerWidth < 1260;
+      this.ideConsoleOpen = savedConsole !== null ? savedConsole === '1' : window.innerHeight >= 660;
       this.sdatBrotliPath = window.localStorage.getItem('of_sdat_brotli_path') || '';
     } catch {
       // Ignore storage access restrictions
@@ -990,6 +1029,10 @@ export class OmniForgeApp {
       });
       Backend.onAppLogBatch((batch) => {
         this.appLogViewer.appendBatch(batch);
+        if (batch.length > 0) {
+          this.globalConsoleLogs = [...this.globalConsoleLogs, ...batch].slice(-250);
+          this.patchIdeConsoleBodyInPlace();
+        }
         const portEntries = batch.filter((e) => e.tag === 'porting' || e.message.includes('移植'));
         if (portEntries.length > 0) {
           this.portingLogs = [...this.portingLogs, ...portEntries].slice(-60);
@@ -1889,6 +1932,75 @@ export class OmniForgeApp {
     }
   }
 
+  public getGlobalConsoleLogs(): LogEntry[] {
+    return this.globalConsoleLogs;
+  }
+
+  public clearGlobalConsoleView(): void {
+    this.globalConsoleLogs = [];
+    this.patchIdeConsoleBodyInPlace();
+  }
+
+  private patchIdeConsoleBodyInPlace(): void {
+    if (!this.ideConsoleOpen) return;
+    const body = document.querySelector<HTMLElement>('[data-role="ide-console-body"]');
+    if (!body) return;
+    const lvlFilter = this.ideConsoleLevel || 'ALL';
+    const filtered =
+      lvlFilter === 'ALL'
+        ? this.globalConsoleLogs
+        : this.globalConsoleLogs.filter((e) => (e.level || '').toUpperCase() === lvlFilter);
+    const shown = filtered.slice(-80);
+    body.innerHTML =
+      shown.length === 0
+        ? `<div class="of-ide-console-empty">暂无匹配的全局运行日志（启动任务或执行操作后实时输出）。</div>`
+        : shown
+            .map((e) => {
+              const ts = (e.timestamp || '').slice(11, 19) || e.timestamp || '';
+              const lvl = (e.level || 'INFO').toUpperCase();
+              return `<div class="of-ide-console-line is-${lvl.toLowerCase()}"><span class="of-ide-cl-ts">[${esc(ts)}]</span><span class="of-ide-cl-lvl">[${esc(lvl)}]</span><span class="of-ide-cl-tag">[${esc(e.tag || 'app')}]</span><span class="of-ide-cl-msg">${esc(e.message)}</span></div>`;
+            })
+            .join('');
+    body.scrollTop = body.scrollHeight;
+  }
+
+  public renderSidebarEmptyActionsHtml(): string {
+    return `<div style="display:flex; flex-direction:column; gap:5px;">
+      <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" style="width:100%; min-height:28px; height:auto; font-size:11.5px; padding:4px 8px;" data-sidebar-project-tab="packages">打开整包 / OTA</button>
+      <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" style="width:100%; min-height:28px; height:auto; font-size:11.5px; padding:4px 8px;" data-sidebar-project-tab="partitions">解包单镜像</button>
+    </div>`;
+  }
+
+  public setActiveEditWorkTree(val: string): void {
+    if (!val) return;
+    if (this.studioWorkTree !== val) {
+      this.repackOutName = '';
+    }
+    this.studioWorkTree = val;
+    this.studioWorkTreeManual = false;
+    this.studioManualFilesystem = '';
+    this.studioManualPartition = '';
+    this.propForceSwitch = true;
+    if (this.debloatWorkTree !== val) {
+      this.debloatWorkTree = val;
+      this.debloatScanId = '';
+      this.debloatSelected.clear();
+      this.debloatRemoveConfirmed = false;
+      this.debloatLastChecklist = null;
+    }
+    if (this.sysModWorkTree !== val) {
+      this.sysModWorkTree = val;
+      this.sysModDiff = null;
+      this.sysModSelectedFiles?.clear();
+      this.sysModSelectedProps?.clear();
+    }
+    if (this.semanticWorkTree !== val) {
+      this.semanticWorkTree = val;
+      this.semanticScan = null;
+      this.semanticOdexSelected.clear();
+    }
+  }
+
   public render(): void {
     const appRoot = document.getElementById('app');
     if (!appRoot) return;
@@ -1935,88 +2047,26 @@ export class OmniForgeApp {
       return;
     }
 
-    const { title, subtitle } = this.getZoneHeaderMeta();
-    const runningTasks = (this.state.tasks ?? []).filter((t) => t.status === 'running' || t.status === 'queued').length;
-    const resumableCount = this.taskCheckpoints.filter(
-      (c) => c.status === 'interrupted' || c.status === 'failed',
-    ).length;
-    const activeEditTree = this.getActiveEditWorkTree();
-    const activeWtInfo = this.partitionWorkTrees.find((w) => w.workTree === activeEditTree);
+    const { title } = this.getZoneHeaderMeta();
     const sectionTools =
       this.activeZone === 'projects' && this.projectTab !== 'overview' ? SECTION_TOOLS[this.projectTab] : null;
     const activeToolId =
       this.activeZone === 'projects' && this.projectTab !== 'overview' ? this.getActiveTool(this.projectTab) : '';
 
-    const activeWtCardHtml = `
-      <div class="of-active-wt-card" title="${esc(activeEditTree || '尚未选择已解包分区')}">
-        <div class="of-active-wt-kicker">
-          <span>当前活动工程</span>
-          ${activeWtInfo ? `<span class="md3-mono">${esc((activeWtInfo.filesystem || '').toUpperCase())}</span>` : ''}
-        </div>
-        ${
-          this.partitionWorkTrees.length > 0
-            ? `<select class="of-active-wt-select" data-action="sidebar-switch-wt" aria-label="切换当前活动分区工程">
-                ${this.partitionWorkTrees
-                  .map(
-                    (w) => `
-                  <option value="${esc(w.workTree)}" ${w.workTree === activeEditTree ? 'selected' : ''}>
-                    ${esc(w.partition || w.projectName)} (${esc((w.filesystem || '').toUpperCase())})
-                  </option>`,
-                  )
-                  .join('')}
-              </select>
-              <div class="of-active-wt-meta">${activeWtInfo?.logicalBytes ? formatBytes(activeWtInfo.logicalBytes) + ' · ' : ''}${esc(activeWtInfo?.projectName || `${this.partitionWorkTrees.length} 个已解包工程`)}</div>`
-            : `<div style="display:flex; flex-direction:column; gap:5px;">
-                <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" style="width:100%; min-height:28px; height:auto; font-size:11.5px; padding:4px 8px;" data-sidebar-project-tab="packages">打开整包 / OTA</button>
-                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" style="width:100%; min-height:28px; height:auto; font-size:11.5px; padding:4px 8px;" data-sidebar-project-tab="partitions">解包单镜像</button>
-              </div>`
-        }
-      </div>`;
-
     appRoot.innerHTML = `
-      <div class="of-shell ${this.sidebarCollapsed ? 'sidebar-collapsed' : ''}">
-        <aside class="of-sidebar" aria-label="主导航">
-          <div class="of-sidebar-head">
-            <div class="of-brand-row" title="OmniForge v${esc(this.state.appVersion || '0.0.0-dev')}">
-              <span class="of-brand-mark">OF</span>
-              <span class="of-brand-name">OmniForge</span>
-            </div>
-            <button type="button" class="of-icon-btn" data-action="toggle-sidebar" title="${this.sidebarCollapsed ? '展开侧栏' : '收起侧栏获得 100% 宽屏视野'}" aria-label="${this.sidebarCollapsed ? '展开侧栏' : '收起侧栏'}">
-              ${NAV_ICONS.sidebarToggle}
-            </button>
-          </div>
+      <div class="of-ide-shell ${this.sidebarCollapsed ? 'left-collapsed' : ''} ${this.ideRightCollapsed ? 'right-collapsed' : ''}">
+        ${renderIdeTopBarHtml(this)}
 
-          ${activeWtCardHtml}
+        <div class="of-ide-body">
+          ${this.sidebarCollapsed ? '' : renderIdeLeftTreeHtml(this)}
 
-          <nav class="of-sidebar-scroll">
-            <div class="of-sidebar-group-label">工作区</div>
-            ${this.sidebarProjectBtnHtml('overview', '工作台总览', NAV_ICONS.home, resumableCount > 0 || runningTasks > 0)}
-            ${this.navBtnHtml('porting', '移植', NAV_ICONS.kanban)}
-            ${this.sidebarProjectBtnHtml('packages', '整包与 OTA', NAV_ICONS.box)}
-            ${this.sidebarProjectBtnHtml('partitions', '分区与 Super', NAV_ICONS.layers)}
-            ${this.sidebarProjectBtnHtml('edit', '改包与注入', NAV_ICONS.wrench)}
+          <main class="of-main-area of-ide-center">
+            ${renderIdeWorkspaceTabsHtml(this)}
 
-            <div class="of-sidebar-group-label">签名与扩展</div>
-            ${this.sidebarProjectBtnHtml('verify', 'AVB 签名', NAV_ICONS.shield)}
-            ${this.sidebarProjectBtnHtml('plugins', '厂商插件', NAV_ICONS.puzzle)}
-
-            <div class="of-sidebar-group-label">设备与方案</div>
-            ${this.navBtnHtml('device_log', 'ADB 设备日志', NAV_ICONS.terminal)}
-            ${this.navBtnHtml('schemes', '自动化方案', NAV_ICONS.pipeline)}
-          </nav>
-
-          <div class="of-sidebar-foot">
-            ${this.navBtnHtml('app_logs', '运行日志', NAV_ICONS.docLog)}
-            ${this.navBtnHtml('settings', '设置', NAV_ICONS.sliders)}
-          </div>
-        </aside>
-
-        <main class="of-main-area">
-          <header class="of-top-bar">
-            <div class="of-top-left">
-              ${
-                sectionTools
-                  ? `<div class="of-tool-pills" role="tablist" aria-label="${esc(title)}子工具">
+            ${
+              sectionTools
+                ? `<div class="of-ide-subbar">
+                    <div class="of-tool-pills" role="tablist" aria-label="${esc(title)}子工具">
                       ${sectionTools
                         .map(
                           (tool) => `
@@ -2026,60 +2076,26 @@ export class OmniForgeApp {
                         </button>`,
                         )
                         .join('')}
-                    </div>`
-                  : `<div class="of-top-title-group">
-                      <h1>${esc(title)}</h1>
-                      <div class="of-top-subtitle">${esc(subtitle)}</div>
-                    </div>`
-              }
-            </div>
+                    </div>
+                  </div>`
+                : ''
+            }
 
-            <div class="of-top-actions">
-              <div class="of-quick-search-wrap">
-                <input type="search" class="of-quick-search-input" data-action="feature-search"
-                  placeholder="Ctrl+K 快速搜索功能…"
-                  value="${esc(this.featureSearchQuery)}" />
-                <div data-role="quick-search-results">${this.renderQuickSearchResultsHtml()}</div>
+            <section class="of-scroll-content" data-role="zone-body">
+              <div class="of-zone-container ${this.activeZone === 'app_logs' || this.activeZone === 'device_log' || this.activeZone === 'porting' ? 'of-zone-wide' : ''}">
+                ${this.activeZone === 'app_logs' ? '<div data-role="logviewer-mount" style="flex:1; display:flex; flex-direction:column;"></div>' : this.renderZoneContentHtml()}
               </div>
-              ${
-                this.updateCheck?.updateAvailable
-                  ? `<button type="button" class="of-status-pill" data-action="goto-updates" title="发现新版本 ${esc(this.updateCheck.latestTag)}，点击前往更新面板">
-                      <span class="of-status-dot busy"></span>
-                      <span>新版本 ${esc(this.updateCheck.latestTag)}</span>
-                    </button>`
-                  : ''
-              }
-              <button type="button" class="of-icon-btn" data-action="quick-hide-tray"
-                title="最小化到系统托盘（后台继续运行）"
-                aria-label="最小化到系统托盘">
-                ${NAV_ICONS.tray}
-              </button>
-              <button type="button" class="of-icon-btn" data-action="quick-toggle-theme"
-                title="切换浅色 / 深色模式（当前：${this.monet.isDark ? '深色' : '浅色'} · ${esc(this.monet.seedHex)}）"
-                aria-label="切换浅色或深色模式">
-                ${this.monet.isDark ? NAV_ICONS.sun : NAV_ICONS.moon}
-              </button>
-              ${
-                this.activeZone === 'app_logs'
-                  ? `<button type="button" class="of-status-pill" data-action="refresh-applogs">刷新缓冲</button>`
-                  : `<button type="button" class="of-status-pill" data-action="goto-applogs" title="点击查看程序运行日志">
-                      <span class="of-status-dot ${runningTasks > 0 ? 'busy' : ''}"></span>
-                      <span>${runningTasks > 0 ? `${runningTasks} 运行中` : '就绪'}</span>
-                    </button>`
-              }
-            </div>
-          </header>
+            </section>
 
-          <section class="of-scroll-content" data-role="zone-body">
-            <div class="of-zone-container ${this.activeZone === 'app_logs' || this.activeZone === 'device_log' || this.activeZone === 'porting' ? 'of-zone-wide' : ''}">
-              ${this.activeZone === 'app_logs' ? '<div data-role="logviewer-mount" style="flex:1; display:flex; flex-direction:column;"></div>' : this.renderZoneContentHtml()}
-            </div>
-          </section>
+            ${renderIdeBottomConsoleHtml(this)}
+          </main>
 
-          <footer class="of-task-bar" data-role="task-footer">
-            ${buildFooterInnerHtml(this.state.tasks, this.state.appVersion || '', this.state.goVersion || '')}
-          </footer>
-        </main>
+          ${this.ideRightCollapsed ? '' : renderIdeRightInspectorHtml(this)}
+        </div>
+
+        <footer class="of-task-bar" data-role="task-footer">
+          ${buildFooterInnerHtml(this.state.tasks, this.state.appVersion || '', this.state.goVersion || '')}
+        </footer>
       </div>
       <div class="of-toast-stack" data-role="alerts-host" aria-live="polite">${this.renderAlertsWithJumpHtml()}</div>
       ${this.showResetConfirm ? renderResetDialogHtml() : ''}
@@ -2091,6 +2107,9 @@ export class OmniForgeApp {
     `;
 
     this.bindShellEvents(appRoot);
+    bindIdePanelEvents(this, appRoot);
+    const consoleBodyEl = appRoot.querySelector<HTMLElement>('[data-role="ide-console-body"]');
+    if (consoleBodyEl) consoleBodyEl.scrollTop = consoleBodyEl.scrollHeight;
 
     const editor = appRoot.querySelector<HTMLElement>('[data-role="prop-editor"]');
     if (editor) {
@@ -2185,7 +2204,7 @@ export class OmniForgeApp {
       case 'projects':
         return this.renderProjectsZone();
       case 'porting':
-        return renderPortingZone(this);
+        return renderPortingZone(this, !this.ideRightCollapsed);
       case 'device_log':
         return renderDeviceLogZone(this);
       case 'schemes':
@@ -4338,53 +4357,42 @@ export class OmniForgeApp {
   }
 
   private bindShellEvents(root: HTMLElement): void {
-    // Sidebar & Layout G shell navigation
-    root.querySelector('[data-action="toggle-sidebar"]')?.addEventListener('click', () => {
-      this.sidebarCollapsed = !this.sidebarCollapsed;
-      try {
-        window.localStorage.setItem('of_sidebar_collapsed', this.sidebarCollapsed ? '1' : '0');
-      } catch {
-        // Ignore storage restrictions
-      }
-      this.render();
+    // Sidebar & IDE shell navigation
+    root.querySelectorAll('[data-action="toggle-sidebar"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.sidebarCollapsed = !this.sidebarCollapsed;
+        try {
+          window.localStorage.setItem('of_sidebar_collapsed', this.sidebarCollapsed ? '1' : '0');
+        } catch {
+          // Ignore storage restrictions
+        }
+        this.render();
+      });
     });
 
     root.querySelector<HTMLSelectElement>('[data-action="sidebar-switch-wt"]')?.addEventListener('change', (ev) => {
       const val = (ev.currentTarget as HTMLSelectElement).value;
       if (!val) return;
-      if (this.studioWorkTree !== val) {
-        this.repackOutName = '';
-      }
-      this.studioWorkTree = val;
-      this.studioWorkTreeManual = false;
-      this.studioManualFilesystem = '';
-      this.studioManualPartition = '';
-      this.propForceSwitch = true;
-      if (this.debloatWorkTree !== val) {
-        this.debloatWorkTree = val;
-        this.debloatScanId = '';
-        this.debloatSelected.clear();
-        this.debloatRemoveConfirmed = false;
-        this.debloatLastChecklist = null;
-      }
-      if (this.sysModWorkTree !== val) {
-        this.sysModWorkTree = val;
-        this.sysModDiff = null;
-        this.sysModSelectedFiles?.clear();
-        this.sysModSelectedProps?.clear();
-      }
-      if (this.semanticWorkTree !== val) {
-        this.semanticWorkTree = val;
-        this.semanticScan = null;
-        this.semanticOdexSelected.clear();
-      }
+      this.setActiveEditWorkTree(val);
       this.render();
     });
 
     root.querySelector('[data-action="quick-toggle-theme"]')?.addEventListener('click', () => {
+      markUserChosenTheme(true);
       const nextMode = this.monet?.isDark ? 'light' : 'dark';
       void this.saveSettings((d) => {
         d.appearance.themeMode = nextMode;
+        if (d.appearance.seedColorSource === 'system') {
+          d.appearance.seedColorSource = 'custom';
+          d.appearance.customSeedHex = this.monet?.seedHex || '#E87A24';
+        }
+      });
+    });
+
+    root.querySelectorAll<HTMLElement>('[data-zone]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.zone as NavZone | undefined;
+        if (target) this.switchZone(target);
       });
     });
 
@@ -5930,27 +5938,6 @@ export class OmniForgeApp {
     });
 
     this.bindFooterEvents(root);
-  }
-
-  private sidebarProjectBtnHtml(tab: ProjectSubTab, label: string, svg: string, showDot = false): string {
-    const active = this.activeZone === 'projects' && this.projectTab === tab;
-    return `
-      <button type="button" class="of-sidebar-nav-btn ${active ? 'active' : ''}"
-        data-sidebar-project-tab="${tab}" title="${esc(label)}" aria-current="${active ? 'page' : 'false'}">
-        ${svg}
-        <span class="of-nav-text" style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(label)}</span>
-        ${showDot ? `<span class="of-subtab-dot" title="有运行中任务或可续做断点"></span>` : ''}
-      </button>`;
-  }
-
-  private navBtnHtml(zone: NavZone, label: string, svg: string): string {
-    const active = this.activeZone === zone;
-    return `
-      <button type="button" class="of-sidebar-nav-btn ${active ? 'active' : ''}"
-        data-nav="${zone}" title="${esc(label)}" aria-current="${active ? 'page' : 'false'}">
-        ${svg}
-        <span class="of-nav-text" style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(label)}</span>
-      </button>`;
   }
 }
 

@@ -378,7 +378,7 @@ export const BUILTIN_STEPS_DICT: Array<{ step: string; params: string; desc: str
   { step: 'export', params: 'dest, name_template', desc: '按命名模板输出成品到指定目录' },
 ];
 
-export const SEED_PRESETS = ['#3B68FF', '#006A60', '#6750A4', '#984061', '#8F4C00', '#2E6C00'];
+export const SEED_PRESETS = ['#E87A24', '#D97706', '#006A60', '#3B68FF', '#6750A4', '#984061'];
 
 export interface BrowserPage {
   source: string;

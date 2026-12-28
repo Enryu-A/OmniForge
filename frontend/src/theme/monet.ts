@@ -6,7 +6,26 @@
 import { argbFromHex, hexFromArgb, themeFromSourceColor } from '@material/material-color-utilities';
 import type { AppearanceConfig, SystemThemeInfo } from '../types/models';
 
-export const DEFAULT_FALLBACK_SEED = '#3B68FF';
+export const DEFAULT_FALLBACK_SEED = '#E87A24';
+export const THEME_USER_CHOSEN_KEY = 'of_theme_user_chosen_v17';
+
+export function hasUserChosenTheme(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(THEME_USER_CHOSEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markUserChosenTheme(chosen = true): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (chosen) localStorage.setItem(THEME_USER_CHOSEN_KEY, '1');
+    else localStorage.removeItem(THEME_USER_CHOSEN_KEY);
+  } catch {
+    // Ignore storage restrictions
+  }
+}
 
 export interface ResolvedMonetTheme {
   seedHex: string;
@@ -42,6 +61,16 @@ export function resolveActiveSeedAndDark(
   sysTheme: SystemThemeInfo,
   mediaPrefersDark: boolean,
 ): { seedHex: string; seedOriginLabel: string; isDark: boolean } {
+  // Default v1.7 IDE experience: Warm Dark MD3 + Orange Seed (#E87A24) until the user
+  // explicitly customizes theme/seed in Settings (preserving zero backend logic changes).
+  if (!hasUserChosenTheme()) {
+    return {
+      seedHex: DEFAULT_FALLBACK_SEED,
+      seedOriginLabel: `MD3 暖橙深色默认 (${DEFAULT_FALLBACK_SEED})`,
+      isDark: true,
+    };
+  }
+
   let seedHex = DEFAULT_FALLBACK_SEED;
   let seedOriginLabel = '内置默认种子色';
 
@@ -51,7 +80,7 @@ export function resolveActiveSeedAndDark(
       seedOriginLabel = sysTheme.accentSource;
     } else {
       seedHex = DEFAULT_FALLBACK_SEED;
-      seedOriginLabel = '系统强调色未读到 · 已回退默认种子色';
+      seedOriginLabel = '系统强调色未读到 · 已回退暖橙默认色';
     }
   } else {
     seedHex = normalizeHex(appearance.customSeedHex);
@@ -110,14 +139,14 @@ export function computeMonetTheme(
         '--md-sys-color-error-container': tone(e, 30),
         '--md-sys-color-on-error-container': tone(e, 90),
 
-        '--md-sys-color-surface': tone(n, 10),
-        '--md-sys-color-surface-dim': tone(n, 8),
-        '--md-sys-color-surface-bright': tone(n, 26),
-        '--md-sys-color-surface-container-lowest': tone(n, 7),
-        '--md-sys-color-surface-container-low': tone(n, 13),
-        '--md-sys-color-surface-container': tone(n, 16),
-        '--md-sys-color-surface-container-high': tone(n, 20),
-        '--md-sys-color-surface-container-highest': tone(n, 24),
+        '--md-sys-color-surface': tone(n, 8),
+        '--md-sys-color-surface-dim': tone(n, 6),
+        '--md-sys-color-surface-bright': tone(n, 24),
+        '--md-sys-color-surface-container-lowest': tone(n, 4),
+        '--md-sys-color-surface-container-low': tone(n, 11),
+        '--md-sys-color-surface-container': tone(n, 14),
+        '--md-sys-color-surface-container-high': tone(n, 18),
+        '--md-sys-color-surface-container-highest': tone(n, 22),
 
         '--md-sys-color-on-surface': tone(n, 92),
         '--md-sys-color-on-surface-variant': tone(nv, 76),

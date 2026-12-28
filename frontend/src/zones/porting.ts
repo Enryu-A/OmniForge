@@ -180,7 +180,121 @@ function buildOrderWarnings(board: PortingBoard): string[] {
   return warnings;
 }
 
-export function renderPortingZone(app: OmniForgeApp): string {
+function renderCardDrawerHtml(app: OmniForgeApp, active: PortingBoard, selectedCard: PortingCard): string {
+  const catalog = app.portingCatalog;
+  return `
+    <aside class="of-kanban-drawer md3-card" aria-label="卡片详情面板">
+      <div class="md3-card-header">
+        <div>
+          <h3 class="md3-card-title">${esc(selectedCard.title)}</h3>
+          <p class="md3-card-desc md3-mono">${esc(selectedCard.type)} · ${esc(selectedCard.id)}</p>
+        </div>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="close-drawer">关闭</button>
+      </div>
+
+      <div class="of-kanban-drawer-body">
+        <div class="of-setting-row">
+          <div style="flex:1; min-width:0;">
+            <label class="of-setting-label" for="porting-card-title">卡片标题</label>
+            <input id="porting-card-title" type="text" class="md3-input" style="width:100%; margin-top:6px;"
+              data-porting-drawer-field="title" value="${esc(selectedCard.title)}" />
+          </div>
+        </div>
+
+        <div class="of-setting-row">
+          <div style="flex:1; min-width:0;">
+            <label class="of-setting-label" for="porting-card-col">所在列（决定执行顺序）</label>
+            <select id="porting-card-col" class="md3-select" style="width:100%; margin-top:6px;" data-porting-drawer-field="column">
+              ${PORTING_COLUMNS.map(
+                (c) =>
+                  `<option value="${c.id}" ${c.id === selectedCard.column ? 'selected' : ''}>${esc(c.label)}列</option>`,
+              ).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="of-setting-row">
+          <div>
+            <div class="of-setting-label">启用此卡片</div>
+            <div class="of-setting-sub">关闭后将标为「已跳过」，点击「运行全部」时自动跳过。</div>
+          </div>
+          <label class="md3-switch">
+            <input type="checkbox" data-porting-drawer-field="enabled" ${selectedCard.enabled ? 'checked' : ''} ${selectedCard.status === 'running' ? 'disabled' : ''} />
+            <span class="md3-switch-track"></span>
+            <span class="md3-switch-thumb"></span>
+          </label>
+        </div>
+
+        <div class="of-setting-row">
+          <div style="flex:1; min-width:0;">
+            <label class="of-setting-label" for="porting-card-note">卡片备注（为什么这么配，分享配方时会带上）</label>
+            <textarea id="porting-card-note" class="md3-input" style="width:100%; height:84px; padding:8px 10px; margin-top:6px; resize:vertical;"
+              data-porting-drawer-field="note" placeholder="记录适配原因、机型差异或注意事项…">${esc(selectedCard.note || '')}</textarea>
+          </div>
+        </div>
+
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin:6px 0;">
+          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-porting-run-card="${esc(selectedCard.id)}" ${selectedCard.status === 'running' || active.runState?.running ? 'disabled' : ''}>单卡运行</button>
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-resume-from="${esc(selectedCard.id)}" ${active.runState?.running ? 'disabled' : ''}>从此卡继续执行</button>
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-share-single-card="${esc(selectedCard.id)}">分享此卡</button>
+          ${
+            selectedCard.snapshotId
+              ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-rollback-snap-full="${esc(selectedCard.snapshotId)}">回滚到此卡执行前</button>`
+              : ''
+          }
+          ${
+            selectedCard.status === 'failed'
+              ? `<button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-jump-log="${esc(selectedCard.lastRun?.errorCode || '')}">查看报错日志</button>`
+              : ''
+          }
+        </div>
+        ${
+          selectedCard.lastRun
+            ? `<div class="md3-card-filled" style="margin-bottom:6px; font-size:12px;">
+                <div><strong>最近运行：</strong>${esc(selectedCard.lastRun.summary || selectedCard.lastRun.errorMessage || '完成')} (${selectedCard.lastRun.elapsedMs || 0} ms)</div>
+                ${
+                  selectedCard.lastRun.outputPaths?.length
+                    ? `<div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
+                        ${selectedCard.lastRun.outputPaths
+                          .map(
+                            (p) =>
+                              `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm of-kanban-mini-btn" data-open-path="${esc(p)}">打开产物</button>`,
+                          )
+                          .join('')}
+                      </div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+
+        ${
+          renderPortingCardPanelHtml(app, active, selectedCard) ||
+          renderModifyOrOutputPanelHtml(app, active, selectedCard) ||
+          renderReleaseNotesPanelHtml(app, active, selectedCard) ||
+          `<div class="md3-card-filled" style="margin-top:8px;">
+            <div class="of-setting-label" style="margin-bottom:4px;">卡片参数配置</div>
+            <div class="of-setting-sub">
+              ${esc(catalog.find((e) => e.type === selectedCard.type)?.shortDesc || '通用移植步骤卡片')}
+            </div>
+            <div class="of-setting-sub" style="margin-top:8px;">
+              卡片当前状态：<strong>${esc(cardStatusMeta(selectedCard.enabled ? selectedCard.status : 'skipped').label)}</strong>
+            </div>
+          </div>`
+        }
+      </div>
+    </aside>`;
+}
+
+export function renderPortingCardInspectorHtml(app: OmniForgeApp): string {
+  const active = app.getActivePortingBoard();
+  if (!active) return '';
+  const selectedCard = active.cards.find((c) => c.id === app.portingSelectedCardId) || null;
+  if (!selectedCard) return '';
+  return renderCardDrawerHtml(app, active, selectedCard);
+}
+
+export function renderPortingZone(app: OmniForgeApp, externalInspector = false): string {
   const boards = app.portingBoards;
   const active = app.getActivePortingBoard();
   const catalog = app.portingCatalog;
@@ -398,110 +512,7 @@ export function renderPortingZone(app: OmniForgeApp): string {
       </section>`;
   }).join('');
 
-  const drawerHtml = selectedCard
-    ? `
-    <aside class="of-kanban-drawer md3-card" aria-label="卡片详情面板">
-      <div class="md3-card-header">
-        <div>
-          <h3 class="md3-card-title">${esc(selectedCard.title)}</h3>
-          <p class="md3-card-desc md3-mono">${esc(selectedCard.type)} · ${esc(selectedCard.id)}</p>
-        </div>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="close-drawer">关闭</button>
-      </div>
-
-      <div class="of-kanban-drawer-body">
-        <div class="of-setting-row">
-          <div style="flex:1; min-width:0;">
-            <label class="of-setting-label" for="porting-card-title">卡片标题</label>
-            <input id="porting-card-title" type="text" class="md3-input" style="width:100%; margin-top:6px;"
-              data-porting-drawer-field="title" value="${esc(selectedCard.title)}" />
-          </div>
-        </div>
-
-        <div class="of-setting-row">
-          <div style="flex:1; min-width:0;">
-            <label class="of-setting-label" for="porting-card-col">所在列（决定执行顺序）</label>
-            <select id="porting-card-col" class="md3-select" style="width:100%; margin-top:6px;" data-porting-drawer-field="column">
-              ${PORTING_COLUMNS.map(
-                (c) =>
-                  `<option value="${c.id}" ${c.id === selectedCard.column ? 'selected' : ''}>${esc(c.label)}列</option>`,
-              ).join('')}
-            </select>
-          </div>
-        </div>
-
-        <div class="of-setting-row">
-          <div>
-            <div class="of-setting-label">启用此卡片</div>
-            <div class="of-setting-sub">关闭后将标为「已跳过」，点击「运行全部」时自动跳过。</div>
-          </div>
-          <label class="md3-switch">
-            <input type="checkbox" data-porting-drawer-field="enabled" ${selectedCard.enabled ? 'checked' : ''} ${selectedCard.status === 'running' ? 'disabled' : ''} />
-            <span class="md3-switch-track"></span>
-            <span class="md3-switch-thumb"></span>
-          </label>
-        </div>
-
-        <div class="of-setting-row">
-          <div style="flex:1; min-width:0;">
-            <label class="of-setting-label" for="porting-card-note">卡片备注（为什么这么配，分享配方时会带上）</label>
-            <textarea id="porting-card-note" class="md3-input" style="width:100%; height:84px; padding:8px 10px; margin-top:6px; resize:vertical;"
-              data-porting-drawer-field="note" placeholder="记录适配原因、机型差异或注意事项…">${esc(selectedCard.note || '')}</textarea>
-          </div>
-        </div>
-
-        <div style="display:flex; gap:6px; flex-wrap:wrap; margin:6px 0;">
-          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-porting-run-card="${esc(selectedCard.id)}" ${selectedCard.status === 'running' || active.runState?.running ? 'disabled' : ''}>单卡运行</button>
-          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-resume-from="${esc(selectedCard.id)}" ${active.runState?.running ? 'disabled' : ''}>从此卡继续执行</button>
-          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-share-single-card="${esc(selectedCard.id)}">分享此卡</button>
-          ${
-            selectedCard.snapshotId
-              ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-rollback-snap-full="${esc(selectedCard.snapshotId)}">回滚到此卡执行前</button>`
-              : ''
-          }
-          ${
-            selectedCard.status === 'failed'
-              ? `<button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-jump-log="${esc(selectedCard.lastRun?.errorCode || '')}">查看报错日志</button>`
-              : ''
-          }
-        </div>
-        ${
-          selectedCard.lastRun
-            ? `<div class="md3-card-filled" style="margin-bottom:6px; font-size:12px;">
-                <div><strong>最近运行：</strong>${esc(selectedCard.lastRun.summary || selectedCard.lastRun.errorMessage || '完成')} (${selectedCard.lastRun.elapsedMs || 0} ms)</div>
-                ${
-                  selectedCard.lastRun.outputPaths?.length
-                    ? `<div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
-                        ${selectedCard.lastRun.outputPaths
-                          .map(
-                            (p) =>
-                              `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm of-kanban-mini-btn" data-open-path="${esc(p)}">打开产物</button>`,
-                          )
-                          .join('')}
-                      </div>`
-                    : ''
-                }
-              </div>`
-            : ''
-        }
-
-        ${
-          renderPortingCardPanelHtml(app, active, selectedCard) ||
-          renderModifyOrOutputPanelHtml(app, active, selectedCard) ||
-          renderReleaseNotesPanelHtml(app, active, selectedCard) ||
-          `<div class="md3-card-filled" style="margin-top:8px;">
-            <div class="of-setting-label" style="margin-bottom:4px;">卡片参数配置</div>
-            <div class="of-setting-sub">
-              ${esc(catalog.find((e) => e.type === selectedCard.type)?.shortDesc || '通用移植步骤卡片')}
-            </div>
-            <div class="of-setting-sub" style="margin-top:8px;">
-              卡片当前状态：<strong>${esc(cardStatusMeta(selectedCard.enabled ? selectedCard.status : 'skipped').label)}</strong>
-            </div>
-          </div>`
-        }
-      </div>
-    </aside>`
-    : '';
+  const drawerHtml = !externalInspector && selectedCard ? renderCardDrawerHtml(app, active, selectedCard) : '';
 
   const bottomBarHtml = `
     <div class="of-kanban-bottom-bar md3-card-filled">
@@ -595,7 +606,7 @@ export function renderPortingZone(app: OmniForgeApp): string {
           ? `<div class="of-alert-info" style="margin:0;">${warnings.map((w) => `<div>${esc(w)}</div>`).join('')}</div>`
           : ''
       }
-      <div class="of-kanban-workspace ${selectedCard ? 'with-drawer' : ''}">
+      <div class="of-kanban-workspace ${!externalInspector && selectedCard ? 'with-drawer' : ''}">
         <div class="of-kanban-board-scroll">
           <div class="of-kanban-columns">
             ${columnsHtml}
@@ -796,6 +807,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
       const cardId = el.dataset.portingFocusCard;
       if (!cardId) return;
       app.portingSelectedCardId = cardId;
+      app.ideRightCollapsed = false;
       app.render();
       requestAnimationFrame(() => {
         const cardEl = document.querySelector<HTMLElement>(`[data-porting-card="${CSS.escape(cardId)}"]`);
@@ -952,6 +964,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
       const cardId = el.dataset.portingSelectCard;
       if (!cardId) return;
       app.portingSelectedCardId = cardId;
+      app.ideRightCollapsed = false;
       app.render();
     });
   });

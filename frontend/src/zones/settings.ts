@@ -1,5 +1,6 @@
 import { Backend } from '../bridge/backend';
 import type { OmniForgeApp } from '../main';
+import { DEFAULT_FALLBACK_SEED, markUserChosenTheme } from '../theme/monet';
 import type { CloseAction, ThemeMode } from '../types/models';
 import { SEED_PRESETS } from '../ui/catalog';
 import { esc, formatBytes, pathRowHtml, sourceBadgeHtml, swatchRowHtml } from '../ui/format';
@@ -144,7 +145,10 @@ export function renderSettingsZone(app: OmniForgeApp): string {
     <div class="md3-card">
       <div class="md3-card-header">
         <h2 class="md3-card-title">外观与主题配色</h2>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="refresh-systheme">重新读取系统色</button>
+        <div class="of-super-controls">
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="reset-orange-theme">默认暖橙深色</button>
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="refresh-systheme">重新读取系统色</button>
+        </div>
       </div>
 
       <div class="of-setting-row">
@@ -514,6 +518,15 @@ export function renderSettingsZone(app: OmniForgeApp): string {
 
 export function bindSettingsEvents(app: OmniForgeApp, root: HTMLElement): void {
   // Settings Zone actions
+  root.querySelector('[data-action="reset-orange-theme"]')?.addEventListener('click', () => {
+    markUserChosenTheme(true);
+    void app.saveSettings((d) => {
+      d.appearance.themeMode = 'dark';
+      d.appearance.seedColorSource = 'custom';
+      d.appearance.customSeedHex = DEFAULT_FALLBACK_SEED;
+    });
+  });
+
   root.querySelector('[data-action="refresh-systheme"]')?.addEventListener('click', async () => {
     const res = await Backend.refreshSystemTheme();
     if (res.ok && res.data && app.state) {
@@ -527,6 +540,7 @@ export function bindSettingsEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll<HTMLButtonElement>('[data-theme-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      markUserChosenTheme(true);
       const mode = btn.dataset.themeMode as ThemeMode;
       void app.saveSettings((d) => {
         d.appearance.themeMode = mode;
@@ -536,6 +550,7 @@ export function bindSettingsEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll<HTMLButtonElement>('[data-seed-src]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      markUserChosenTheme(true);
       const src = btn.dataset.seedSrc as 'system' | 'custom';
       void app.saveSettings((d) => {
         d.appearance.seedColorSource = src;
@@ -547,6 +562,7 @@ export function bindSettingsEvents(app: OmniForgeApp, root: HTMLElement): void {
     btn.addEventListener('click', () => {
       const hex = btn.dataset.seedPreset;
       if (!hex) return;
+      markUserChosenTheme(true);
       void app.saveSettings((d) => {
         d.appearance.seedColorSource = 'custom';
         d.appearance.customSeedHex = hex;
@@ -556,6 +572,7 @@ export function bindSettingsEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelector<HTMLInputElement>('[data-role="seed-picker"]')?.addEventListener('change', (ev) => {
     const val = (ev.target as HTMLInputElement).value;
+    markUserChosenTheme(true);
     void app.saveSettings((d) => {
       d.appearance.seedColorSource = 'custom';
       d.appearance.customSeedHex = val;
@@ -565,9 +582,10 @@ export function bindSettingsEvents(app: OmniForgeApp, root: HTMLElement): void {
   root.querySelector<HTMLInputElement>('[data-role="seed-hex-input"]')?.addEventListener('change', (ev) => {
     const val = (ev.target as HTMLInputElement).value.trim();
     if (!/^#[0-9A-Fa-f]{6}$/.test(val)) {
-      app.showError({ code: 'OF-1005', userMessage: '请输入有效的 6 位十六进制颜色值（如 #3B68FF）。' });
+      app.showError({ code: 'OF-1005', userMessage: '请输入有效的 6 位十六进制颜色值（如 #E87A24）。' });
       return;
     }
+    markUserChosenTheme(true);
     void app.saveSettings((d) => {
       d.appearance.seedColorSource = 'custom';
       d.appearance.customSeedHex = val.toUpperCase();
