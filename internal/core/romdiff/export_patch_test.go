@@ -22,32 +22,53 @@ func TestExportDiffToModuleZIPAndPortingRules(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(right, "system", "etc", "custom.xml"), []byte("<cfg/>"), 0o644)
 	_ = os.WriteFile(filepath.Join(left, "system", "etc", "removed.xml"), []byte("<old/>"), 0o644)
 
+	// Verify > 2 MiB large file streams at full size (never 0-byte truncated) and update-binary calls install_module
+	largePayload := make([]byte, (2<<20)+128*1024)
+	for i := range largePayload {
+		largePayload[i] = byte(i % 251)
+	}
+	_ = os.WriteFile(filepath.Join(right, "system", "etc", "large_blob.bin"), largePayload, 0o644)
+
 	res, err := ExportDiffToModuleZIP(
 		context.Background(),
 		"directory",
 		left,
 		right,
-		[]string{"system/build.prop", "system/etc/custom.xml", "system/etc/removed.xml"},
+		[]string{"system/build.prop", "system/etc/custom.xml", "system/etc/large_blob.bin", "system/etc/removed.xml"},
 		outDir,
 		"DiffTestMod",
 	)
 	if err != nil {
 		t.Fatalf("ExportDiffToModuleZIP failed: %v", err)
 	}
-	if res.OverlayFiles != 1 || res.PropCount != 2 {
-		t.Fatalf("expected 1 overlay file & 2 props, got %+v", res)
+	if res.OverlayFiles != 2 || res.PropCount != 2 {
+		t.Fatalf("expected 2 overlay files & 2 props, got %+v", res)
 	}
 	zr, err := zip.OpenReader(res.ZipPath)
 	if err != nil {
 		t.Fatalf("open zip failed: %v", err)
 	}
 	defer zr.Close()
-	entries := map[string]bool{}
+	entries := map[string]uint64{}
+	var hasInstallModule bool
 	for _, f := range zr.File {
-		entries[f.Name] = true
+		entries[f.Name] = f.UncompressedSize64
+		if f.Name == "META-INF/com/google/android/update-binary" {
+			rc, _ := f.Open()
+			buf := make([]byte, 1024)
+			n, _ := rc.Read(buf)
+			_ = rc.Close()
+			hasInstallModule = strings.Contains(string(buf[:n]), "install_module")
+		}
 	}
-	for _, want := range []string{"module.prop", "system.prop", "system/etc/custom.xml"} {
-		if !entries[want] {
+	if !hasInstallModule {
+		t.Fatalf("update-binary must invoke install_module for Magisk/KSU/APatch")
+	}
+	if entries["system/etc/large_blob.bin"] != uint64(len(largePayload)) {
+		t.Fatalf("large file truncated! expected %d bytes, got %d", len(largePayload), entries["system/etc/large_blob.bin"])
+	}
+	for _, want := range []string{"module.prop", "system.prop", "customize.sh", "system/etc/custom.xml"} {
+		if _, ok := entries[want]; !ok {
 			t.Fatalf("missing expected entry %s in module zip: %v", want, entries)
 		}
 	}

@@ -572,6 +572,9 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
         </select>
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-read-info" ${app.devSelectedSerial ? '' : 'disabled'}>读取设备全景概览</button>
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-forceadb-diagnose" ${app.devSelectedSerial && !app.devForceADBDiagBusy ? '' : 'disabled'}>${app.devForceADBDiagBusy ? '体检中…' : '强开 ADB 分层体检'}</button>
+      </div>
+      <div class="of-super-controls" style="margin-top:6px;">
+        <span class="of-setting-sub" style="font-size:11.5px;">无线调试：</span>
         <input type="text" class="md3-input md3-mono" style="width:min(100%, 170px); max-width:100%;" data-dev-field="wirelessAddr" placeholder="无线 IP:端口" value="${esc(app.devWirelessAddr)}" />
         <input type="text" class="md3-input md3-mono" style="width:110px;" data-dev-field="wirelessCode" placeholder="配对码(选填)" value="${esc(app.devWirelessCode)}" />
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-pair" ${app.devWirelessAddr && app.devWirelessCode ? '' : 'disabled'}>无线配对</button>
@@ -897,6 +900,8 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
       if (pairBtn) pairBtn.disabled = !(app.devWirelessAddr.trim() && app.devWirelessCode.trim());
       const connBtn = root.querySelector<HTMLButtonElement>('[data-action="dev-connect"]');
       if (connBtn) connBtn.disabled = !app.devWirelessAddr.trim();
+      const saveWirelessBtn = root.querySelector<HTMLButtonElement>('[data-action="dev-wireless-save"]');
+      if (saveWirelessBtn) saveWirelessBtn.disabled = !app.devWirelessAddr.trim();
     });
   });
   const propFilterInput = root.querySelector<HTMLInputElement>('[data-action="dev-prop-filter"]');
@@ -1443,12 +1448,23 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
       );
       if (res.error) return app.showError(res.error);
       if (res.data) {
+        const wantPart = remotePath.toLowerCase().startsWith('/vendor/') ? 'vendor' : 'system';
+        const matchedWt =
+          app.partitionWorkTrees.find((w) => (w.partition || '').toLowerCase() === wantPart)?.workTree ||
+          app.studioWorkTree ||
+          app.partitionWorkTrees[0]?.workTree ||
+          '';
         app.compareMode = 'directory';
-        app.comparePaths = [res.data, app.studioWorkTree || app.partitionWorkTrees[0]?.workTree || ''];
-        app.activeZone = 'projects';
+        app.comparePaths = [res.data, matchedWt];
+        app.compareId = '';
+        app.compareSelectedPaths.clear();
+        app.compareExportResult = null;
+        app.compareInspectPath = '';
+        app.compareInspectDiff = null;
         app.projectTab = 'packages';
+        app.activeToolByTab.packages = 'mod-compare';
+        app.switchZone('projects');
         app.showNotice(`已只读拉取实机 ${remotePath} 并载入深度对比基准侧！`);
-        app.render();
       }
     });
   });

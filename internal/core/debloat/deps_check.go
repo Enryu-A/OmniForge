@@ -80,7 +80,7 @@ func CheckRemovalDependencies(workTree string, selectedRelPaths []string, allApp
 	}
 	if strings.TrimSpace(workTree) != "" && len(targetPkgs) > 0 {
 		_ = filepath.WalkDir(workTree, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
 			low := strings.ToLower(filepath.ToSlash(p))
@@ -98,7 +98,7 @@ func CheckRemovalDependencies(workTree string, selectedRelPaths []string, allApp
 			text := string(raw)
 			relFile, _ := filepath.Rel(workTree, p)
 			for _, pkg := range targetPkgs {
-				if strings.Contains(text, pkg) {
+				if containsPackageToken(text, pkg) {
 					etcRefs[strings.ToLower(pkg)] = append(etcRefs[strings.ToLower(pkg)], filepath.ToSlash(relFile))
 				}
 			}
@@ -151,4 +151,34 @@ func CheckRemovalDependencies(workTree string, selectedRelPaths []string, allApp
 		rep.Summary = fmt.Sprintf("依赖反查发现 %d 项潜在风险（含高危组件或系统配置引用），请先逐条核对。", rep.ConflictCount)
 	}
 	return rep
+}
+
+func isPkgChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+// containsPackageToken checks for whole-token occurrences of pkg so "com.android.chrome"
+// does not falsely match "com.android.chromecast".
+func containsPackageToken(text, pkg string) bool {
+	if pkg == "" || len(text) < len(pkg) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(text[offset:], pkg)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(pkg)
+		leftOK := start == 0 || !isPkgChar(text[start-1])
+		rightOK := end == len(text) || !isPkgChar(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+		if offset >= len(text) {
+			return false
+		}
+	}
 }

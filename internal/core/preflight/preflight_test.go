@@ -21,6 +21,18 @@ func TestRunAuditTrafficLightScoring(t *testing.T) {
 		t.Fatalf("expected red overall status with yellow warnings, got %+v", rep)
 	}
 
+	// Cross-FS fstab mismatch must trigger RED!
+	fstabDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(fstabDir, "fstab.qcom"), []byte("system / erofs ro wait,avb=vbmeta\n"), 0o644)
+	fsRep := RunAudit(AuditRequest{
+		FstabDir:        fstabDir,
+		TargetFS:        "ext4",
+		ErofsCompressor: "lzma,6",
+	})
+	if fsRep.OverallStatus != "red" || fsRep.RedCount == 0 || fsRep.YellowCount == 0 {
+		t.Fatalf("expected red for cross-fs fstab mismatch + yellow for lzma,6, got %+v", fsRep)
+	}
+
 	// Clean worktree + fitting super budget + lz4hc,4 => overall green
 	cleanWT := t.TempDir()
 	_ = os.WriteFile(filepath.Join(cleanWT, "build.prop"), []byte("ro.adb.secure=1\n"), 0o644)

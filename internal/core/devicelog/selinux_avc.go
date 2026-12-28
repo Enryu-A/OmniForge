@@ -46,6 +46,12 @@ var (
 	tclassRe    = regexp.MustCompile(`tclass=([a-zA-Z0-9_.-]+)`)
 )
 
+// hasAVCDenied matches both single-space ("avc: denied") and standard Android kernel double-space ("avc:  denied") audit logs.
+func hasAVCDenied(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "avc:") && strings.Contains(low, "denied") && avcDeniedRe.MatchString(s)
+}
+
 // ExtractSELinuxPolicy parses all `avc: denied` lines in `lines` and merges permissions per
 // (scontext, tcontext, tclass) into deduplicated SELinux `allow` rules.
 func ExtractSELinuxPolicy(lines []ParsedLine) SELinuxPolicyExtract {
@@ -64,7 +70,7 @@ func ExtractSELinuxPolicy(lines []ParsedLine) SELinuxPolicyExtract {
 		if text == "" {
 			text = l.Message
 		}
-		if !strings.Contains(strings.ToLower(text), "avc: denied") {
+		if !hasAVCDenied(text) {
 			continue
 		}
 		pm := avcDeniedRe.FindStringSubmatch(text)
@@ -227,7 +233,7 @@ func DetectPortingDiagnostics(lines []ParsedLine) []PortingDiagnosticHint {
 			title:      "检测到 SELinux avc: denied 拦截",
 			suggestion: "点击下方「提取 SELinux 策略 (.te)」即可自动合并去重并生成 allow 补丁规则，支持一键导出或发送到移植看板 SELinux 卡片。",
 			match: func(_, lowMsg string) bool {
-				return strings.Contains(lowMsg, "avc: denied")
+				return strings.Contains(lowMsg, "avc:") && strings.Contains(lowMsg, "denied")
 			},
 		},
 	}
@@ -240,7 +246,7 @@ func DetectPortingDiagnostics(lines []ParsedLine) []PortingDiagnosticHint {
 		"bpf_kernel_mismatch":        "bpf_",
 		"appzygote_crash":            "appzygote",
 		"avb_size_or_verity":         "avb_slot_verify",
-		"selinux_avc_denials":        "avc: denied",
+		"selinux_avc_denials":        "avc:",
 	}
 
 	hits := make(map[string]int)
@@ -254,7 +260,11 @@ func DetectPortingDiagnostics(lines []ParsedLine) []PortingDiagnosticHint {
 				hits[r.id]++
 				if samples[r.id] == "" {
 					samples[r.id] = l.Raw
-					sampleIDs[r.id] = uint64(i + 1)
+					if l.ID > 0 {
+						sampleIDs[r.id] = l.ID
+					} else {
+						sampleIDs[r.id] = uint64(i + 1)
+					}
 				}
 			}
 		}

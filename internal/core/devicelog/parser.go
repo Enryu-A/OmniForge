@@ -148,7 +148,7 @@ func detectCrashKind(lvl, tag, msg string) string {
 		(strings.Contains(lowTag, "verity") || strings.Contains(lowMsg, "dm-verity")) && (strings.Contains(lowMsg, "corrupt") || strings.Contains(lowMsg, "error")) {
 		return "AVB_VERITY"
 	}
-	if strings.Contains(lowMsg, "avc: denied") {
+	if strings.Contains(lowMsg, "avc:") && strings.Contains(lowMsg, "denied") {
 		return "SELINUX_DENIAL"
 	}
 	if strings.Contains(lowMsg, "anr in ") || (lowTag == "watchdog" && (lvl == "E" || lvl == "F" || strings.Contains(lowMsg, "killing"))) {
@@ -197,6 +197,7 @@ func AnalyzeLines(lines []ParsedLine) LogAnalysis {
 	}
 
 	zygoteExits := 0
+	var firstZygoteExitLineID uint64
 	lastSegmentEnd := -1
 
 	for i, l := range lines {
@@ -220,6 +221,13 @@ func AnalyzeLines(lines []ParsedLine) LogAnalysis {
 
 		if strings.Contains(lowMsg, "zygote") && (strings.Contains(lowMsg, "exited") || strings.Contains(lowMsg, "died") || strings.Contains(lowMsg, "restarting")) {
 			zygoteExits++
+			if firstZygoteExitLineID == 0 {
+				if l.ID > 0 {
+					firstZygoteExitLineID = l.ID
+				} else {
+					firstZygoteExitLineID = uint64(i + 1)
+				}
+			}
 		}
 
 		if l.IsCrash && len(out.Crashes) < 200 {
@@ -254,8 +262,11 @@ func AnalyzeLines(lines []ParsedLine) LogAnalysis {
 	}
 
 	if zygoteExits >= 2 {
+		if firstZygoteExitLineID == 0 && len(lines) > 0 {
+			firstZygoteExitLineID = lines[0].ID
+		}
 		out.Crashes = append([]CrashMarker{{
-			LineID:  lines[0].ID,
+			LineID:  firstZygoteExitLineID,
 			Kind:    "BOOTLOOP",
 			Tag:     "boot-analyzer",
 			Summary: fmt.Sprintf("检测到 Zygote 进程异常退出/重启 %d 次，疑似卡米/Bootloop！", zygoteExits),

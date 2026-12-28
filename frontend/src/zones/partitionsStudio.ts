@@ -1301,7 +1301,7 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
                             .slice(0, 40)
                             .map(
                               (m) =>
-                                `<tr><td class="md3-mono" style="font-size:11.5px;">${esc(m.fileName)}</td><td class="md3-mono of-setting-sub" style="font-size:11px;">${esc(m.vermagic || '—')}</td><td>${m.vermagicMatches ? '<span class="of-risk-pill of-risk-low">匹配</span>' : `<span class="of-risk-pill of-risk-high">${esc(m.warning || '不匹配')}</span>`}</td></tr>`,
+                                `<tr><td class="md3-mono" style="font-size:11.5px;" title="${esc(m.relPath)}">${esc(m.fileName || m.relPath.split('/').pop() || m.relPath)}</td><td class="md3-mono of-setting-sub" style="font-size:11px;">${esc(m.vermagic || '—')}</td><td>${m.vermagicMatches ? '<span class="of-risk-pill of-risk-low">匹配</span>' : `<span class="of-risk-pill of-risk-high">${esc(m.warning || '不匹配')}</span>`}</td></tr>`,
                             )
                             .join('')}</tbody>
                         </table>
@@ -1455,7 +1455,7 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
             ${selectedVendor.fstabCount > 0 ? `<span class="of-badge of-badge-global">发现 ${selectedVendor.fstabCount} 个 fstab</span>` : ''}
           </div>
           <div class="of-super-controls">
-            <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-inspect-boot-ko="${esc(selectedVendor.workDir)}" data-inspect-boot-banner="">体检 .ko 驱动 vermagic</button>
+            <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-inspect-boot-ko="${esc(selectedVendor.workDir)}" data-inspect-boot-banner="${esc((app.bootWorkDirs.find((b) => b.workDir === app.selectedBootWorkDir) ?? app.bootWorkDirs[0])?.meta.kernelBanner || '')}">体检 .ko 驱动 vermagic</button>
             <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-vboot-to-fstab="${esc(selectedVendor.workDir)}">扫描并修补此目录 fstab</button>
             <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(selectedVendor.workDir)}">打开工程目录</button>
           </div>
@@ -1476,7 +1476,7 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
                             .slice(0, 40)
                             .map(
                               (m) =>
-                                `<tr><td class="md3-mono" style="font-size:11.5px;">${esc(m.fileName)}</td><td class="md3-mono of-setting-sub" style="font-size:11px;">${esc(m.vermagic || '—')}</td><td>${m.vermagicMatches ? '<span class="of-risk-pill of-risk-low">匹配</span>' : `<span class="of-risk-pill of-risk-high">${esc(m.warning || '不匹配')}</span>`}</td></tr>`,
+                                `<tr><td class="md3-mono" style="font-size:11.5px;" title="${esc(m.relPath)}">${esc(m.fileName || m.relPath.split('/').pop() || m.relPath)}</td><td class="md3-mono of-setting-sub" style="font-size:11px;">${esc(m.vermagic || '—')}</td><td>${m.vermagicMatches ? '<span class="of-risk-pill of-risk-low">匹配</span>' : `<span class="of-risk-pill of-risk-high">${esc(m.warning || '不匹配')}</span>`}</td></tr>`,
                             )
                             .join('')}</tbody>
                         </table>
@@ -2113,9 +2113,11 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
       let superPath = app.superSource;
       if (!superPath) {
         const picked = await Backend.pickImageToolFile(false);
-        if (picked.ok && picked.data) superPath = picked.data;
+        if (picked.error) return app.showError(picked.error);
+        if (!picked.data) return;
+        superPath = picked.data;
       }
-      const res = await Backend.simulateSuperFit(imgPath, partName, superPath || '');
+      const res = await Backend.simulateSuperFit(imgPath, partName, superPath);
       if (res.error) return app.showError(res.error);
       app.superFitResult = res.data ?? null;
       if (res.data) app.showNotice(res.data.summary);
@@ -2144,6 +2146,12 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
     if (res.error) return app.showError(res.error);
     if (res.data) {
       app.fstabRootDir = dir;
+      app.fstabLastPatch = null;
+      const scanned = await Backend.scanFstabInDir(dir);
+      if (scanned.ok && scanned.data) {
+        app.fstabFiles = scanned.data;
+        app.selectedFstabRelPath = scanned.data[0]?.relPath ?? '';
+      }
       app.showNotice(res.data.summary);
       app.render();
     }

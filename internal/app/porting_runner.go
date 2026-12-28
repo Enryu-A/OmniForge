@@ -286,6 +286,18 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 				continue
 			}
 
+			// F3: Honor card-level pauseBeforeRun breakpoint during multi-card board runs
+			// (unless the user explicitly resumed starting from this exact card).
+			if !singleOnly && cfgBool(b.Cards[cIdx].Config, "pauseBeforeRun", false) && !(stepIdx == 0 && targetCardID == b.Cards[cIdx].ID) {
+				pct := float64(stepIdx) / float64(len(plan)) * 100.0
+				b.RunState.Running = false
+				b.RunState.CurrentCardID = b.Cards[cIdx].ID
+				b.RunState.LastMessage = fmt.Sprintf("已在断点「%s」暂停，核对后可点击「从此卡继续执行」", b.Cards[cIdx].Title)
+				persistBoard("")
+				rep.Report(pct, b.RunState.LastMessage)
+				return b, nil
+			}
+
 			pct := float64(stepIdx) / float64(len(plan)) * 100.0
 			rep.Report(pct, fmt.Sprintf("[%d/%d] 正在执行：%s", stepIdx+1, len(plan), b.Cards[cIdx].Title))
 			startedAt := time.Now()

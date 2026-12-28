@@ -1483,6 +1483,9 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     if (picked.error) return app.showError(picked.error);
     if (!picked.data) return;
     app.payloadInputPath = picked.data;
+    void Backend.recordRecentFile('archive', picked.data).then((rf) => {
+      if (rf.ok && rf.data) app.recentFiles = rf.data;
+    });
     const insp = await Backend.inspectPayload(picked.data);
     if (insp.error) {
       app.payloadInspect = null;
@@ -1563,22 +1566,83 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
       paths,
     );
     if (res.error) return app.showError(res.error);
-    if (res.data) {
-      const board = app.portingBoards.find((b) => b.id === app.portingActiveBoardId) ?? app.portingBoards[0];
-      if (!board) {
-        app.showNotice(`${res.data.summary}（请先在移植看板新建一个看板以导入）`);
-        return;
-      }
-      const patchCard = board.cards.find((c) => c.type === 'modify_file_patch');
-      if (patchCard && res.data.fileRules.length) {
-        const existing = Array.isArray(patchCard.config.rules) ? (patchCard.config.rules as unknown[]) : [];
-        patchCard.config.rules = [...existing, ...res.data.fileRules];
-      }
-      await Backend.savePortingBoard(board);
-      app.showNotice(`${res.data.summary}，已注入当前移植看板「${board.name}」`);
-      app.activeZone = 'porting';
-      app.render();
+    if (!res.data) return;
+    if (!res.data.fileRules.length && !res.data.propRules.length) {
+      app.showNotice('所选条目中未生成可导入移植看板的文件补丁或 Prop 规则（分区镜像已跳过）。');
+      return;
     }
+    await app.ensurePortingLoaded();
+    const board = app.portingBoards.find((b) => b.id === app.portingActiveBoardId) ?? app.portingBoards[0];
+    if (!board) {
+      app.showNotice(`${res.data.summary}（请先在移植看板新建一个看板以导入）`);
+      app.switchZone('porting');
+      return;
+    }
+    let focusCardId = '';
+    if (res.data.fileRules.length > 0) {
+      let patchCard = board.cards.find((c) => c.type === 'modify_file_patch');
+      if (!patchCard) {
+        patchCard = {
+          id: `card-${Date.now().toString(36)}-fp`,
+          type: 'modify_file_patch',
+          column: 'modify',
+          title: '文件补丁（来自对比）',
+          status: 'configured',
+          enabled: true,
+          config: { rules: [] },
+        };
+        board.cards.push(patchCard);
+      }
+      const existing = Array.isArray(patchCard.config.rules) ? (patchCard.config.rules as unknown[]) : [];
+      patchCard.config = { ...patchCard.config, rules: [...existing, ...res.data.fileRules] };
+      patchCard.status = 'configured';
+      focusCardId = patchCard.id;
+    }
+    if (res.data.propRules.length > 0) {
+      let propCard = board.cards.find((c) => c.type === 'decision_props');
+      if (!propCard) {
+        propCard = {
+          id: `card-${Date.now().toString(36)}-pr`,
+          type: 'decision_props',
+          column: 'decision',
+          title: 'Prop 合并（来自对比）',
+          status: 'configured',
+          enabled: true,
+          config: { items: [] },
+        };
+        board.cards.push(propCard);
+      }
+      const existingItems = Array.isArray(propCard.config.items)
+        ? (propCard.config.items as Array<Record<string, unknown>>)
+        : [];
+      const mapped = res.data.propRules.map((pr) => ({
+        group: pr.sourceFile || 'compare',
+        key: pr.key,
+        donorValue: pr.value,
+        baseValue: '',
+        kind: pr.status === 'removed' ? 'base_only' : 'conflict',
+        suggestedChoice: 'donor',
+        choice: pr.status === 'removed' ? 'delete' : 'custom',
+        customValue: pr.value,
+      }));
+      propCard.config = { ...propCard.config, items: [...existingItems, ...mapped] };
+      propCard.status = 'configured';
+      if (!focusCardId) focusCardId = propCard.id;
+    }
+    const saveRes = await Backend.savePortingBoard(board);
+    if (saveRes.error) return app.showError(saveRes.error);
+    if (focusCardId) {
+      app.portingActiveBoardId = board.id;
+      app.portingSelectedCardId = focusCardId;
+      app.ideRightCollapsed = false;
+      try {
+        window.localStorage.setItem('of_ide_right_collapsed', '0');
+      } catch {
+        // ignore
+      }
+    }
+    app.showNotice(`${res.data.summary}，已注入移植看板「${board.name}」`);
+    app.switchZone('porting');
   });
   root.querySelectorAll<HTMLInputElement>('[data-payload-part]').forEach((cb) => {
     cb.addEventListener('change', () => {
@@ -1681,6 +1745,9 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     if (picked.error) return app.showError(picked.error);
     if (!picked.data) return;
     app.sdatZipPath = picked.data;
+    void Backend.recordRecentFile('archive', picked.data).then((rf) => {
+      if (rf.ok && rf.data) app.recentFiles = rf.data;
+    });
     const parts = await Backend.inspectZipSdatPartitions(picked.data);
     if (parts.error) {
       app.sdatZipPartitions = [];
@@ -1995,9 +2062,17 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     const res = await Backend.archiveWorkspaceWorkTrees(targets);
     if (res.error) return app.showError(res.error);
     if (res.data) {
+      await Promise.all([
+        app.refreshWorkspaceStorage(false),
+        app.reloadPartitionWorkTrees(false),
+        app.reloadBootWorkDirs(false),
+        app.reloadVendorBootWorkDirs(false),
+      ]);
+      if (app.studioWorkTree && !app.partitionWorkTrees.some((w) => w.workTree === app.studioWorkTree)) {
+        app.studioWorkTree = app.partitionWorkTrees[0]?.workTree ?? '';
+      }
       app.showNotice(res.data.summary);
-      void app.refreshWorkspaceStorage(true);
-      void app.reloadPartitionWorkTrees(false);
+      app.render();
     }
   });
   root.querySelectorAll<HTMLButtonElement>('[data-ws-archive]').forEach((btn) => {
@@ -2006,9 +2081,17 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
       const res = await Backend.archiveWorkspaceWorkTrees([target]);
       if (res.error) return app.showError(res.error);
       if (res.data) {
+        await Promise.all([
+          app.refreshWorkspaceStorage(false),
+          app.reloadPartitionWorkTrees(false),
+          app.reloadBootWorkDirs(false),
+          app.reloadVendorBootWorkDirs(false),
+        ]);
+        if (app.studioWorkTree && !app.partitionWorkTrees.some((w) => w.workTree === app.studioWorkTree)) {
+          app.studioWorkTree = app.partitionWorkTrees[0]?.workTree ?? '';
+        }
         app.showNotice(res.data.summary);
-        void app.refreshWorkspaceStorage(true);
-        void app.reloadPartitionWorkTrees(false);
+        app.render();
       }
     });
   });
@@ -2016,6 +2099,7 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     btn.addEventListener('click', async () => {
       const p = btn.dataset.recentOpenPath!;
       const res = await Backend.inspectDroppedPath(p);
+      if (res.error) return app.showError(res.error);
       if (res.ok && res.data) {
         app.droppedAnalysis = res.data;
         const rec = await Backend.recommendForDroppedPath(p);

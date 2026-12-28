@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,6 +65,15 @@ func (s *Service) PullDeviceConfigForDiff(backend, adbPath, serverAddr, serial, 
 	}
 	outDir := filepath.Join(s.dataRoot, "device-pulled", time.Now().Format("20060102-150405"))
 	rel := strings.TrimLeft(strings.ReplaceAll(remotePath, "\\", "/"), "/")
+	// Strip single-partition mount prefix (/vendor/, /product/, /odm/, /system_ext/, /mi_ext/)
+	// so pulled paths align directly with unpacked partition worktrees (where vendor/build.prop lives at <workTree>/build.prop),
+	// while keeping system/build.prop intact for SAR system.img worktrees!
+	for _, prefix := range []string{"vendor/", "product/", "odm/", "system_ext/", "mi_ext/"} {
+		if strings.HasPrefix(strings.ToLower(rel), prefix) {
+			rel = rel[len(prefix):]
+			break
+		}
+	}
 	dst := filepath.Join(outDir, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return errResp[string](s.logger, "devicelog", err)
@@ -114,7 +124,9 @@ func (s *Service) SaveWirelessADB(addr, label string) Response[[]WirelessADBReco
 			break
 		}
 	}
-	_ = s.writeDataJSON(wirelessADBRelPath, next)
+	if err := s.writeDataJSON(wirelessADBRelPath, next); err != nil {
+		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeStateSaveFailed, "保存无线 ADB 收藏地址失败。", wirelessADBRelPath, err))
+	}
 	return okResp(next)
 }
 
@@ -127,7 +139,9 @@ func (s *Service) DeleteWirelessADB(addr string) Response[[]WirelessADBRecord] {
 			next = append(next, it)
 		}
 	}
-	_ = s.writeDataJSON(wirelessADBRelPath, next)
+	if err := s.writeDataJSON(wirelessADBRelPath, next); err != nil {
+		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeStateSaveFailed, "删除无线 ADB 收藏地址失败。", wirelessADBRelPath, err))
+	}
 	return okResp(next)
 }
 
@@ -146,17 +160,28 @@ func (s *Service) CancelPortingRun(boardID string) Response[bool] {
 	cancelled := false
 	for _, t := range s.queue.List() {
 		if (t.Status == taskqueue.StatusRunning || t.Status == taskqueue.StatusQueued) &&
-			(t.Kind == "porting_board" || t.Kind == "porting_card") {
+			(t.Kind == "porting_run" || t.Kind == "porting_board" || t.Kind == "porting_card") {
 			if err := s.queue.Cancel(t.ID); err == nil {
 				cancelled = true
 			}
 		}
 	}
 	if s.portingStore != nil && strings.TrimSpace(boardID) != "" {
+		s.workspaceMu.Lock()
+		var saved porting.Board
+		var emit bool
 		if b, err := s.portingStore.Get(boardID); err == nil && b.RunState != nil && b.RunState.Running {
 			b.RunState.Running = false
+			b.RunState.CurrentCardID = ""
 			b.RunState.LastMessage = "用户已手动停止执行"
-			_, _ = s.portingStore.Save(b)
+			if sv, sErr := s.portingStore.Save(b); sErr == nil {
+				saved = sv
+				emit = true
+			}
+		}
+		s.workspaceMu.Unlock()
+		if emit {
+			s.emitEvent("porting:updated", saved)
 		}
 	}
 	return okResp(cancelled)
@@ -185,6 +210,16 @@ func (s *Service) BuildBoardAutoReleaseAudit(boardID string) Response[string] {
 			if items, ok := c.Config["items"].([]any); ok && len(items) > 0 {
 				lines = append(lines, fmt.Sprintf("- Prop 合并：核对 %d 项属性差异", len(items)))
 			}
+		case porting.CardDecisionFeatures:
+			if items, ok := c.Config["items"].([]any); ok && len(items) > 0 {
+				lines = append(lines, fmt.Sprintf("- 系统特性合并：配置 %d 项特性开关", len(items)))
+			}
+		case porting.CardModifyDebloat:
+			if targets, ok := c.Config["targets"].([]any); ok && len(targets) > 0 {
+				lines = append(lines, fmt.Sprintf("- 预装精简（%s）：精简 %d 项（模式：%s）", c.Title, len(targets), firstNonEmptyStr(cfgStr(c.Config, "mode"), "module")))
+			}
+		case porting.CardModifyVintf:
+			lines = append(lines, fmt.Sprintf("- VINTF 清单检查与适配（%s）", c.Title))
 		case porting.CardModifyFstab:
 			lines = append(lines, fmt.Sprintf("- fstab 修补：去 AVB=%v · 去加密=%v · 转换=%s",
 				cfgBool(c.Config, "disableAvb", true), cfgBool(c.Config, "disableEnc", false), firstNonEmptyStr(cfgStr(c.Config, "convertFs"), "不变")))
@@ -199,6 +234,12 @@ func (s *Service) BuildBoardAutoReleaseAudit(boardID string) Response[string] {
 			risks = append(risks, "⚠️ 看板启用了强开 ADB 调试卡片（公开发布前请务必关闭或清理 ro.adb.secure=0）")
 		case porting.CardModifyRoot:
 			lines = append(lines, fmt.Sprintf("- 离线 Root 注入：%s", firstNonEmptyStr(cfgStr(c.Config, "provider"), "magisk")))
+		case porting.CardOutputAVB:
+			fl := cfgStr(c.Config, "flags")
+			lines = append(lines, fmt.Sprintf("- AVB 重签：模式=%s · flags=%s", firstNonEmptyStr(cfgStr(c.Config, "mode"), "vbmeta"), firstNonEmptyStr(fl, "keep")))
+			if fl == "2" || fl == "3" {
+				risks = append(risks, fmt.Sprintf("⚠️ AVB 输出设置了 flags=%s（已禁用校验），仅限已解锁 Bootloader 设备刷入", fl))
+			}
 		}
 	}
 	var sb strings.Builder
@@ -217,25 +258,52 @@ func (s *Service) BuildBoardAutoReleaseAudit(boardID string) Response[string] {
 
 func (s *Service) ClonePortingBoard(boardID, newName string) Response[porting.Board] {
 	s.workspaceMu.Lock()
-	defer s.workspaceMu.Unlock()
 	if s.portingStore == nil {
+		s.workspaceMu.Unlock()
 		return errResp[porting.Board](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植看板存储未初始化。", ""))
 	}
 	src, err := s.portingStore.Get(boardID)
 	if err != nil {
+		s.workspaceMu.Unlock()
 		return errResp[porting.Board](s.logger, "porting", err)
 	}
-	rec, _ := porting.BuildBoardRecipe(src, src.Author, "")
-	cloned := porting.MaterializeRecipeAsBoard(rec)
+	// Deep-clone board preserving ALL local paths & inspections (do NOT route through sanitized recipe export!)
+	raw, err := json.Marshal(src)
+	if err != nil {
+		s.workspaceMu.Unlock()
+		return errResp[porting.Board](s.logger, "porting", err)
+	}
+	var cloned porting.Board
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		s.workspaceMu.Unlock()
+		return errResp[porting.Board](s.logger, "porting", err)
+	}
+	nowStr := time.Now().Format(time.RFC3339)
+	cloned.ID = ""
 	if strings.TrimSpace(newName) != "" {
 		cloned.Name = strings.TrimSpace(newName)
 	} else {
 		cloned.Name = src.Name + " (副本)"
 	}
+	cloned.CreatedAt = nowStr
+	cloned.UpdatedAt = nowStr
+	cloned.RunState = nil
+	for i := range cloned.Cards {
+		cloned.Cards[i].ID = fmt.Sprintf("card-%d-%d", time.Now().UnixNano()%1_000_000, i+1)
+		cloned.Cards[i].LastRun = nil
+		cloned.Cards[i].SnapshotID = ""
+		if cloned.Cards[i].Status == porting.StatusRunning ||
+			cloned.Cards[i].Status == porting.StatusFailed ||
+			cloned.Cards[i].Status == porting.StatusSucceeded {
+			cloned.Cards[i].Status = porting.StatusConfigured
+		}
+	}
 	saved, err := s.portingStore.Save(cloned)
+	s.workspaceMu.Unlock()
 	if err != nil {
 		return errResp[porting.Board](s.logger, "porting", err)
 	}
+	s.emitEvent("porting:updated", saved)
 	return okResp(saved)
 }
 
@@ -254,11 +322,16 @@ func (s *Service) RecommendForDroppedPath(targetPath string) Response[DropRecomm
 		Path:           targetPath,
 		MatchedSchemes: []string{},
 	}
+	isSamsungOdin := strings.HasSuffix(base, ".tar.md5") ||
+		((strings.HasSuffix(base, ".tar") || strings.HasSuffix(base, ".md5")) &&
+			(strings.HasPrefix(base, "ap_") || strings.HasPrefix(base, "bl_") ||
+				strings.HasPrefix(base, "cp_") || strings.HasPrefix(base, "csc_") || strings.HasPrefix(base, "home_csc_")))
+
 	switch {
-	case strings.HasSuffix(base, ".tar.md5") || strings.Contains(base, "ap_") || strings.Contains(base, "bl_"):
+	case isSamsungOdin:
 		rec.SuggestedPlugin = "samsung-odin"
 		rec.Reason = "识别为三星 Odin 固件包，推荐使用「厂商插件 → 三星 Odin」体检并自动解压 LZ4。"
-	case strings.HasSuffix(base, ".app") || strings.Contains(base, "update.app"):
+	case strings.HasSuffix(base, ".app") || base == "update.app":
 		rec.SuggestedPlugin = "huawei-updateapp"
 		rec.Reason = "识别为华为 UPDATE.APP，推荐使用「厂商插件 → 华为 UPDATE.APP」只读提取分区。"
 	case strings.HasSuffix(base, ".ofp") || strings.HasSuffix(base, ".ops") || strings.HasSuffix(base, ".ozip"):
@@ -300,12 +373,12 @@ type SchemeBatchItemResult struct {
 }
 
 type SchemeBatchReport struct {
-	SchemeID     string                  `json:"schemeId"`
-	Total        int                     `json:"total"`
-	Succeeded    int                     `json:"succeeded"`
-	Failed       int                     `json:"failed"`
-	Items        []SchemeBatchItemResult `json:"items"`
-	ReportPath   string                  `json:"reportPath"`
+	SchemeID   string                  `json:"schemeId"`
+	Total      int                     `json:"total"`
+	Succeeded  int                     `json:"succeeded"`
+	Failed     int                     `json:"failed"`
+	Items      []SchemeBatchItemResult `json:"items"`
+	ReportPath string                  `json:"reportPath"`
 }
 
 func (s *Service) PickMultipleSchemeInputs() Response[[]string] {
@@ -327,6 +400,9 @@ func (s *Service) PickMultipleSchemeInputs() Response[[]string] {
 }
 
 func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, outputRoot string) Response[string] {
+	if s.schemeStore == nil {
+		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeInternalError, "方案仓库未初始化。", ""))
+	}
 	if strings.TrimSpace(schemeID) == "" || len(inputPaths) == 0 {
 		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeInvalidPath, "批量方案执行需要指定方案 ID 与至少 1 个固件输入。", ""))
 	}
@@ -364,7 +440,6 @@ func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, ou
 				batch.Items = append(batch.Items, SchemeBatchItemResult{InputPath: inp, Status: "failed", Message: msg, ElapsedMs: time.Since(t0).Milliseconds()})
 				continue
 			}
-			// Queue real scheme pipeline run for each valid input
 			runResp := s.RunSchemePipeline(SchemeRunRequest{
 				SchemeID:    schemeID,
 				PackagePath: inp,
@@ -377,27 +452,44 @@ func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, ou
 					msg = runResp.Error.UserMessage
 				}
 				batch.Items = append(batch.Items, SchemeBatchItemResult{InputPath: inp, Status: "failed", Message: msg, ElapsedMs: time.Since(t0).Milliseconds()})
-			} else {
+				continue
+			}
+			// Wait for child pipeline task to actually finish so the batch report reflects real outcomes!
+			childID := runResp.Data
+			childStatus, childMsg := s.waitForTaskTerminal(ctx, childID)
+			if childStatus == taskqueue.StatusSucceeded {
 				batch.Succeeded++
 				batch.Items = append(batch.Items, SchemeBatchItemResult{
 					InputPath: inp,
 					Status:    "succeeded",
-					Message:   fmt.Sprintf("已提交管线任务 %s（预计 %d 步）", runResp.Data, len(dry.Traces)),
+					Message:   fmt.Sprintf("执行通过（%d 步）", len(dry.Traces)),
+					ElapsedMs: time.Since(t0).Milliseconds(),
+				})
+			} else {
+				batch.Failed++
+				batch.Items = append(batch.Items, SchemeBatchItemResult{
+					InputPath: inp,
+					Status:    "failed",
+					Message:   firstNonEmptyStr(childMsg, string(childStatus)),
 					ElapsedMs: time.Since(t0).Milliseconds(),
 				})
 			}
 		}
-		// Save comparative batch markdown report
+
 		repDir := filepath.Join(outputRoot, "scheme-batch-reports")
-		_ = os.MkdirAll(repDir, 0o755)
+		if err := os.MkdirAll(repDir, 0o755); err != nil {
+			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建批量方案报告目录。", repDir, err)
+		}
 		repPath := filepath.Join(repDir, fmt.Sprintf("batch-%s.md", time.Now().Format("20060102-150405")))
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "# OmniForge 批量方案执行对照表\n\n- 方案 ID：`%s`\n- 总计：%d · 成功提交：%d · 失败：%d\n\n| 输入 | 状态 | 耗时 | 结果 |\n| --- | --- | --- | --- |\n",
+		fmt.Fprintf(&sb, "# OmniForge 批量方案执行对照表\n\n- 方案 ID：`%s`\n- 总计：%d · 成功：%d · 失败：%d\n\n| 输入 | 状态 | 耗时 | 结果 |\n| --- | --- | --- | --- |\n",
 			schemeID, batch.Total, batch.Succeeded, batch.Failed)
 		for _, it := range batch.Items {
 			fmt.Fprintf(&sb, "| `%s` | %s | %d ms | %s |\n", filepath.Base(it.InputPath), it.Status, it.ElapsedMs, it.Message)
 		}
-		_ = os.WriteFile(repPath, []byte(sb.String()), 0o644)
+		if err := os.WriteFile(repPath, []byte(sb.String()), 0o644); err != nil {
+			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "写入批量方案对照报告失败。", repPath, err)
+		}
 		batch.ReportPath = repPath
 		rep.Report(100, "批量方案对照表已生成")
 		return batch, nil
@@ -406,6 +498,33 @@ func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, ou
 		return errResp[string](s.logger, "scheme", err)
 	}
 	return okResp(id)
+}
+
+func (s *Service) waitForTaskTerminal(ctx context.Context, taskID string) (taskqueue.Status, string) {
+	ticker := time.NewTicker(120 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snap, ok := s.queue.Get(taskID)
+		if !ok {
+			return taskqueue.StatusFailed, "子任务未找到"
+		}
+		switch snap.Status {
+		case taskqueue.StatusSucceeded:
+			return taskqueue.StatusSucceeded, snap.StageText
+		case taskqueue.StatusFailed, taskqueue.StatusCancelled:
+			msg := snap.StageText
+			if snap.PublicError != nil && snap.PublicError.UserMessage != "" {
+				msg = snap.PublicError.UserMessage
+			}
+			return snap.Status, msg
+		}
+		select {
+		case <-ctx.Done():
+			_ = s.queue.Cancel(taskID)
+			return taskqueue.StatusCancelled, "批量任务已取消"
+		case <-ticker.C:
+		}
+	}
 }
 
 // ===== H3 / H4: Archive Intermediate WorkTrees & Recent Files History =====
@@ -420,22 +539,58 @@ func (s *Service) ArchiveWorkspaceWorkTrees(targetPaths []string) Response[Works
 	if len(targetPaths) == 0 {
 		return errResp[WorkspaceArchiveResult](s.logger, "workspace", apperr.New(apperr.CodeInvalidPath, "请先选择要归档瘦身的工程工作树目录。", ""))
 	}
-	projectsRoot := filepath.Clean(s.settingsMgr.Get().Paths.ProjectsDir)
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+
+	for _, task := range s.queue.List() {
+		if task.Status == taskqueue.StatusQueued || task.Status == taskqueue.StatusRunning {
+			return errResp[WorkspaceArchiveResult](s.logger, "workspace",
+				apperr.New(apperr.CodeStateSaveFailed, "请等待后台任务完成或取消后再执行归档瘦身。", task.ID))
+		}
+	}
+
+	owned, err := s.ownedWorkspaceItemsLocked()
+	if err != nil {
+		return errResp[WorkspaceArchiveResult](s.logger, "workspace", err)
+	}
+
 	var freed int64
 	archived := 0
 	for _, raw := range targetPaths {
-		clean := filepath.Clean(strings.TrimSpace(raw))
-		if clean == "" || !strings.HasPrefix(strings.ToLower(clean), strings.ToLower(projectsRoot)) || strings.EqualFold(clean, projectsRoot) {
+		canonical, cErr := canonicalDir(raw)
+		if cErr != nil {
 			continue
 		}
-		// Only remove intermediate unpacked `work` / `files` subdirectories while preserving context, outputs & reports!
-		workSub := filepath.Join(clean, "work")
-		if st, err := os.Stat(workSub); err == nil && st.IsDir() {
+		// Strictly validate against OmniForge's registered owned workspace items (prevents path-prefix bypass!)
+		if _, ok := owned[pathIdentity(canonical)]; !ok {
+			continue
+		}
+		var workDirs []string
+		workDirs = append(workDirs, filepath.Join(canonical, "work"))
+		// Also clean nested smart-unpack partition worktrees (<project>/partitions/*/work)
+		if entries, rErr := os.ReadDir(filepath.Join(canonical, "partitions")); rErr == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					workDirs = append(workDirs, filepath.Join(canonical, "partitions", e.Name(), "work"))
+				}
+			}
+		}
+		itemArchived := false
+		for _, workSub := range workDirs {
+			// Verify via Lstat that target is a real directory, NEVER a symlink or junction!
+			st, lErr := os.Lstat(workSub)
+			if lErr != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
 			sz := dirSizeBytesSimple(workSub)
 			if rmErr := os.RemoveAll(workSub); rmErr == nil {
 				freed += sz
-				archived++
+				itemArchived = true
 			}
+		}
+		if itemArchived {
+			archived++
+			invalidateWorkspaceStorageCache(canonical)
 		}
 	}
 	res := WorkspaceArchiveResult{
@@ -450,7 +605,7 @@ func (s *Service) ArchiveWorkspaceWorkTrees(targetPaths []string) Response[Works
 func dirSizeBytesSimple(root string) int64 {
 	var total int64
 	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if info, iErr := d.Info(); iErr == nil {
@@ -500,6 +655,8 @@ func (s *Service) RecordRecentFile(kind, filePath string) Response[[]RecentFileI
 			break
 		}
 	}
-	_ = s.writeDataJSON(recentFilesRelPath, next)
+	if err := s.writeDataJSON(recentFilesRelPath, next); err != nil {
+		return errResp[[]RecentFileItem](s.logger, "workspace", apperr.Wrap(apperr.CodeStateSaveFailed, "记录最近文件历史失败。", recentFilesRelPath, err))
+	}
 	return okResp(next)
 }

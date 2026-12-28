@@ -625,6 +625,7 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
                       <div class="of-kanban-card-badges">
                         <span class="of-kanban-cat-pill">${esc(cardCategoryTag(card.type))}</span>
                         <span class="of-kanban-chip ${meta.cls}">${esc(meta.label)}</span>
+                        ${card.config?.pauseBeforeRun ? '<span class="of-kanban-chip of-risk-warn" title="运行全部时将在此卡前暂停">⏸ 断点</span>' : ''}
                       </div>
                       <div class="of-kanban-card-actions">
                         <button type="button" class="of-kanban-hover-btn" data-porting-run-card="${esc(card.id)}" ${isRunning || active.runState?.running ? 'disabled' : ''} title="单独执行此卡片">▶</button>
@@ -885,22 +886,26 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
   });
   root.querySelector('[data-porting-action="check-elf-deps"]')?.addEventListener('click', async () => {
     const active = app.getActivePortingBoard();
-    let targetRoot = app.studioWorkTree || app.partitionWorkTrees[0]?.workTree || '';
+    let targetRoot = '';
     let donorRoot = '';
     if (active) {
       for (const c of active.cards) {
-        const u = String(c.config?.unpackedRoot || c.config?.sourcePath || '');
+        const u = String(c.config?.unpackedRoot || '').trim();
         if (!u) continue;
         if (c.type === 'input_base' && !targetRoot) targetRoot = u;
         if (c.type === 'input_donor' && !donorRoot) donorRoot = u;
       }
     }
     if (!targetRoot) {
+      targetRoot = app.studioWorkTree || app.partitionWorkTrees[0]?.workTree || '';
+    }
+    if (!targetRoot) {
       const picked = await Backend.pickDirectoryDialog(
         '选择要体检缺失 .so 的已解包工作树目录',
         app.state?.settings.paths.projectsDir ?? '',
       );
-      if (picked.ok && picked.data) targetRoot = picked.data;
+      if (picked.error) return app.showError(picked.error);
+      if (picked.data) targetRoot = picked.data;
     }
     if (!targetRoot) return;
     const res = await Backend.checkPortingELFDependencies(targetRoot, donorRoot, []);
@@ -932,7 +937,14 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
       app.portingBoards.unshift(res.data);
       app.portingActiveBoardId = res.data.id;
       app.portingSelectedCardId = '';
-      app.showNotice(`已克隆看板：「${res.data.name}」`);
+      app.portingDirty = false;
+      app.portingUndoStack = [];
+      app.portingRedoStack = [];
+      app.portingSnapshots = [];
+      app.portingSnapshotBarOpen = false;
+      app.portingELFReport = null;
+      app.portingLastExport = null;
+      app.showNotice(`已克隆看板（保留本地路径配置）：「${res.data.name}」`);
       app.render();
     }
   });
@@ -975,13 +987,23 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
     });
   });
 
-  root.querySelector<HTMLSelectElement>('[data-porting-board-dropdown]')?.addEventListener('change', (ev) => {
+  root.querySelector<HTMLSelectElement>('[data-porting-board-dropdown]')?.addEventListener('change', async (ev) => {
     const id = (ev.currentTarget as HTMLSelectElement).value;
-    if (!id) return;
+    if (!id || id === app.portingActiveBoardId) return;
+    if (app.portingDirty) {
+      await app.saveActivePortingBoard(false);
+    }
     app.portingActiveBoardId = id;
     app.portingSelectedCardId = '';
     app.portingAddPickerCol = null;
     app.portingConfirmDeleteId = '';
+    app.portingDirty = false;
+    app.portingUndoStack = [];
+    app.portingRedoStack = [];
+    app.portingSnapshots = [];
+    app.portingSnapshotBarOpen = false;
+    app.portingELFReport = null;
+    app.portingLastExport = null;
     app.render();
   });
 

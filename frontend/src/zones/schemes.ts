@@ -1,6 +1,6 @@
 import { Backend } from '../bridge/backend';
 import type { OmniForgeApp } from '../main';
-import type { LayerOverrides, SchemeDocument, SchemeRunExport } from '../types/models';
+import type { LayerOverrides, SchemeBatchReport, SchemeDocument, SchemeRunExport } from '../types/models';
 import { BUILTIN_STEPS_DICT } from '../ui/catalog';
 import { esc, outputFormatLabel, renderLiveTaskBanner, sourceBadgeHtml } from '../ui/format';
 
@@ -21,7 +21,7 @@ export function renderSchemesZone(app: OmniForgeApp): string {
     BUILTIN_STEPS_DICT.map((r) => ({ name: r.step, params: r.params, description: r.desc }));
 
   return `
-    ${renderLiveTaskBanner(app.state!.tasks, new Set(['scheme_run']))}
+    ${renderLiveTaskBanner(app.state!.tasks, new Set(['scheme_run', 'scheme_batch']))}
     <div class="md3-card">
       <div class="md3-card-header">
         <div>
@@ -252,15 +252,36 @@ export function renderSchemesZone(app: OmniForgeApp): string {
           <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="scheme-run-pipeline"
             ${app.state!.tasks.some((t) => t.kind === 'scheme_run' && (t.status === 'queued' || t.status === 'running')) ? 'disabled' : ''}>执行当前方案管线</button>
           <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="scheme-batch-run"
-            ${!app.selectedSchemeId ? 'disabled' : ''} title="选择多份固件包/镜像，依次执行并生成批量执行对照表">批量选择多份固件执行</button>
+            ${!app.selectedSchemeId || app.state!.tasks.some((t) => t.kind === 'scheme_batch' && (t.status === 'queued' || t.status === 'running')) ? 'disabled' : ''} title="选择多份固件包/镜像，依次执行并生成批量执行对照表">批量选择多份固件执行</button>
         </div>
         ${(() => {
-          const lastBatch = app.state!.tasks.find((t) => t.kind === 'scheme_batch' && t.status === 'succeeded')
-            ?.resultData as { total?: number; succeeded?: number; failed?: number; reportPath?: string } | undefined;
+          const lastBatch = app
+            .state!.tasks.filter((t) => t.kind === 'scheme_batch' && t.status === 'succeeded' && t.resultData)
+            .map((t) => t.resultData as SchemeBatchReport)
+            .find((r) => !app.selectedSchemeId || r.schemeId === app.selectedSchemeId);
           if (!lastBatch) return '';
-          return `<div class="of-alert-info" style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <span>最近批量方案执行：共 ${lastBatch.total ?? 0} 份 · 成功提交 ${lastBatch.succeeded ?? 0} · 失败 ${lastBatch.failed ?? 0}</span>
-            ${lastBatch.reportPath ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastBatch.reportPath.replace(/[\\/][^\\/]+$/, ''))}">打开批量对照报告</button>` : ''}
+          return `<div class="of-alert-info" style="margin-top:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <span>最近批量方案执行：共 ${lastBatch.total} 份 · 成功 ${lastBatch.succeeded} · 失败 ${lastBatch.failed}</span>
+              ${lastBatch.reportPath ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastBatch.reportPath.replace(/[\\/][^\\/]+$/, ''))}">打开批量对照报告</button>` : ''}
+            </div>
+            ${
+              lastBatch.items?.length
+                ? `<details style="margin-top:6px;"><summary style="cursor:pointer; font-size:12px;">查看各固件执行明细 (${lastBatch.items.length})</summary>
+                    <div class="of-table-wrap" style="margin-top:6px;">
+                      <table class="of-table">
+                        <thead><tr><th>输入文件</th><th>状态</th><th>耗时</th><th>结果</th></tr></thead>
+                        <tbody>${lastBatch.items
+                          .map(
+                            (it) =>
+                              `<tr><td class="md3-mono" style="font-size:11.5px;">${esc(it.inputPath.split(/[\\/]/).pop() || it.inputPath)}</td><td>${it.status === 'succeeded' ? '<span class="of-risk-pill of-risk-low">成功</span>' : '<span class="of-risk-pill of-risk-high">失败</span>'}</td><td class="md3-mono">${it.elapsedMs} ms</td><td class="of-setting-sub">${esc(it.message)}</td></tr>`,
+                          )
+                          .join('')}</tbody>
+                      </table>
+                    </div>
+                  </details>`
+                : ''
+            }
           </div>`;
         })()}
         <p class="of-setting-sub of-prop-path" style="margin-top:6px;">输入文件　${esc(app.schemeRunInputPath || '未选择（纯外部命令方案可留空）')}</p>

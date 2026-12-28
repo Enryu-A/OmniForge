@@ -26,6 +26,8 @@ type ELFDependencyReport struct {
 	TargetRoot      string               `json:"targetRoot"`
 	DonorRoot       string               `json:"donorRoot,omitempty"`
 	ScannedBinaries int                  `json:"scannedBinaries"`
+	TotalFound      int                  `json:"totalFound,omitempty"`
+	Truncated       bool                 `json:"truncated,omitempty"`
 	MissingTotal    int                  `json:"missingTotal"`
 	UniqueMissing   []string             `json:"uniqueMissing"`
 	Entries         []ELFDependencyEntry `json:"entries"`
@@ -42,37 +44,59 @@ var androidSystemBaselineLibs = map[string]bool{
 	"libEGL.so": true, "libGLESv2.so": true, "libGLESv3.so": true, "libvulkan.so": true,
 }
 
+type archLibKey struct {
+	arch string
+	name string
+}
+
 // CheckELFDependencies parses ELF DT_NEEDED entries for specified paths (or all .so/bin under targetRoot)
-// and reports libraries missing from targetRoot (and whether donorRoot contains them) (F2).
+// with architecture-aware matching (arm64 vs arm) and reports libraries missing from targetRoot (F2).
 func CheckELFDependencies(targetRoot, donorRoot string, specificRelPaths []string) (ELFDependencyReport, error) {
 	if strings.TrimSpace(targetRoot) == "" {
 		return ELFDependencyReport{}, apperr.New(apperr.CodeInvalidPath, "依赖体检需要指定目标已解包工作树目录。", "")
 	}
-	targetLibs := indexSharedLibs(targetRoot)
-	donorLibs := map[string]string{}
-	if strings.TrimSpace(donorRoot) != "" {
-		donorLibs = indexSharedLibs(donorRoot)
+	if st, err := os.Stat(targetRoot); err != nil || !st.IsDir() {
+		return ELFDependencyReport{}, apperr.Wrap(apperr.CodeFileNotFound, "找不到指定的目标已解包工作树目录。", targetRoot, err)
 	}
 
+	targetLibs := indexSharedLibsByArch(targetRoot)
+	donorLibs := map[archLibKey]string{}
+	if strings.TrimSpace(donorRoot) != "" {
+		if st, err := os.Stat(donorRoot); err == nil && st.IsDir() {
+			donorLibs = indexSharedLibsByArch(donorRoot)
+		}
+	}
+
+	const maxScanCandidates = 4000
 	var candidates []string
+	totalFound := 0
+	truncated := false
+
 	if len(specificRelPaths) > 0 {
-		for _, rel := range specificRelPaths {
-			full := filepath.Join(targetRoot, filepath.FromSlash(strings.TrimLeft(rel, "/\\")))
+		for _, rawRel := range specificRelPaths {
+			clean := filepath.Clean(filepath.FromSlash(strings.TrimLeft(strings.TrimSpace(rawRel), "/\\")))
+			if clean == "" || !filepath.IsLocal(clean) {
+				continue
+			}
+			full := filepath.Join(targetRoot, clean)
 			if st, err := os.Stat(full); err == nil && !st.IsDir() {
 				candidates = append(candidates, full)
+				totalFound++
 			}
 		}
 	} else {
 		_ = filepath.WalkDir(targetRoot, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
 			low := strings.ToLower(d.Name())
 			slash := strings.ToLower(filepath.ToSlash(p))
 			if strings.HasSuffix(low, ".so") || strings.Contains(slash, "/bin/") {
-				candidates = append(candidates, p)
-				if len(candidates) >= 600 {
-					return fs.SkipAll
+				totalFound++
+				if len(candidates) < maxScanCandidates {
+					candidates = append(candidates, p)
+				} else {
+					truncated = true
 				}
 			}
 			return nil
@@ -82,6 +106,8 @@ func CheckELFDependencies(targetRoot, donorRoot string, specificRelPaths []strin
 	rep := ELFDependencyReport{
 		TargetRoot:    targetRoot,
 		DonorRoot:     donorRoot,
+		TotalFound:    totalFound,
+		Truncated:     truncated,
 		UniqueMissing: []string{},
 		Entries:       []ELFDependencyEntry{},
 	}
@@ -93,15 +119,7 @@ func CheckELFDependencies(targetRoot, donorRoot string, specificRelPaths []strin
 			continue
 		}
 		needed, _ := ef.ImportedLibraries()
-		arch := "other"
-		switch ef.Machine {
-		case elf.EM_AARCH64:
-			arch = "arm64"
-		case elf.EM_ARM:
-			arch = "arm"
-		case elf.EM_X86_64:
-			arch = "x86_64"
-		}
+		arch := elfMachineToArch(ef.Machine)
 		_ = ef.Close()
 		rep.ScannedBinaries++
 
@@ -110,12 +128,12 @@ func CheckELFDependencies(targetRoot, donorRoot string, specificRelPaths []strin
 			if androidSystemBaselineLibs[lib] {
 				continue
 			}
-			if _, ok := targetLibs[lib]; ok {
+			if hasLibForArch(targetLibs, arch, lib) {
 				continue
 			}
 			missing = append(missing, lib)
-			uniqueMissing[lib] = true
-			if dp, ok := donorLibs[lib]; ok {
+			uniqueMissing[fmt.Sprintf("%s (%s)", lib, arch)] = true
+			if dp, ok := lookupLibForArch(donorLibs, arch, lib); ok {
 				donorHas = append(donorHas, fmt.Sprintf("%s (%s)", lib, dp))
 			}
 		}
@@ -128,38 +146,96 @@ func CheckELFDependencies(targetRoot, donorRoot string, specificRelPaths []strin
 				MissingLibs:   missing,
 				DonorFound:    donorHas,
 			})
-			rep.MissingTotal += len(missing)
 		}
 	}
 
-	for lib := range uniqueMissing {
-		rep.UniqueMissing = append(rep.UniqueMissing, lib)
+	for k := range uniqueMissing {
+		rep.UniqueMissing = append(rep.UniqueMissing, k)
 	}
 	slices.Sort(rep.UniqueMissing)
+	rep.MissingTotal = len(rep.UniqueMissing)
+	if len(rep.Entries) > 300 {
+		rep.Entries = rep.Entries[:300]
+	}
 
-	if len(rep.UniqueMissing) == 0 {
-		rep.Summary = fmt.Sprintf("已扫描 %d 个 ELF 二进制 / .so，未发现缺失动态库依赖。", rep.ScannedBinaries)
+	truncSuffix := ""
+	if truncated {
+		truncSuffix = fmt.Sprintf("（目录共 %d 个候选文件，已扫描前 %d 个）", totalFound, maxScanCandidates)
+	}
+	if rep.MissingTotal == 0 {
+		rep.Summary = fmt.Sprintf("已扫描 %d 个 ELF 二进制/库，未发现缺失动态库依赖%s。", rep.ScannedBinaries, truncSuffix)
 	} else {
-		rep.Summary = fmt.Sprintf("已扫描 %d 个 ELF，检出 %d 个文件共缺 %d 种 .so 动态库。",
-			rep.ScannedBinaries, len(rep.Entries), len(rep.UniqueMissing))
+		rep.Summary = fmt.Sprintf("扫描 %d 个 ELF：发现 %d 个文件共缺 %d 项同架构动态库依赖%s！",
+			rep.ScannedBinaries, len(rep.Entries), rep.MissingTotal, truncSuffix)
 	}
 	return rep, nil
 }
 
-func indexSharedLibs(root string) map[string]string {
-	out := make(map[string]string)
+func elfMachineToArch(m elf.Machine) string {
+	switch m {
+	case elf.EM_AARCH64:
+		return "arm64"
+	case elf.EM_ARM:
+		return "arm"
+	case elf.EM_X86_64:
+		return "x86_64"
+	default:
+		return "other"
+	}
+}
+
+func inferArchFromLibPath(slashPath string) string {
+	low := strings.ToLower(slashPath)
+	if strings.Contains(low, "/lib64/") || strings.HasPrefix(low, "lib64/") {
+		return "arm64"
+	}
+	if strings.Contains(low, "/lib/") || strings.HasPrefix(low, "lib/") {
+		return "arm"
+	}
+	return "any"
+}
+
+func hasLibForArch(idx map[archLibKey]string, arch, lib string) bool {
+	_, ok := lookupLibForArch(idx, arch, lib)
+	return ok
+}
+
+func lookupLibForArch(idx map[archLibKey]string, arch, lib string) (string, bool) {
+	if p, ok := idx[archLibKey{arch: arch, name: lib}]; ok {
+		return p, true
+	}
+	if p, ok := idx[archLibKey{arch: "any", name: lib}]; ok {
+		return p, true
+	}
+	return "", false
+}
+
+func indexSharedLibsByArch(root string) map[archLibKey]string {
+	idx := make(map[archLibKey]string)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(strings.ToLower(d.Name()), ".so") {
-			if _, exists := out[d.Name()]; !exists {
-				if rel, rErr := filepath.Rel(root, p); rErr == nil {
-					out[d.Name()] = filepath.ToSlash(rel)
-				}
-			}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".so") {
+			return nil
+		}
+		rel, rErr := filepath.Rel(root, p)
+		if rErr != nil {
+			return nil
+		}
+		relPosix := filepath.ToSlash(rel)
+		arch := "any"
+		if ef, eErr := elf.Open(p); eErr == nil {
+			arch = elfMachineToArch(ef.Machine)
+			_ = ef.Close()
+		} else {
+			arch = inferArchFromLibPath(relPosix)
+		}
+		key := archLibKey{arch: arch, name: d.Name()}
+		if _, exists := idx[key]; !exists {
+			idx[key] = relPosix
 		}
 		return nil
 	})
-	return out
+	return idx
 }

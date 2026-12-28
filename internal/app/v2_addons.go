@@ -75,35 +75,54 @@ func (s *Service) RunWorkTreeSlimAndRepack(workTree string, relPaths []string) R
 		return errResp[string](s.logger, "debloat", bErr)
 	}
 	partName := bundle.Meta.PartitionName
-	fsType := bundle.Meta.FilesystemType
+	fsType := strings.ToLower(strings.TrimSpace(bundle.Meta.FilesystemType))
+	if fsType != "erofs" && fsType != "ext4" {
+		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeUnsupportedFormat,
+			fmt.Sprintf("当前分区文件系统为 %q，纯瘦身回打包仅支持 ext4 或 erofs 分区。", fsType), proj.WorkTree))
+	}
 	id, err := s.queue.Submit("slim_repack", "纯瘦身重打 · "+partName, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
 		rep.Report(15, fmt.Sprintf("正在按清单精简 %d 项预装应用…", len(relPaths)))
+		unlock := s.lockProject(proj.WorkTree)
 		rmRes, rErr := debloat.RemoveFromWorkTree(ctx, proj.WorkTree, partName, relPaths)
+		unlock()
 		if rErr != nil {
 			return nil, rErr
 		}
-		rep.Report(50, fmt.Sprintf("精简完成（已释放 %s），正在原格式回打包 %s…", sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes))), fsType))
-		if strings.EqualFold(fsType, "erofs") {
-			r := s.RepackErofs(proj.WorkTree)
+		rep.Report(55, fmt.Sprintf("精简完成（释放 %s），正在提交 %s 原格式回打包…",
+			sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes))), strings.ToUpper(fsType)))
+
+		var repackTaskID string
+		if fsType == "erofs" {
+			r := s.RepackErofsWithOptions(ErofsRepackOptions{
+				WorkTree:         proj.WorkTree,
+				OutputSparseMode: "keep",
+				OutputFileName:   partName + ".img",
+			})
 			if !r.OK {
 				return nil, apperr.New(apperr.CodeInternalError, r.Error.UserMessage, "")
 			}
-			return map[string]any{
-				"removedCount": rmRes.RemovedCount,
-				"freedBytes":   rmRes.FreedBytes,
-				"repackTaskId": r.Data,
-				"summary":      fmt.Sprintf("已精简 %d 项（释放 %s）并提交 EROFS 回打包任务", rmRes.RemovedCount, sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes)))),
-			}, nil
+			repackTaskID = r.Data
+		} else {
+			r := s.RepackExt4WithOptions(Ext4RepackOptions{
+				WorkTree:         proj.WorkTree,
+				OutputSparseMode: "keep",
+				SizeMode:         "keep",
+				OutputFileName:   partName + ".img",
+			})
+			if !r.OK {
+				return nil, apperr.New(apperr.CodeInternalError, r.Error.UserMessage, "")
+			}
+			repackTaskID = r.Data
 		}
-		r := s.RepackExt4(proj.WorkTree)
-		if !r.OK {
-			return nil, apperr.New(apperr.CodeInternalError, r.Error.UserMessage, "")
-		}
+		rep.Report(100, fmt.Sprintf("已精简 %d 项并提交回打包任务", rmRes.RemovedCount))
 		return map[string]any{
+			"partition":    partName,
+			"filesystem":   fsType,
 			"removedCount": rmRes.RemovedCount,
 			"freedBytes":   rmRes.FreedBytes,
-			"repackTaskId": r.Data,
-			"summary":      fmt.Sprintf("已精简 %d 项（释放 %s）并提交 ext4 回打包任务", rmRes.RemovedCount, sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes)))),
+			"repackTaskId": repackTaskID,
+			"summary": fmt.Sprintf("已精简 %d 项（释放 %s）并自动提交 %s 回打包（%s.img）",
+				rmRes.RemovedCount, sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes))), strings.ToUpper(fsType), partName),
 		}, nil
 	})
 	if err != nil {
@@ -161,16 +180,16 @@ func (s *Service) ExportPayloadManifestDialog(inputPath string) Response[string]
 // ===== B1: Repack Size Delta + Super Space Simulation =====
 
 type SuperFitSimulation struct {
-	PartitionName    string `json:"partitionName"`
-	OriginalBytes    int64  `json:"originalBytes"`
-	RepackedBytes    int64  `json:"repackedBytes"`
-	DeltaBytes       int64  `json:"deltaBytes"`
-	SuperTotalBytes  int64  `json:"superTotalBytes"`
-	SuperUsedAfter   int64  `json:"superUsedAfter"`
-	SuperFreeAfter   int64  `json:"superFreeAfter"`
-	WillOverflow     bool   `json:"willOverflow"`
-	RecommendErofs   bool   `json:"recommendErofs"`
-	Summary          string `json:"summary"`
+	PartitionName   string `json:"partitionName"`
+	OriginalBytes   int64  `json:"originalBytes"`
+	RepackedBytes   int64  `json:"repackedBytes"`
+	DeltaBytes      int64  `json:"deltaBytes"`
+	SuperTotalBytes int64  `json:"superTotalBytes"`
+	SuperUsedAfter  int64  `json:"superUsedAfter"`
+	SuperFreeAfter  int64  `json:"superFreeAfter"`
+	WillOverflow    bool   `json:"willOverflow"`
+	RecommendErofs  bool   `json:"recommendErofs"`
+	Summary         string `json:"summary"`
 }
 
 func (s *Service) SimulateSuperFit(repackedImgPath, partitionName, superPath string) Response[SuperFitSimulation] {
@@ -187,33 +206,79 @@ func (s *Service) SimulateSuperFit(repackedImgPath, partitionName, superPath str
 		RepackedBytes: repackedSz,
 	}
 	if strings.TrimSpace(superPath) != "" {
-		if img, lErr := superimage.Open(context.Background(), superPath, 0); lErr == nil {
-			layout := img.Layout
-			_ = img.Close()
-			var totalCap, used int64
-			for _, dev := range layout.Devices {
+		img, lErr := superimage.Open(context.Background(), superPath, 0)
+		if lErr != nil {
+			return errResp[SuperFitSimulation](s.logger, "super",
+				apperr.Wrap(apperr.CodeCorruptedInput, "无法解析所选 super.img 元数据，请确认选择了有效的动态分区 super 镜像。", superPath, lErr))
+		}
+		layout := img.Layout
+		_ = img.Close()
+
+		var totalCap int64
+		for _, dev := range layout.Devices {
+			usable := int64(dev.SizeBytes) - int64(dev.FirstSector)*512
+			if usable > 0 {
+				totalCap += usable
+			} else {
 				totalCap += int64(dev.SizeBytes)
 			}
-			if totalCap == 0 {
-				totalCap = layout.LogicalBytes
-			}
-			targetNorm := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(partitionName)), "_a"), "_b")
-			for _, p := range layout.Partitions {
-				pNorm := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(p.Name), "_a"), "_b")
-				if pNorm == targetNorm && sim.OriginalBytes == 0 {
-					sim.OriginalBytes = p.SizeBytes
-					used += repackedSz
-				} else {
-					used += p.SizeBytes
+		}
+		if totalCap == 0 {
+			totalCap = layout.LogicalBytes
+		}
+
+		targetNorm := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(partitionName)), "_a"), "_b")
+		// Prefer matching non-empty / active slot partition once (never double-count system_a + 0-byte system_b)
+		matchedIdx := -1
+		for i, p := range layout.Partitions {
+			pNorm := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(p.Name), "_a"), "_b")
+			if pNorm == targetNorm {
+				if matchedIdx < 0 || (layout.Partitions[matchedIdx].SizeBytes == 0 && p.SizeBytes > 0) {
+					matchedIdx = i
 				}
 			}
-			sim.SuperTotalBytes = totalCap
-			sim.SuperUsedAfter = used
-			sim.SuperFreeAfter = totalCap - used
-			sim.DeltaBytes = repackedSz - sim.OriginalBytes
-			sim.WillOverflow = totalCap > 0 && used > totalCap
-			sim.RecommendErofs = sim.WillOverflow || sim.SuperFreeAfter < (64<<20)
 		}
+
+		var used int64
+		targetGroup := ""
+		groupUsed := make(map[string]int64)
+		for i, p := range layout.Partitions {
+			sz := p.SizeBytes
+			if i == matchedIdx {
+				sim.OriginalBytes = p.SizeBytes
+				targetGroup = p.Group
+				sz = repackedSz
+			}
+			used += sz
+			if p.Group != "" {
+				groupUsed[p.Group] += sz
+			}
+		}
+		if matchedIdx < 0 {
+			used += repackedSz
+		}
+
+		// Also respect target group's MaximumBytes (critical on A/B super partitions!)
+		effectiveCap := totalCap
+		effectiveUsed := used
+		if targetGroup != "" {
+			for _, g := range layout.Groups {
+				if g.Name == targetGroup && g.MaximumBytes > 0 {
+					if int64(g.MaximumBytes) < effectiveCap {
+						effectiveCap = int64(g.MaximumBytes)
+						effectiveUsed = groupUsed[targetGroup]
+					}
+					break
+				}
+			}
+		}
+
+		sim.SuperTotalBytes = effectiveCap
+		sim.SuperUsedAfter = effectiveUsed
+		sim.SuperFreeAfter = effectiveCap - effectiveUsed
+		sim.DeltaBytes = repackedSz - sim.OriginalBytes
+		sim.WillOverflow = effectiveCap > 0 && effectiveUsed > effectiveCap
+		sim.RecommendErofs = sim.WillOverflow || sim.SuperFreeAfter < (64<<20)
 	}
 	if sim.WillOverflow {
 		sim.Summary = fmt.Sprintf("⚠️ 放入 super.img 将超限 %s！建议改用 EROFS lz4hc,4 或精简预装。",
@@ -260,29 +325,74 @@ func (s *Service) AutoFixCrossFSFstab(fstabRootDir, partitionName, targetFS stri
 		MatchedFiles: []string{},
 		Applied:      apply,
 	}
-	mountTarget := "/" + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(partitionName)), "/")
+
+	// Normalize partition name: strip A/B suffixes; for Android 10+ SAR `system`, match BOTH `/` and `/system`!
+	basePart := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(partitionName)), "/")
+	basePart = strings.TrimSuffix(strings.TrimSuffix(basePart, "_a"), "_b")
+	var targetMounts []string
+	if basePart == "system" {
+		targetMounts = []string{"/", "/system"}
+	} else if basePart != "" {
+		targetMounts = []string{"/" + basePart}
+	}
+
+	var firstErr error
 	for _, f := range files {
+		hasMatch := false
+		for _, e := range f.Entries {
+			if !strings.EqualFold(e.FsType, fromFS) {
+				continue
+			}
+			if len(targetMounts) == 0 {
+				hasMatch = true
+				break
+			}
+			for _, m := range targetMounts {
+				if strings.EqualFold(e.MountPoint, m) {
+					hasMatch = true
+					break
+				}
+			}
+		}
+		if !hasMatch {
+			continue
+		}
 		res.MatchedFiles = append(res.MatchedFiles, f.RelPath)
 		if apply {
 			opts := bootimg.FstabPatchOptions{
-				ConvertFsFrom: fromFS,
-				ConvertFsTo:   targetFS,
-			}
-			if mountTarget != "/" {
-				opts.TargetMountPoints = []string{mountTarget}
+				ConvertFsFrom:     fromFS,
+				ConvertFsTo:       targetFS,
+				TargetMountPoints: targetMounts,
 			}
 			pRes, pErr := bootimg.PatchFstabFile(fstabRootDir, f.RelPath, opts)
-			if pErr == nil {
-				res.ChangedLines += pRes.ChangedLines
+			if pErr != nil {
+				if firstErr == nil {
+					firstErr = pErr
+				}
+				continue
 			}
+			res.ChangedLines += pRes.ChangedLines
 		}
 	}
+	if firstErr != nil && res.ChangedLines == 0 {
+		return errResp[CrossFSFstabFixResult](s.logger, "fstab", firstErr)
+	}
+
 	if apply {
-		res.Summary = fmt.Sprintf("已联动修补 %d 个 fstab 文件（%s → %s，共更新 %d 行，原文件已生成 .bak）",
-			len(res.MatchedFiles), fromFS, targetFS, res.ChangedLines)
+		if res.ChangedLines == 0 {
+			res.Summary = fmt.Sprintf("目录 %s 的 %d 个 fstab 文件中未找到 %s (%s) 挂载项，未修改任何文件。",
+				filepath.Base(fstabRootDir), len(files), firstNonEmptyStr(basePart, "目标分区"), fromFS)
+		} else {
+			res.Summary = fmt.Sprintf("已在 %s 联动修补 %d 个 fstab 文件（%s → %s，共更新 %d 行，原文件已生成 .bak）",
+				filepath.Base(fstabRootDir), len(res.MatchedFiles), fromFS, targetFS, res.ChangedLines)
+		}
 	} else {
-		res.Summary = fmt.Sprintf("检测到 %d 个 fstab 文件可联动同步 %s → %s（%s）",
-			len(res.MatchedFiles), fromFS, targetFS, strings.Join(res.MatchedFiles, ", "))
+		if len(res.MatchedFiles) == 0 {
+			res.Summary = fmt.Sprintf("目录 %s 的 fstab 文件中未检测到 %s (%s) 挂载项。", filepath.Base(fstabRootDir), firstNonEmptyStr(basePart, "目标分区"), fromFS)
+		} else {
+			res.Summary = fmt.Sprintf("检测到 %d 个 fstab 文件可联动同步 %s → %s（%s）",
+				len(res.MatchedFiles), fromFS, targetFS, strings.Join(res.MatchedFiles, ", "))
+		}
 	}
 	return okResp(res)
 }
@@ -338,7 +448,13 @@ func (s *Service) InspectDTBOImage(imagePath string) Response[imgengine.DTBOInsp
 // ===== C1 / C2 / C3 / C4 / C5: Debloat Deps, Prop Presets, BootAnim Builder, Module Tree Preview, Clean Debug =====
 
 func (s *Service) CheckDebloatDependencies(workTree string, selectedRelPaths []string) Response[debloat.DependencyCheckReport] {
-	scanRes, err := debloat.ScanWorkTree(context.Background(), workTree, "")
+	partName := ""
+	if proj, pErr := s.resolvePartitionProject(workTree); pErr == nil {
+		if bundle, bErr := fsctx.Load(proj.ContextDir); bErr == nil {
+			partName = bundle.Meta.PartitionName
+		}
+	}
+	scanRes, err := debloat.ScanWorkTree(context.Background(), workTree, partName)
 	if err != nil {
 		return errResp[debloat.DependencyCheckReport](s.logger, "debloat", err)
 	}
@@ -372,9 +488,9 @@ func (s *Service) ListPropQuickPresets() Response[[]PropQuickPreset] {
 			Category:    "省电与精简",
 			Description: "减少开机后无关 debug 日志写入开销",
 			Props: map[string]string{
-				"profiler.force_disable_ulog":     "1",
-				"profiler.force_disable_err_rpt":  "1",
-				"logcat.live":                     "disable",
+				"profiler.force_disable_ulog":    "1",
+				"profiler.force_disable_err_rpt": "1",
+				"logcat.live":                    "disable",
 			},
 		},
 		{
@@ -383,7 +499,7 @@ func (s *Service) ListPropQuickPresets() Response[[]PropQuickPreset] {
 			Category:    "音频与体验",
 			Description: "让媒体音量调节更细腻，避免一格太大或太小",
 			Props: map[string]string{
-				"ro.config.media_vol_steps": "30",
+				"ro.config.media_vol_steps":   "30",
 				"ro.config.vc_call_vol_steps": "15",
 			},
 		},
@@ -431,10 +547,10 @@ func (s *Service) BuildBootAnimationZIP(req semantic.BootAnimBuildRequest) Respo
 }
 
 type ModuleTreePreview struct {
-	ModuleID     string   `json:"moduleId"`
-	ZipEntries   []string `json:"zipEntries"`
-	Warnings     []string `json:"warnings,omitempty"`
-	Summary      string   `json:"summary"`
+	ModuleID   string   `json:"moduleId"`
+	ZipEntries []string `json:"zipEntries"`
+	Warnings   []string `json:"warnings,omitempty"`
+	Summary    string   `json:"summary"`
 }
 
 func (s *Service) PreviewUniversalModuleTree(req sysmodule.UniversalModuleRequest) Response[ModuleTreePreview] {
@@ -442,9 +558,11 @@ func (s *Service) PreviewUniversalModuleTree(req sysmodule.UniversalModuleReques
 		"META-INF/com/google/android/update-binary",
 		"META-INF/com/google/android/updater-script",
 		"module.prop",
+		"customize.sh",
 	}
 	var warnings []string
-	part := strings.Trim(strings.ToLower(strings.TrimSpace(req.Partition)), "/")
+	seenDest := make(map[string]bool)
+	part := strings.TrimSpace(req.Partition)
 	if part == "" {
 		part = "system"
 	}
@@ -453,30 +571,44 @@ func (s *Service) PreviewUniversalModuleTree(req sysmodule.UniversalModuleReques
 		if clean == "" {
 			continue
 		}
-		dest := clean
-		if part == "system" {
-			if !strings.HasPrefix(dest, "system/") {
-				dest = "system/" + dest
-			}
-		} else {
-			if !strings.HasPrefix(dest, "system/") {
-				dest = "system/" + part + "/" + strings.TrimPrefix(dest, part+"/")
-			}
+		if strings.Contains(clean, "..") {
+			warnings = append(warnings, "路径含非法上级跳转 (..)，实际打包时将被拦截："+clean)
+			continue
+		}
+		dest := sysmodule.MapModuleDestPath(part, clean)
+		if dest == "" {
+			warnings = append(warnings, "无法映射有效模块目标路径："+clean)
+			continue
 		}
 		if strings.Contains(dest, "system/system/") {
 			warnings = append(warnings, "路径可能存在嵌套重复："+dest)
 		}
+		if seenDest[dest] {
+			warnings = append(warnings, "存在重复目标路径（将自动去重）："+dest)
+			continue
+		}
+		seenDest[dest] = true
 		entries = append(entries, dest)
 	}
 	if len(req.PropOverrides) > 0 {
 		entries = append(entries, fmt.Sprintf("system.prop (%d 条属性)", len(req.PropOverrides)))
 	}
-	if len(req.ReplacePaths) > 0 {
-		entries = append(entries, fmt.Sprintf("customize.sh (REPLACE %d 条挂载目录)", len(req.ReplacePaths)))
+	for _, rp := range req.ReplacePaths {
+		cleanRP := strings.TrimRight(strings.TrimSpace(filepath.ToSlash(rp)), "/")
+		if cleanRP == "" {
+			continue
+		}
+		if cleanRP == "/" || strings.Contains(cleanRP, "..") {
+			warnings = append(warnings, "危险或无效的 REPLACE 路径："+cleanRP)
+			continue
+		}
+		entries = append(entries, strings.TrimPrefix(cleanRP, "/")+"/.replace")
 	}
 	modID := strings.TrimSpace(req.ModuleID)
 	if modID == "" {
 		modID = "omniforge_module"
+	} else if strings.ContainsAny(modID, " /\\:*?\"<>|") {
+		warnings = append(warnings, "模块 ID 含空格或非法符号，建议仅使用字母、数字、下划线或短横线："+modID)
 	}
 	return okResp(ModuleTreePreview{
 		ModuleID:   modID,
@@ -530,20 +662,92 @@ func (s *Service) CheckAVBPartitionSizeGuard(originalImgPath, replacementImgPath
 	if err != nil {
 		return errResp[AVBSizeGuardResult](s.logger, "avb", err)
 	}
-	origSz := origInfo.Size()
-	if sum, e := imgengine.InspectImage(originalImgPath); e == nil && sum.LogicalBytes > 0 {
-		origSz = sum.LogicalBytes
-	}
 	repSz := repInfo.Size()
 	if sum, e := imgengine.InspectImage(replacementImgPath); e == nil && sum.LogicalBytes > 0 {
 		repSz = sum.LogicalBytes
 	}
+
+	// Inspect AVB metadata on originalImgPath to avoid comparing standalone 4KB vbmeta.img against 64MB boot.img!
+	if avbInsp, aErr := avb.InspectImage(context.Background(), originalImgPath); aErr == nil {
+		if avbInsp.Kind == "vbmeta" {
+			// Match replacement partition name against vbmeta hash/hashtree descriptors if possible
+			repPart := strings.ToLower(strings.TrimSuffix(filepath.Base(replacementImgPath), filepath.Ext(replacementImgPath)))
+			repPart = strings.TrimSuffix(strings.TrimSuffix(repPart, "_a"), "_b")
+			if avbInsp.Metadata != nil {
+				for _, d := range avbInsp.Metadata.Descriptors {
+					dPart := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(d.Partition), "_a"), "_b")
+					var descImgBytes uint64
+					if d.Hash != nil {
+						descImgBytes = d.Hash.ImageBytes
+					} else if d.Hashtree != nil {
+						descImgBytes = d.Hashtree.ImageBytes
+					}
+					if dPart == repPart && descImgBytes > 0 {
+						origDescSz := int64(descImgBytes)
+						delta := repSz - origDescSz
+						over := delta > 0
+						summary := fmt.Sprintf("vbmeta 描述符核对（%s）：新镜像 %s ≤ 原描述符记录 %s（差值 %+d B）",
+							d.Partition, sysinfo.FormatBytesHuman(uint64(repSz)), sysinfo.FormatBytesHuman(descImgBytes), delta)
+						if over {
+							summary = fmt.Sprintf("⚠️ 提醒：新镜像比原 vbmeta 中 %s 描述符记录多出 %s，请确认未超出该物理分区槽位容量！",
+								d.Partition, sysinfo.FormatBytesHuman(uint64(delta)))
+						}
+						return okResp(AVBSizeGuardResult{
+							OriginalBytes:    origDescSz,
+							ReplacementBytes: repSz,
+							DeltaBytes:       delta,
+							Oversized:        over,
+							Summary:          summary,
+						})
+					}
+				}
+			}
+			return okResp(AVBSizeGuardResult{
+				OriginalBytes:    0,
+				ReplacementBytes: repSz,
+				DeltaBytes:       0,
+				Oversized:        false,
+				Summary: fmt.Sprintf("源图为独立 vbmeta.img（%s），未直接记录物理分区总容量；新分区镜像逻辑体积为 %s，请以原分区镜像或分区表上限为准。",
+					sysinfo.FormatBytesHuman(uint64(origInfo.Size())), sysinfo.FormatBytesHuman(uint64(repSz))),
+			})
+		}
+		if avbInsp.Footer != nil && avbInsp.LogicalBytes > 0 {
+			// Reserve 4 KiB minimum overhead (or original footer+vbmeta overhead) for AVB footer + alignment
+			reserve := int64(4096)
+			if avbInsp.Footer.VBMetaBytes > 0 {
+				reserve = max(reserve, int64(avbInsp.Footer.VBMetaBytes)+4096)
+			}
+			budget := avbInsp.LogicalBytes - reserve
+			delta := repSz - budget
+			over := delta > 0
+			summary := fmt.Sprintf("AVB 分区上限校验通过：新镜像 %s ≤ 可用上限 %s（原物理分区 %s，已扣除尾部签名开销）",
+				sysinfo.FormatBytesHuman(uint64(repSz)),
+				sysinfo.FormatBytesHuman(uint64(max(int64(0), budget))),
+				sysinfo.FormatBytesHuman(uint64(avbInsp.LogicalBytes)))
+			if over {
+				summary = fmt.Sprintf("⚠️ 严重警告：新镜像超出 AVB 物理分区可用上限 %s（含尾部签名预留）！Footer 签名或 fastboot 刷入必失败！",
+					sysinfo.FormatBytesHuman(uint64(delta)))
+			}
+			return okResp(AVBSizeGuardResult{
+				OriginalBytes:    budget,
+				ReplacementBytes: repSz,
+				DeltaBytes:       delta,
+				Oversized:        over,
+				Summary:          summary,
+			})
+		}
+	}
+
+	origSz := origInfo.Size()
+	if sum, e := imgengine.InspectImage(originalImgPath); e == nil && sum.LogicalBytes > 0 {
+		origSz = sum.LogicalBytes
+	}
 	delta := repSz - origSz
 	over := delta > 0
-	summary := fmt.Sprintf("大小校验通过：新镜像 %s ≤ 原分区 %s（差值 %+d B）",
+	summary := fmt.Sprintf("大小校验通过：新镜像 %s ≤ 原镜像 %s（差值 %+d B）",
 		sysinfo.FormatBytesHuman(uint64(repSz)), sysinfo.FormatBytesHuman(uint64(origSz)), delta)
 	if over {
-		summary = fmt.Sprintf("⚠️ 严重警告：新镜像比原分区多出 %s！AVB 签名或 fastboot 刷入将失败，请先精简或改用 EROFS lz4hc,4！",
+		summary = fmt.Sprintf("⚠️ 严重警告：新镜像比原镜像多出 %s！AVB 签名或 fastboot 刷入可能失败，请先精简或改用 EROFS lz4hc,4！",
 			sysinfo.FormatBytesHuman(uint64(delta)))
 	}
 	return okResp(AVBSizeGuardResult{
@@ -564,6 +768,12 @@ func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPart
 	if strings.TrimSpace(vbmetaPath) == "" || len(updates) == 0 || strings.TrimSpace(keyPath) == "" {
 		return errResp[string](s.logger, "avb", apperr.New(apperr.CodeInvalidPath, "批量链式重签需要指定源 vbmeta.img、至少一个替换分区镜像与 RSA 签名私钥。", ""))
 	}
+	for i, u := range updates {
+		if strings.TrimSpace(u.Partition) == "" || strings.TrimSpace(u.ReplacementPath) == "" {
+			return errResp[string](s.logger, "avb", apperr.New(apperr.CodeInvalidPath,
+				fmt.Sprintf("批量队列第 %d 项缺少分区名或替换镜像路径。", i+1), ""))
+		}
+	}
 	if strings.TrimSpace(outputRoot) == "" {
 		outputRoot = s.settingsMgr.Get().Paths.ProjectsDir
 	}
@@ -575,14 +785,28 @@ func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPart
 		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			return nil, err
 		}
+		completed := false
+		var tempFiles []string
+		defer func() {
+			for _, tf := range tempFiles {
+				_ = os.Remove(tf)
+			}
+			if !completed {
+				_ = os.RemoveAll(outDir)
+			}
+		}()
+
 		currentVBMeta := vbmetaPath
 		var applied []string
 		for i, u := range updates {
 			pct := float64(i) / float64(len(updates)) * 90
 			rep.Report(pct, fmt.Sprintf("正在更新 %s 哈希描述符（%d/%d）…", u.Partition, i+1, len(updates)))
-			stepOut := filepath.Join(outDir, fmt.Sprintf("vbmeta_step_%d.img", i+1))
+			var stepOut string
 			if i == len(updates)-1 {
 				stepOut = filepath.Join(outDir, filepath.Base(vbmetaPath))
+			} else {
+				stepOut = filepath.Join(outDir, fmt.Sprintf(".omniforge_vbmeta_step_%d.tmp", i+1))
+				tempFiles = append(tempFiles, stepOut)
 			}
 			_, err := avb.SignWithPartitionHash(ctx, currentVBMeta, u.Partition, u.ReplacementPath, keyPath, keySHA256, stepOut, nil)
 			if err != nil {
@@ -591,16 +815,13 @@ func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPart
 			currentVBMeta = stepOut
 			applied = append(applied, u.Partition)
 		}
-		// Clean intermediate step files
-		for i := 0; i < len(updates)-1; i++ {
-			_ = os.Remove(filepath.Join(outDir, fmt.Sprintf("vbmeta_step_%d.img", i+1)))
-		}
+		completed = true
 		rep.Report(100, "批量链式重签完成")
 		return map[string]any{
 			"outputDir":  outDir,
 			"imagePath":  currentVBMeta,
 			"partitions": applied,
-			"summary":    fmt.Sprintf("已连续更新 %d 个分区摘要并重签 %s", len(applied), filepath.Base(currentVBMeta)),
+			"summary":    fmt.Sprintf("已连续更新 %d 个分区摘要（%s）并重签 %s", len(applied), strings.Join(applied, ", "), filepath.Base(currentVBMeta)),
 		}, nil
 	})
 	if err != nil {
@@ -609,9 +830,11 @@ func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPart
 	return okResp(id)
 }
 
-// ===== Helper for tiny JSON persistence under dataRoot =====
+// ===== Helper for thread-safe atomic JSON persistence under dataRoot =====
 
 func (s *Service) readDataJSON(rel string, dst any) error {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	raw, err := os.ReadFile(filepath.Join(s.dataRoot, filepath.FromSlash(rel)))
 	if err != nil {
 		return err
@@ -620,6 +843,8 @@ func (s *Service) readDataJSON(rel string, dst any) error {
 }
 
 func (s *Service) writeDataJSON(rel string, v any) error {
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
 	p := filepath.Join(s.dataRoot, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -628,5 +853,5 @@ func (s *Service) writeDataJSON(rel string, v any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, raw, 0o644)
+	return writeFileAtomic(p, raw, 0o644)
 }

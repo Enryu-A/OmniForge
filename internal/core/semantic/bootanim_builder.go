@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/draw"
 	"image/gif"
 	_ "image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,8 +42,9 @@ type BootAnimBuildResult struct {
 	Summary    string `json:"summary"`
 }
 
-// BuildBootAnimationZIP packs an animated GIF or sequence of PNG/JPEG images into a strictly
-// uncompressed (zip.Store) Android bootanimation.zip with desc.txt + part0/00001.png... (C3).
+// BuildBootAnimationZIP packs an animated GIF (with full RGBA canvas compositing + disposal handling)
+// or sequence of PNG/JPEG images into a strictly uncompressed (zip.Store) Android bootanimation.zip
+// with desc.txt + part0/00001.png... (C3).
 func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error) {
 	if len(req.SourcePaths) == 0 {
 		return BootAnimBuildResult{}, apperr.New(apperr.CodeInvalidPath, "请至少选择 1 个 GIF 动图或多张 PNG/JPG 帧图。", "")
@@ -52,32 +55,136 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 	if req.FPS <= 0 || req.FPS > 120 {
 		req.FPS = 30
 	}
+	if err := os.MkdirAll(req.OutputDir, 0o755); err != nil {
+		return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建输出目录。", req.OutputDir, err)
+	}
 
-	var frames [][]byte
+	// Sanitize FileName strictly to prevent path traversal outside req.OutputDir
+	fname := strings.TrimSpace(req.FileName)
+	if fname != "" {
+		fname = filepath.Base(strings.ReplaceAll(fname, "\\", "/"))
+		if fname == "." || fname == ".." || strings.Contains(fname, "..") {
+			return BootAnimBuildResult{}, apperr.New(apperr.CodeInvalidPath, "无效的输出文件名。", req.FileName)
+		}
+	} else {
+		fname = fmt.Sprintf("bootanimation_%s.zip", time.Now().Format("20060102_150405"))
+	}
+	if !strings.HasSuffix(strings.ToLower(fname), ".zip") {
+		fname += ".zip"
+	}
+
+	outZip, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(req.OutputDir, fname))
+	if err != nil {
+		return BootAnimBuildResult{}, err
+	}
+
+	// Copy and sort multi-image sequences lexicographically so Windows multi-select order never scrambles frames
+	sources := append([]string(nil), req.SourcePaths...)
+	if len(sources) > 1 {
+		slices.SortFunc(sources, func(a, b string) int {
+			return strings.Compare(strings.ToLower(filepath.Base(a)), strings.ToLower(filepath.Base(b)))
+		})
+	}
+
+	// Stream frames straight into a STORE-only ZIP to avoid OOM on large frame sequences.
+	// Android bootanimation reads desc.txt anywhere in the ZIP, so writing part0/*.png first and desc.txt last
+	// lets us know final width/height without buffering all PNGs in RAM.
+	f, err := os.OpenFile(outZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建开机动画 ZIP 文件。", outZip, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(outZip)
+		}
+	}()
+
+	zw := zip.NewWriter(f)
+	now := time.Now()
+	const maxFrames = 600
+	frameCount := 0
+	truncated := false
 	width, height := req.Width, req.Height
 
-	for _, sp := range req.SourcePaths {
-		raw, err := os.ReadFile(sp)
-		if err != nil {
-			return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeFileNotFound, "无法读取素材文件。", sp, err)
+	writeStoreEntry := func(name string, payload []byte) error {
+		hdr := &zip.FileHeader{
+			Name:     name,
+			Method:   zip.Store, // Strictly uncompressed (method 0) required by Android bootanimation!
+			Modified: now,
+		}
+		w, wErr := zw.CreateHeader(hdr)
+		if wErr != nil {
+			return wErr
+		}
+		_, wErr = w.Write(payload)
+		return wErr
+	}
+
+	var buf bytes.Buffer
+	for _, sp := range sources {
+		if frameCount >= maxFrames {
+			truncated = true
+			break
+		}
+		raw, rErr := os.ReadFile(sp)
+		if rErr != nil {
+			_ = zw.Close()
+			return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeFileNotFound, "无法读取素材文件。", sp, rErr)
 		}
 		if strings.HasSuffix(strings.ToLower(sp), ".gif") {
 			g, gErr := gif.DecodeAll(bytes.NewReader(raw))
 			if gErr != nil || len(g.Image) == 0 {
+				_ = zw.Close()
 				return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeCorruptedInput, "无法解码 GIF 动图帧。", sp, gErr)
 			}
-			if width <= 0 || height <= 0 {
-				width = g.Config.Width
-				height = g.Config.Height
+			cw, ch := g.Config.Width, g.Config.Height
+			if cw <= 0 || ch <= 0 {
+				b := g.Image[0].Bounds()
+				cw, ch = b.Dx(), b.Dy()
 			}
-			for _, palImg := range g.Image {
-				var buf bytes.Buffer
-				if err := png.Encode(&buf, palImg); err != nil {
-					return BootAnimBuildResult{}, err
-				}
-				frames = append(frames, buf.Bytes())
-				if len(frames) >= 600 {
+			if width <= 0 || height <= 0 {
+				width, height = cw, ch
+			}
+
+			// Proper GIF canvas compositing with DisposalBackground & DisposalPrevious support
+			canvas := image.NewRGBA(image.Rect(0, 0, cw, ch))
+			var prevCanvas *image.RGBA
+
+			for idx, palImg := range g.Image {
+				if frameCount >= maxFrames {
+					truncated = true
 					break
+				}
+				disposal := byte(gif.DisposalNone)
+				if idx < len(g.Disposal) {
+					disposal = g.Disposal[idx]
+				}
+				if disposal == gif.DisposalPrevious {
+					prevCanvas = image.NewRGBA(canvas.Bounds())
+					copy(prevCanvas.Pix, canvas.Pix)
+				}
+				draw.Draw(canvas, palImg.Bounds(), palImg, palImg.Bounds().Min, draw.Over)
+
+				buf.Reset()
+				if encErr := png.Encode(&buf, canvas); encErr != nil {
+					_ = zw.Close()
+					return BootAnimBuildResult{}, encErr
+				}
+				frameCount++
+				if wErr := writeStoreEntry(fmt.Sprintf("part0/%05d.png", frameCount), buf.Bytes()); wErr != nil {
+					_ = zw.Close()
+					return BootAnimBuildResult{}, wErr
+				}
+
+				switch disposal {
+				case gif.DisposalBackground:
+					draw.Draw(canvas, palImg.Bounds(), image.Transparent, image.Point{}, draw.Src)
+				case gif.DisposalPrevious:
+					if prevCanvas != nil {
+						copy(canvas.Pix, prevCanvas.Pix)
+					}
 				}
 			}
 			continue
@@ -85,6 +192,7 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 
 		img, _, decErr := image.Decode(bytes.NewReader(raw))
 		if decErr != nil {
+			_ = zw.Close()
 			return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeCorruptedInput, "不支持的图片格式（请使用 PNG / JPG / GIF）。", sp, decErr)
 		}
 		if width <= 0 || height <= 0 {
@@ -92,14 +200,20 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 			width = b.Dx()
 			height = b.Dy()
 		}
-		var buf bytes.Buffer
-		if err := png.Encode(&buf, img); err != nil {
-			return BootAnimBuildResult{}, err
+		buf.Reset()
+		if encErr := png.Encode(&buf, img); encErr != nil {
+			_ = zw.Close()
+			return BootAnimBuildResult{}, encErr
 		}
-		frames = append(frames, buf.Bytes())
+		frameCount++
+		if wErr := writeStoreEntry(fmt.Sprintf("part0/%05d.png", frameCount), buf.Bytes()); wErr != nil {
+			_ = zw.Close()
+			return BootAnimBuildResult{}, wErr
+		}
 	}
 
-	if len(frames) == 0 {
+	if frameCount == 0 {
+		_ = zw.Close()
 		return BootAnimBuildResult{}, apperr.New(apperr.CodeCorruptedInput, "未解析到任何有效动画帧。", "")
 	}
 	if width <= 0 {
@@ -109,73 +223,32 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 		height = 2400
 	}
 
-	if err := os.MkdirAll(req.OutputDir, 0o755); err != nil {
-		return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建输出目录。", req.OutputDir, err)
-	}
-	fname := strings.TrimSpace(req.FileName)
-	if fname == "" {
-		fname = fmt.Sprintf("bootanimation_%s.zip", time.Now().Format("20060102_150405"))
-	}
-	if !strings.HasSuffix(strings.ToLower(fname), ".zip") {
-		fname += ".zip"
-	}
-	outZip, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(req.OutputDir, fname))
-	if err != nil {
-		return BootAnimBuildResult{}, err
-	}
-
-	f, err := os.OpenFile(outZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建 bootanimation.zip。", outZip, err)
-	}
-	zw := zip.NewWriter(f)
-
-	writeStore := func(name string, data []byte) error {
-		hdr := &zip.FileHeader{
-			Name:   name,
-			Method: zip.Store, // Android bootanimation REQUIRES STORE (uncompressed)!
-		}
-		hdr.SetModTime(time.Now())
-		w, wErr := zw.CreateHeader(hdr)
-		if wErr != nil {
-			return wErr
-		}
-		_, wErr = w.Write(data)
-		return wErr
-	}
-
 	loopCount := 1
 	if req.LoopForever {
 		loopCount = 0
 	}
-	desc := fmt.Sprintf("%d %d %d\np %d 0 part0\n", width, height, req.FPS, loopCount)
-	if err := writeStore("desc.txt", []byte(desc)); err != nil {
+	descTxt := fmt.Sprintf("%d %d %d\np %d 0 part0\n", width, height, req.FPS, loopCount)
+	if wErr := writeStoreEntry("desc.txt", []byte(descTxt)); wErr != nil {
 		_ = zw.Close()
-		_ = f.Close()
-		_ = os.Remove(outZip)
-		return BootAnimBuildResult{}, err
-	}
-	for i, pngBytes := range frames {
-		name := fmt.Sprintf("part0/%05d.png", i+1)
-		if err := writeStore(name, pngBytes); err != nil {
-			_ = zw.Close()
-			_ = f.Close()
-			_ = os.Remove(outZip)
-			return BootAnimBuildResult{}, err
-		}
+		return BootAnimBuildResult{}, wErr
 	}
 
 	if err := zw.Close(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(outZip)
 		return BootAnimBuildResult{}, err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(outZip)
 		return BootAnimBuildResult{}, err
 	}
+	cleanup = false
 
-	st, _ := os.Stat(outZip)
+	st, sErr := os.Stat(outZip)
+	if sErr != nil {
+		return BootAnimBuildResult{}, sErr
+	}
+	truncNote := ""
+	if truncated {
+		truncNote = "（超出 600 帧上限，已自动截断至前 600 帧）"
+	}
 	return BootAnimBuildResult{
 		ZipPath:    outZip,
 		OutputDir:  filepath.Dir(outZip),
@@ -183,7 +256,8 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 		Width:      width,
 		Height:     height,
 		FPS:        req.FPS,
-		FrameCount: len(frames),
-		Summary:    fmt.Sprintf("已生成标准 STORE 无压缩开机动画（%dx%d · %d FPS · %d 帧）", width, height, req.FPS, len(frames)),
+		FrameCount: frameCount,
+		Summary: fmt.Sprintf("已生成标准 STORE 无压缩 bootanimation.zip（%dx%d @ %dfps，共 %d 帧，%s）%s",
+			width, height, req.FPS, frameCount, sysinfo.FormatBytesHuman(uint64(st.Size())), truncNote),
 	}, nil
 }

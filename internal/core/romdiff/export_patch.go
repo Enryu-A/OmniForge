@@ -1,11 +1,14 @@
 package romdiff
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -69,7 +72,12 @@ func mapRelPathToModuleDest(relPath string) string {
 	}
 }
 
-// ExportDiffToModuleZIP packages selected changed files (taken from `right`) and changed `.prop` keys
+func isReservedDiffModuleDest(dest string) bool {
+	low := strings.ToLower(strings.TrimPrefix(dest, "/"))
+	return low == "module.prop" || low == "system.prop" || low == "customize.sh" || strings.HasPrefix(low, "meta-inf/")
+}
+
+// ExportDiffToModuleZIP packages selected changed files (streamed at full size from `right`) and changed `.prop` keys
 // into a ready-to-flash lossless Magisk / KernelSU / APatch module ZIP (A1).
 func ExportDiffToModuleZIP(
 	ctx context.Context,
@@ -101,31 +109,50 @@ func ExportDiffToModuleZIP(
 	if err != nil {
 		return ModuleExportResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建模块 ZIP 文件。", outZip, err)
 	}
-	zw := zip.NewWriter(f)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(outZip)
+		}
+	}()
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(f, hasher)
+	zw := zip.NewWriter(mw)
 
 	propLines := make(map[string]string)
 	var skipped []string
-	overlayFiles := 0
+	var wantedFiles []string
+	seenRel := make(map[string]bool)
 
 	for _, rawRel := range selectedPaths {
 		if err := ctx.Err(); err != nil {
 			_ = zw.Close()
-			_ = f.Close()
-			_ = os.Remove(outZip)
 			return ModuleExportResult{}, err
 		}
 		rel := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(rawRel))), "/")
-		if rel == "" || strings.HasPrefix(rel, "..") {
+		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") || seenRel[rel] {
 			continue
 		}
+		seenRel[rel] = true
+
 		cat := ClassifyCategory(rel, nil, nil)
 		if cat == "prop" {
 			diff, dErr := InspectFileDiff(ctx, mode, left, right, rel)
 			if dErr == nil && len(diff.PropChanges) > 0 {
+				addedOrMod := 0
+				removedOnly := 0
 				for _, pc := range diff.PropChanges {
 					if pc.Status == "added" || pc.Status == "modified" {
 						propLines[pc.Key] = pc.After
+						addedOrMod++
+					} else if pc.Status == "removed" {
+						removedOnly++
 					}
+				}
+				if addedOrMod == 0 && removedOnly > 0 {
+					skipped = append(skipped, fmt.Sprintf("%s（含 %d 条仅删除 Prop，无损 system.prop 仅支持覆盖/新增，无法删除属性）", rel, removedOnly))
 				}
 				continue
 			}
@@ -134,59 +161,63 @@ func ExportDiffToModuleZIP(
 			skipped = append(skipped, rel+"（分区镜像不适合放入无损模块）")
 			continue
 		}
+		wantedFiles = append(wantedFiles, rel)
+	}
 
-		// Read file payload from right side
-		var payload []byte
-		var exists bool
-		var rErr error
+	overlayFiles := 0
+	if len(wantedFiles) > 0 {
+		var copied int
+		var fileSkipped []string
 		if mode == "directory" {
-			payload, exists, _, _, rErr = readDirTarget(right, rel)
+			copied, fileSkipped, err = streamDirFilesToZip(ctx, right, wantedFiles, zw)
 		} else {
-			payload, exists, _, rErr = readArchiveTarget(ctx, right, rel)
+			copied, fileSkipped, err = streamArchiveFilesToZip(ctx, right, wantedFiles, zw)
 		}
-		if rErr != nil || !exists {
-			skipped = append(skipped, rel+"（对照侧不存在或为已删除项）")
-			continue
-		}
-		dest := mapRelPathToModuleDest(rel)
-		if dest == "" {
-			skipped = append(skipped, rel)
-			continue
-		}
-		w, wErr := zw.Create(dest)
-		if wErr != nil {
+		if err != nil {
 			_ = zw.Close()
-			_ = f.Close()
-			_ = os.Remove(outZip)
-			return ModuleExportResult{}, wErr
+			return ModuleExportResult{}, err
 		}
-		if _, wErr = w.Write(payload); wErr != nil {
-			_ = zw.Close()
-			_ = f.Close()
-			_ = os.Remove(outZip)
-			return ModuleExportResult{}, wErr
-		}
-		overlayFiles++
+		overlayFiles += copied
+		skipped = append(skipped, fileSkipped...)
 	}
 
 	if overlayFiles == 0 && len(propLines) == 0 {
 		_ = zw.Close()
-		_ = f.Close()
-		_ = os.Remove(outZip)
-		return ModuleExportResult{}, apperr.New(apperr.CodeInvalidPath, "所选条目中没有可打包的文件或 Prop 变更（纯删除项或分区镜像已跳过）。", "")
+		return ModuleExportResult{}, apperr.New(apperr.CodeInvalidPath, "所选条目中没有可打包的常规文件或 Prop 变更（纯删除项、符号链接或分区镜像已跳过）。", "")
 	}
 
-	// Write module.prop
+	// Write standard Magisk / KernelSU / APatch installer metadata (matching sysmodule.BuildUniversalModuleZIP)
 	modProp := fmt.Sprintf("id=%s\nname=%s\nversion=v1.0\nversionCode=1\nauthor=OmniForge\ndescription=Generated from OmniForge Dual-Package Deep Diff (%d files, %d props)\n",
 		modID, strings.ReplaceAll(moduleName, "\n", " "), overlayFiles, len(propLines))
-	if w, wErr := zw.Create("module.prop"); wErr == nil {
-		_, _ = w.Write([]byte(modProp))
+	updateBinary := "#!/sbin/sh\n" +
+		"# Standard Magisk / KernelSU / APatch module installer\n" +
+		"OUTFD=$2\n" +
+		"ZIPFILE=$3\n" +
+		"mount /data 2>/dev/null\n" +
+		"[ -f /data/adb/magisk/util_functions.sh ] && . /data/adb/magisk/util_functions.sh && install_module && exit 0\n" +
+		"echo \"Please install via Magisk / KernelSU / APatch Manager\" >&2\n" +
+		"exit 1\n"
+	customizeSh := "# Generated by OmniForge Dual-Package Deep Diff Module Exporter\nui_print \"- Installing OmniForge Diff Patch Module\"\n"
+
+	metaFiles := []struct {
+		name string
+		body string
+	}{
+		{"module.prop", modProp},
+		{"META-INF/com/google/android/update-binary", updateBinary},
+		{"META-INF/com/google/android/updater-script", "#MAGISK\n"},
+		{"customize.sh", customizeSh},
 	}
-	if w, wErr := zw.Create("META-INF/com/google/android/update-binary"); wErr == nil {
-		_, _ = w.Write([]byte("#!/sbin/sh\nOUTFD=$2\nZIPFILE=$3\nui_print() { echo \"ui_print $1\" > /proc/self/fd/$OUTFD; echo \"ui_print\" > /proc/self/fd/$OUTFD; }\nui_print \"Installing OmniForge Diff Patch Module...\"\n"))
-	}
-	if w, wErr := zw.Create("META-INF/com/google/android/updater-script"); wErr == nil {
-		_, _ = w.Write([]byte("#MAGISK\n"))
+	for _, mf := range metaFiles {
+		w, wErr := zw.Create(mf.name)
+		if wErr != nil {
+			_ = zw.Close()
+			return ModuleExportResult{}, wErr
+		}
+		if _, wErr = w.Write([]byte(mf.body)); wErr != nil {
+			_ = zw.Close()
+			return ModuleExportResult{}, wErr
+		}
 	}
 
 	if len(propLines) > 0 {
@@ -200,35 +231,271 @@ func ExportDiffToModuleZIP(
 		for _, k := range keys {
 			fmt.Fprintf(&sb, "%s=%s\n", k, propLines[k])
 		}
-		if w, wErr := zw.Create("system.prop"); wErr == nil {
-			_, _ = w.Write([]byte(sb.String()))
+		w, wErr := zw.Create("system.prop")
+		if wErr != nil {
+			_ = zw.Close()
+			return ModuleExportResult{}, wErr
+		}
+		if _, wErr = w.Write([]byte(sb.String())); wErr != nil {
+			_ = zw.Close()
+			return ModuleExportResult{}, wErr
 		}
 	}
 
 	if err := zw.Close(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(outZip)
 		return ModuleExportResult{}, err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(outZip)
 		return ModuleExportResult{}, err
 	}
+	cleanup = false
 
-	info, _ := os.Stat(outZip)
-	rawZip, _ := os.ReadFile(outZip)
-	sum := sha256.Sum256(rawZip)
+	info, sErr := os.Stat(outZip)
+	if sErr != nil {
+		return ModuleExportResult{}, sErr
+	}
 
 	return ModuleExportResult{
 		ZipPath:      outZip,
 		OutputDir:    filepath.Dir(outZip),
 		ZipBytes:     info.Size(),
-		ZipSHA256:    hex.EncodeToString(sum[:]),
+		ZipSHA256:    hex.EncodeToString(hasher.Sum(nil)),
 		OverlayFiles: overlayFiles,
 		PropCount:    len(propLines),
 		SkippedPaths: skipped,
-		Summary:      fmt.Sprintf("已从对比差异导出无损模块 ZIP（%d 个文件覆盖，%d 条 system.prop）", overlayFiles, len(propLines)),
+		Summary:      fmt.Sprintf("已从对比差异导出无损模块 ZIP（%d 个完整文件覆盖，%d 条 system.prop）", overlayFiles, len(propLines)),
 	}, nil
+}
+
+func streamDirFilesToZip(ctx context.Context, dirRoot string, rels []string, zw *zip.Writer) (int, []string, error) {
+	absRoot, err := filepath.Abs(filepath.Clean(dirRoot))
+	if err != nil {
+		return 0, nil, apperr.Wrap(apperr.CodeInvalidPath, "无法解析对照目录路径。", dirRoot, err)
+	}
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return 0, nil, apperr.Wrap(apperr.CodeFileNotFound, "无法打开对照目录。", absRoot, err)
+	}
+	defer root.Close()
+
+	seenDest := make(map[string]bool)
+	var skipped []string
+	copied := 0
+	for _, rel := range rels {
+		if err := ctx.Err(); err != nil {
+			return copied, skipped, err
+		}
+		nativeRel := filepath.FromSlash(rel)
+		info, lErr := root.Lstat(nativeRel)
+		if lErr != nil {
+			skipped = append(skipped, rel+"（对照侧不存在或为已删除项）")
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			skipped = append(skipped, rel+"（仅支持普通文件，已跳过符号链接或目录）")
+			continue
+		}
+		dest := mapRelPathToModuleDest(rel)
+		if dest == "" || isReservedDiffModuleDest(dest) || seenDest[dest] {
+			skipped = append(skipped, rel+"（模块目标路径无效或重复）")
+			continue
+		}
+		seenDest[dest] = true
+
+		rf, oErr := root.Open(nativeRel)
+		if oErr != nil {
+			return copied, skipped, oErr
+		}
+		w, wErr := zw.Create(dest)
+		if wErr != nil {
+			_ = rf.Close()
+			return copied, skipped, wErr
+		}
+		_, cErr := io.Copy(w, rf)
+		_ = rf.Close()
+		if cErr != nil {
+			return copied, skipped, cErr
+		}
+		copied++
+	}
+	return copied, skipped, nil
+}
+
+func normalizeArchiveEntry(name string) string {
+	clean := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(name))), "/")
+	clean = strings.TrimPrefix(clean, "./")
+	if clean == "." || strings.HasPrefix(clean, "..") {
+		return ""
+	}
+	return clean
+}
+
+func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []string, zw *zip.Writer) (int, []string, error) {
+	wanted := make(map[string]bool, len(rels))
+	for _, r := range rels {
+		wanted[r] = true
+	}
+	found := make(map[string]bool, len(rels))
+	seenDest := make(map[string]bool, len(rels))
+	var skipped []string
+	copied := 0
+
+	low := strings.ToLower(archivePath)
+	if strings.HasSuffix(low, ".zip") {
+		zr, err := zip.OpenReader(archivePath)
+		if err != nil {
+			return 0, nil, apperr.Wrap(apperr.CodeCorruptedInput, "无法打开对照 ZIP 归档。", archivePath, err)
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if err := ctx.Err(); err != nil {
+				return copied, skipped, err
+			}
+			norm := normalizeArchiveEntry(f.Name)
+			if !wanted[norm] {
+				continue
+			}
+			found[norm] = true
+			if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+				skipped = append(skipped, norm+"（仅支持普通文件，已跳过符号链接或目录）")
+				continue
+			}
+			dest := mapRelPathToModuleDest(norm)
+			if dest == "" || isReservedDiffModuleDest(dest) || seenDest[dest] {
+				skipped = append(skipped, norm+"（模块目标路径无效或重复）")
+				continue
+			}
+			seenDest[dest] = true
+			rc, oErr := f.Open()
+			if oErr != nil {
+				return copied, skipped, oErr
+			}
+			w, wErr := zw.Create(dest)
+			if wErr != nil {
+				_ = rc.Close()
+				return copied, skipped, wErr
+			}
+			_, cErr := io.Copy(w, rc)
+			_ = rc.Close()
+			if cErr != nil {
+				return copied, skipped, cErr
+			}
+			copied++
+		}
+	} else {
+		af, err := os.Open(archivePath)
+		if err != nil {
+			return 0, nil, apperr.Wrap(apperr.CodeFileNotFound, "无法打开对照压缩包。", archivePath, err)
+		}
+		defer af.Close()
+		gz, err := gzip.NewReader(af)
+		if err != nil {
+			return 0, nil, apperr.Wrap(apperr.CodeCorruptedInput, "无法解压对照 tar.gz 压缩包。", archivePath, err)
+		}
+		defer gz.Close()
+		tr := tar.NewReader(gz)
+		for {
+			if err := ctx.Err(); err != nil {
+				return copied, skipped, err
+			}
+			hdr, nErr := tr.Next()
+			if nErr == io.EOF {
+				break
+			}
+			if nErr != nil {
+				return copied, skipped, nErr
+			}
+			norm := normalizeArchiveEntry(hdr.Name)
+			if !wanted[norm] {
+				continue
+			}
+			found[norm] = true
+			if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+				skipped = append(skipped, norm+"（仅支持普通文件，已跳过符号链接或目录）")
+				continue
+			}
+			dest := mapRelPathToModuleDest(norm)
+			if dest == "" || isReservedDiffModuleDest(dest) || seenDest[dest] {
+				skipped = append(skipped, norm+"（模块目标路径无效或重复）")
+				continue
+			}
+			seenDest[dest] = true
+			w, wErr := zw.Create(dest)
+			if wErr != nil {
+				return copied, skipped, wErr
+			}
+			if _, cErr := io.Copy(w, tr); cErr != nil {
+				return copied, skipped, cErr
+			}
+			copied++
+			if len(found) == len(wanted) {
+				break
+			}
+		}
+	}
+
+	for _, r := range rels {
+		if !found[r] {
+			skipped = append(skipped, r+"（对照侧不存在或为已删除项）")
+		}
+	}
+	return copied, skipped, nil
+}
+
+func indexArchiveExistingEntries(ctx context.Context, archivePath string, wanted map[string]bool) (map[string]bool, error) {
+	exists := make(map[string]bool, len(wanted))
+	if len(wanted) == 0 {
+		return exists, nil
+	}
+	low := strings.ToLower(archivePath)
+	if strings.HasSuffix(low, ".zip") {
+		zr, err := zip.OpenReader(archivePath)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			norm := normalizeArchiveEntry(f.Name)
+			if wanted[norm] {
+				exists[norm] = true
+			}
+		}
+		return exists, nil
+	}
+	af, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer af.Close()
+	gz, err := gzip.NewReader(af)
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hdr, nErr := tr.Next()
+		if nErr == io.EOF {
+			break
+		}
+		if nErr != nil {
+			return nil, nErr
+		}
+		norm := normalizeArchiveEntry(hdr.Name)
+		if wanted[norm] {
+			exists[norm] = true
+			if len(exists) == len(wanted) {
+				break
+			}
+		}
+	}
+	return exists, nil
 }
 
 // BuildPortingRulesFromDiff converts selected diff paths into Porting Kanban file patch & prop rules (A1).
@@ -244,15 +511,24 @@ func BuildPortingRulesFromDiff(
 		FileRules: []PortingRuleExportItem{},
 		PropRules: []PortingPropRuleItem{},
 	}
+
+	var fileCandidates []string
+	wantedArchive := make(map[string]bool)
+	seen := make(map[string]bool)
+
 	for _, rawRel := range selectedPaths {
 		if err := ctx.Err(); err != nil {
 			return PortingRuleBundle{}, err
 		}
 		rel := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(rawRel))), "/")
-		if rel == "" || strings.HasPrefix(rel, "..") {
+		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") || seen[rel] {
 			continue
 		}
+		seen[rel] = true
 		cat := ClassifyCategory(rel, nil, nil)
+		if cat == "partition" {
+			continue
+		}
 		if cat == "prop" {
 			if diff, err := InspectFileDiff(ctx, mode, left, right, rel); err == nil && len(diff.PropChanges) > 0 {
 				for _, pc := range diff.PropChanges {
@@ -266,22 +542,46 @@ func BuildPortingRulesFromDiff(
 				continue
 			}
 		}
-		// Check whether right side has the file or if it was deleted
-		var rightExists bool
-		if mode == "directory" {
-			_, rightExists, _, _, _ = readDirTarget(right, rel)
-		} else {
-			_, rightExists, _, _ = readArchiveTarget(ctx, right, rel)
-		}
-		op := "copy_from_donor"
-		if !rightExists {
-			op = "delete_file"
-		}
-		bundle.FileRules = append(bundle.FileRules, PortingRuleExportItem{
-			Op:        op,
-			TargetRel: rel,
-		})
+		fileCandidates = append(fileCandidates, rel)
+		wantedArchive[rel] = true
 	}
+
+	if len(fileCandidates) > 0 {
+		if mode == "directory" {
+			absRight, err := filepath.Abs(filepath.Clean(right))
+			if err != nil {
+				return PortingRuleBundle{}, apperr.Wrap(apperr.CodeInvalidPath, "无法解析对照目录路径。", right, err)
+			}
+			root, err := os.OpenRoot(absRight)
+			if err != nil {
+				return PortingRuleBundle{}, apperr.Wrap(apperr.CodeFileNotFound, "无法打开对照目录。", absRight, err)
+			}
+			defer root.Close()
+			for _, rel := range fileCandidates {
+				_, lErr := root.Lstat(filepath.FromSlash(rel))
+				if lErr == nil {
+					bundle.FileRules = append(bundle.FileRules, PortingRuleExportItem{Op: "copy_from_donor", TargetRel: rel})
+				} else if os.IsNotExist(lErr) {
+					bundle.FileRules = append(bundle.FileRules, PortingRuleExportItem{Op: "delete_file", TargetRel: rel})
+				} else {
+					return PortingRuleBundle{}, apperr.Wrap(apperr.CodeInvalidPath, "无法检查对照目录中的文件状态。", rel, lErr)
+				}
+			}
+		} else {
+			existsMap, err := indexArchiveExistingEntries(ctx, right, wantedArchive)
+			if err != nil {
+				return PortingRuleBundle{}, apperr.Wrap(apperr.CodeCorruptedInput, "无法读取对照归档以判定新增/删除状态。", right, err)
+			}
+			for _, rel := range fileCandidates {
+				op := "copy_from_donor"
+				if !existsMap[rel] {
+					op = "delete_file"
+				}
+				bundle.FileRules = append(bundle.FileRules, PortingRuleExportItem{Op: op, TargetRel: rel})
+			}
+		}
+	}
+
 	bundle.Summary = fmt.Sprintf("已生成 %d 条文件补丁规则与 %d 条 Prop 变更规则", len(bundle.FileRules), len(bundle.PropRules))
 	return bundle, nil
 }

@@ -37,9 +37,14 @@ export function renderDebloatCard(
   const scanTask = tasks.find((t) => t.id === app.debloatScanId && t.kind === 'debloat_scan');
   const scanBusy = tasks.some(
     (t) =>
-      (t.kind === 'debloat_scan' || t.kind === 'debloat_module' || t.kind === 'debloat_remove') &&
+      (t.kind === 'debloat_scan' ||
+        t.kind === 'debloat_module' ||
+        t.kind === 'debloat_remove' ||
+        t.kind === 'slim_repack') &&
       (t.status === 'queued' || t.status === 'running'),
   );
+  const lastSlimRepack = tasks.find((t) => t.kind === 'slim_repack' && t.status === 'succeeded')?.resultData as
+    { summary?: string; removedCount?: number; freedBytes?: number; partition?: string } | undefined;
   const effectiveDebloatDir = app.debloatWorkTree || recentWorkTree;
   const rawScan = scanTask?.status === 'succeeded' ? (scanTask.resultData as DebloatScanResult) : undefined;
   const scan = rawScan && (!effectiveDebloatDir || rawScan.workTree === effectiveDebloatDir) ? rawScan : undefined;
@@ -303,6 +308,15 @@ export function renderDebloatCard(
         <div class="of-super-controls">
           <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastModule.outputDir)}">打开模块目录</button>
           <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastModule.reportDir)}">打开校验报告</button>
+        </div>`
+          : ''
+      }
+      ${
+        lastSlimRepack
+          ? `
+        <div class="of-alert-info" style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <span><strong>纯瘦身回打包：</strong>${esc(lastSlimRepack.summary || '已提交原格式回打包任务')}</span>
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-ide-jump-tool="partitions:mod-repack">前往查看回打包成品</button>
         </div>`
           : ''
       }
@@ -1095,26 +1109,6 @@ export function renderSemanticSuiteCard(app: OmniForgeApp, tasks: TaskSnapshot[]
       }
 
       <div class="md3-card-filled" style="margin-top:10px; padding:10px 12px;">
-        <div style="font-weight:600; margin-bottom:6px;">6. 从 GIF / PNG 序列一键生成 STORE 开机动画 ZIP</div>
-        <p class="of-setting-sub" style="margin:0 0 8px;">自动解码 GIF 或多张 PNG/JPG 并严格按 Android <code>zip.Store</code>（不压缩）封装 <code>desc.txt + part0/</code>，防止黑屏。</p>
-        <div class="of-super-controls">
-          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="bootanim-pick-sources">选择 GIF 或多张 PNG/JPG (${(app.bootAnimSources ?? []).length})</button>
-          <input type="number" min="1" max="120" class="md3-input" style="width:76px; height:32px;" data-bootanim-field="fps" value="${app.bootAnimFPS ?? 30}" title="帧率 FPS" />
-          <span class="of-setting-sub">FPS</span>
-          <label style="display:flex; align-items:center; gap:5px; font-size:12px;"><input type="checkbox" data-bootanim-field="loop" ${app.bootAnimLoop !== false ? 'checked' : ''} /> 无限循环</label>
-          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="bootanim-build" ${(app.bootAnimSources ?? []).length > 0 ? '' : 'disabled'}>生成 STORE bootanimation.zip</button>
-        </div>
-        ${
-          app.bootAnimResult
-            ? `<div class="of-alert-info" style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <span>${esc(app.bootAnimResult.summary)}</span>
-                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(app.bootAnimResult.outputDir)}">打开输出目录</button>
-              </div>`
-            : ''
-        }
-      </div>
-
-      <div class="md3-card-filled" style="margin-top:10px; padding:10px 12px;">
         <div style="font-weight:600; margin-bottom:6px;">5. 离线 GApps 注入 / 无损模块生成</div>
         <div class="of-super-controls">
           <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="semantic-pick-gapps">选择离线 GApps ZIP</button>
@@ -1134,6 +1128,26 @@ export function renderSemanticSuiteCard(app: OmniForgeApp, tasks: TaskSnapshot[]
             <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" style="margin-left:8px;" data-result-dir="${esc(lastGApps.outputDir)}">打开产物目录</button>
             <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastGApps.reportDir)}">打开报告</button>
           </div>`
+            : ''
+        }
+      </div>
+
+      <div class="md3-card-filled" style="margin-top:10px; padding:10px 12px;">
+        <div style="font-weight:600; margin-bottom:6px;">6. 从 GIF / PNG 序列一键生成 STORE 开机动画 ZIP</div>
+        <p class="of-setting-sub" style="margin:0 0 8px;">自动解码 GIF 或多张 PNG/JPG 并严格按 Android <code>zip.Store</code>（不压缩）封装 <code>desc.txt + part0/</code>，防止黑屏。</p>
+        <div class="of-super-controls">
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="bootanim-pick-sources">选择 GIF 或多张 PNG/JPG (${(app.bootAnimSources ?? []).length})</button>
+          <input type="number" min="1" max="120" class="md3-input" style="width:76px; height:32px;" data-bootanim-field="fps" value="${app.bootAnimFPS ?? 30}" title="帧率 FPS" />
+          <span class="of-setting-sub">FPS</span>
+          <label style="display:flex; align-items:center; gap:5px; font-size:12px;"><input type="checkbox" data-bootanim-field="loop" ${app.bootAnimLoop !== false ? 'checked' : ''} /> 无限循环</label>
+          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="bootanim-build" ${(app.bootAnimSources ?? []).length > 0 ? '' : 'disabled'}>生成 STORE bootanimation.zip</button>
+        </div>
+        ${
+          app.bootAnimResult
+            ? `<div class="of-alert-info" style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <span>${esc(app.bootAnimResult.summary)}</span>
+                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(app.bootAnimResult.outputDir)}">打开输出目录</button>
+              </div>`
             : ''
         }
       </div>
@@ -1159,6 +1173,7 @@ export function bindProjectsEditEvents(app: OmniForgeApp, root: HTMLElement): vo
     app.debloatSelected.clear();
     app.debloatRemoveConfirmed = false;
     app.debloatLastChecklist = null;
+    app.debloatDepsReport = null;
     app.render();
   });
   root.querySelectorAll<HTMLButtonElement>('[data-debloat-risk]').forEach((btn) => {
@@ -1197,6 +1212,7 @@ export function bindProjectsEditEvents(app: OmniForgeApp, root: HTMLElement): vo
       app.debloatSelected.clear();
       app.debloatRemoveConfirmed = false;
       app.debloatLastChecklist = null;
+      app.debloatDepsReport = null;
       const res = await Backend.scanDebloatApps(dir);
       if (res.error) return app.showError(res.error);
       app.debloatScanId = res.data ?? '';
@@ -2059,14 +2075,16 @@ export function bindProjectsEditEvents(app: OmniForgeApp, root: HTMLElement): vo
       else if (f === 'newPropVal') app.sysModNewPropVal = el.value;
       else if (f === 'replaceText') {
         app.sysModReplaceText = el.value;
+        app.sysModTreePreview = null;
+        const rCount = el.value
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean).length;
+        const empty = app.sysModSelectedFiles.size + app.sysModSelectedProps.size + rCount === 0;
         const buildBtn = root.querySelector<HTMLButtonElement>('[data-action="sysmod-build"]');
-        if (buildBtn) {
-          const rCount = el.value
-            .split(/\r?\n/)
-            .map((s) => s.trim())
-            .filter(Boolean).length;
-          buildBtn.disabled = app.sysModSelectedFiles.size + app.sysModSelectedProps.size + rCount === 0;
-        }
+        if (buildBtn) buildBtn.disabled = empty;
+        const prevBtn = root.querySelector<HTMLButtonElement>('[data-action="sysmod-preview-tree"]');
+        if (prevBtn) prevBtn.disabled = empty;
       }
     });
   });
@@ -2348,7 +2366,8 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
                 <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="forceadb-clean-debug" ${effectiveDir ? '' : 'disabled'}>一键还原为发布安全值</button>
               </div>
             </div>
-            <p class="of-setting-sub" style="margin:0;">检测并清理 <code>ro.adb.secure=0</code>、<code>ro.debuggable=1</code>、<code>ro.build.type=eng</code> 与 <code>permissive</code> 标记。</p>
+            <p class="of-setting-sub" style="margin:0;">检测并清理 <code>ro.adb.secure=0</code>、<code>ro.debuggable=1</code>、<code>ro.build.type=eng/userdebug</code>、<code>persist.sys.usb.config</code> 中 adb 与 <code>permissive</code> 标记。</p>
+            <div class="of-setting-sub md3-mono of-prop-path" style="margin-top:4px; font-size:11px;">目标体检目录：${esc(effectiveDir || '（未选择目录）')}</div>
             ${
               app.debugCleanReport
                 ? `<div style="margin-top:8px; font-size:12px;">
@@ -2458,8 +2477,9 @@ export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
   });
 
   root.querySelector('[data-action="forceadb-scan-debug"]')?.addEventListener('click', async () => {
-    const wt = app.forceADBWorkTree || app.getActiveEditWorkTree();
-    if (!wt) return app.showNotice('请先选择已解包分区目录。');
+    const isRamdisk = app.forceADBPresetId === 'ramdisk_rescue';
+    const wt = isRamdisk ? app.forceADBRamdiskDir : app.forceADBWorkTree || app.getActiveEditWorkTree();
+    if (!wt) return app.showNotice(isRamdisk ? '请先选择已解包 Ramdisk 目录。' : '请先选择已解包分区目录。');
     const res = await Backend.scanWorkTreeDebugFlags(wt);
     if (res.error) return app.showError(res.error);
     app.debugCleanReport = res.data ?? null;
@@ -2467,8 +2487,9 @@ export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
     app.render();
   });
   root.querySelector('[data-action="forceadb-clean-debug"]')?.addEventListener('click', async () => {
-    const wt = app.forceADBWorkTree || app.getActiveEditWorkTree();
-    if (!wt) return app.showNotice('请先选择已解包分区目录。');
+    const isRamdisk = app.forceADBPresetId === 'ramdisk_rescue';
+    const wt = isRamdisk ? app.forceADBRamdiskDir : app.forceADBWorkTree || app.getActiveEditWorkTree();
+    if (!wt) return app.showNotice(isRamdisk ? '请先选择已解包 Ramdisk 目录。' : '请先选择已解包分区目录。');
     const res = await Backend.cleanWorkTreeDebugFlags(wt);
     if (res.error) return app.showError(res.error);
     app.debugCleanReport = res.data ?? null;

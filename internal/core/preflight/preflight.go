@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"omniforge/internal/core/bootimg"
 	"omniforge/internal/core/forceadb"
 	"omniforge/internal/core/imgengine"
 )
@@ -63,8 +64,10 @@ func RunAudit(req AuditRequest) AuditReport {
 		rep.Items = append(rep.Items, it)
 	}
 
-	// 1. Inspect provided partition images for ext4 shared_blocks & uncompressed EROFS
+	// 1. Inspect provided partition images for ext4 shared_blocks, unreadable images, & uncompressed EROFS
 	if len(req.ImagePaths) > 0 {
+		inspectedCount := 0
+		failedCount := 0
 		sharedHits := 0
 		uncompErofs := 0
 		for _, p := range req.ImagePaths {
@@ -73,8 +76,18 @@ func RunAudit(req AuditRequest) AuditReport {
 			}
 			sum, err := imgengine.InspectImage(p)
 			if err != nil {
+				failedCount++
+				add(CheckItem{
+					ID:         "img_unreadable_" + filepath.Base(p),
+					Category:   "镜像格式",
+					Status:     "yellow",
+					Title:      fmt.Sprintf("%s 无法识别或已损坏", filepath.Base(p)),
+					Detail:     err.Error(),
+					Suggestion: "请确认镜像文件存在且为有效的 ext4 / EROFS / Sparse 分区镜像。",
+				})
 				continue
 			}
+			inspectedCount++
 			if sum.HasSharedBlocks {
 				sharedHits++
 				add(CheckItem{
@@ -90,14 +103,16 @@ func RunAudit(req AuditRequest) AuditReport {
 				uncompErofs++
 			}
 		}
-		if sharedHits == 0 {
+		if inspectedCount > 0 && sharedHits == 0 {
 			add(CheckItem{
 				ID:       "img_health_ok",
 				Category: "镜像格式",
 				Status:   "green",
-				Title:    fmt.Sprintf("已检 %d 个镜像未发现 ext4 shared_blocks", len(req.ImagePaths)),
+				Title:    fmt.Sprintf("已检 %d 个镜像未发现 ext4 shared_blocks", inspectedCount),
 				Detail:   "文件系统头与块特征正常。",
 			})
+		} else if inspectedCount == 0 && failedCount > 0 {
+			// Already reported individual unreadable warnings above; do not report false-green.
 		}
 		if uncompErofs > 0 {
 			add(CheckItem{
@@ -111,15 +126,15 @@ func RunAudit(req AuditRequest) AuditReport {
 		}
 	}
 
-	// 2. EROFS compressor safety check
+	// 2. EROFS compressor safety check (handles parameterized lzma,6 / zstd,3 etc.)
 	if comp := strings.ToLower(strings.TrimSpace(req.ErofsCompressor)); comp != "" {
-		if comp == "lzma" || comp == "zstd" || comp == "none" {
+		if strings.HasPrefix(comp, "lzma") || strings.HasPrefix(comp, "zstd") || comp == "none" {
 			add(CheckItem{
 				ID:         "erofs_comp_risk",
 				Category:   "压缩算法",
 				Status:     "yellow",
 				Title:      fmt.Sprintf("EROFS 压缩参数为 %s", comp),
-				Detail:     "部分老 Android 内核仅内置 lz4hc 解码器，使用 lzma/zstd 可能导致第一屏挂载失败。",
+				Detail:     "部分 Android 内核仅默认内置 lz4hc 解码器，使用 lzma/zstd 可能导致第一屏挂载失败；none 容易撑爆 super。",
 				Suggestion: "跨机型通用推荐改用 lz4hc,4（高兼容且省空间）。",
 			})
 		} else {
@@ -133,7 +148,79 @@ func RunAudit(req AuditRequest) AuditReport {
 		}
 	}
 
-	// 3. Super budget overflow check
+	// 3. Cross-FS fstab alignment check (D1)
+	if fstabDir := strings.TrimSpace(req.FstabDir); fstabDir != "" {
+		targetFS := strings.ToLower(strings.TrimSpace(req.TargetFS))
+		files, fErr := bootimg.ScanFstabFiles(fstabDir)
+		if fErr != nil || len(files) == 0 {
+			if targetFS == "ext4" || targetFS == "erofs" {
+				add(CheckItem{
+					ID:         "fstab_missing_crossfs",
+					Category:   "fstab 挂载对齐",
+					Status:     "yellow",
+					Title:      "已选择跨文件系统转换但未扫描到 fstab 文件",
+					Detail:     fmt.Sprintf("目录 %s 中未找到 fstab.*，无法核验是否已改为 %s。", filepath.Base(fstabDir), targetFS),
+					Suggestion: "请先解包 vendor_boot 或 vendor，再在「fstab 修补器」中同步挂载文件系统类型。",
+				})
+			}
+		} else {
+			otherFS := ""
+			if targetFS == "ext4" {
+				otherFS = "erofs"
+			} else if targetFS == "erofs" {
+				otherFS = "ext4"
+			}
+			mismatchCount := 0
+			avbEnabledCount := 0
+			for _, ff := range files {
+				avbEnabledCount += ff.AVBCount
+				if otherFS != "" {
+					for _, e := range ff.Entries {
+						if strings.EqualFold(e.FsType, otherFS) {
+							mismatchCount++
+						}
+					}
+				}
+			}
+			if otherFS != "" && mismatchCount > 0 {
+				add(CheckItem{
+					ID:         "fstab_fs_mismatch",
+					Category:   "fstab 挂载对齐",
+					Status:     "red",
+					Title:      fmt.Sprintf("fstab 中仍有 %d 条 %s 挂载项，与目标格式 %s 不一致！", mismatchCount, otherFS, targetFS),
+					Detail:     "跨文件系统回打包后若 fstab 未同步修改，设备将在挂载分区阶段直接卡第一屏。",
+					Suggestion: "请点击回打包卡片中的「一键联动修补 fstab」或前往 fstab 修补器同步更新。",
+				})
+			} else if otherFS != "" {
+				add(CheckItem{
+					ID:       "fstab_fs_ok",
+					Category: "fstab 挂载对齐",
+					Status:   "green",
+					Title:    fmt.Sprintf("已核验 %d 个 fstab 文件，未发现与目标 %s 冲突的挂载项", len(files), targetFS),
+					Detail:   "文件系统挂载声明与目标格式一致。",
+				})
+			} else if avbEnabledCount > 0 {
+				add(CheckItem{
+					ID:         "fstab_avb_notice",
+					Category:   "fstab 挂载对齐",
+					Status:     "yellow",
+					Title:      fmt.Sprintf("扫描到 %d 个 fstab 文件（含 %d 条 AVB 校验标志）", len(files), avbEnabledCount),
+					Detail:     "修改系统分区后若未配套重签 AVB 或禁用 vbmeta 校验，开机可能被 dm-verity 拦截。",
+					Suggestion: "确认已重签 vbmeta（或使用 --flags 3）或在 fstab 中按需处理 avb 标志。",
+				})
+			} else {
+				add(CheckItem{
+					ID:       "fstab_scanned_ok",
+					Category: "fstab 挂载对齐",
+					Status:   "green",
+					Title:    fmt.Sprintf("已扫描 %d 个 fstab 文件，未见明显冲突", len(files)),
+					Detail:   "fstab 挂载表结构正常。",
+				})
+			}
+		}
+	}
+
+	// 4. Super budget overflow check
 	if req.SuperBudgetBytes > 0 {
 		if req.SuperUsedBytes > req.SuperBudgetBytes {
 			overMiB := float64(req.SuperUsedBytes-req.SuperBudgetBytes) / (1024 * 1024)
@@ -161,7 +248,7 @@ func RunAudit(req AuditRequest) AuditReport {
 		}
 	}
 
-	// 4. Lingering debug flags check (ro.adb.secure=0 / eng / permissive)
+	// 5. Lingering debug flags check (ro.adb.secure=0 / eng / userdebug / permissive)
 	if wt := strings.TrimSpace(req.WorkTreeDir); wt != "" {
 		if st, err := os.Stat(wt); err == nil && st.IsDir() {
 			cleanRep, cErr := forceadb.ScanOrCleanDebugFlags(wt, false)
@@ -181,7 +268,7 @@ func RunAudit(req AuditRequest) AuditReport {
 						Category: "安全与调试残留",
 						Status:   "green",
 						Title:    "工作树无调试标志残留",
-						Detail:   "未发现 ro.adb.secure=0、ro.build.type=eng 或调试宽容标记。",
+						Detail:   "未发现 ro.adb.secure=0、ro.build.type=eng/userdebug 或调试宽容标记。",
 					})
 				}
 			}

@@ -1230,6 +1230,7 @@ export class OmniForgeApp {
           'dev-retranslate',
           'dev-export-raw',
           'dev-export-translated',
+          'dev-export-help-bundle',
         ]) {
           const btn = document.querySelector<HTMLButtonElement>(`[data-action="${act}"]`);
           if (btn) btn.disabled = !hasLogs;
@@ -1330,16 +1331,19 @@ export class OmniForgeApp {
             'vendor_boot_unpack',
             'vendor_boot_repack',
             'avb_sign',
+            'avb_batch_sign',
             'composite_extract',
             'composite_extract_batch',
             'composite_replace',
             'debloat_module',
             'debloat_remove',
+            'slim_repack',
             'sysmodule_build',
             'recipe_replay',
             'recipe_batch_replay',
             'plugin_task',
             'scheme_run',
+            'scheme_batch',
             'root_inject',
             'semantic_gapps',
             'payload_extract',
@@ -1403,9 +1407,10 @@ export class OmniForgeApp {
         ) {
           void this.reloadTaskCheckpoints(true);
         }
-        if (snap.status === 'succeeded' && snap.kind === 'debloat_remove') {
+        if (snap.status === 'succeeded' && (snap.kind === 'debloat_remove' || snap.kind === 'slim_repack')) {
           this.debloatSelected.clear();
           this.debloatRemoveConfirmed = false;
+          this.debloatDepsReport = null;
           if (this.debloatWorkTree) {
             void Backend.scanDebloatApps(this.debloatWorkTree).then((res) => {
               if (res.ok && res.data) {
@@ -2483,37 +2488,49 @@ export class OmniForgeApp {
       if (featureId.startsWith('dyn:wt:')) {
         const wt = featureId.slice('dyn:wt:'.length);
         this.setActiveEditWorkTree(wt);
-        this.activeZone = 'projects';
         this.projectTab = 'edit';
         this.activeToolByTab.edit = 'mod-prop';
-        this.render();
+        if (this.activeZone !== 'projects') this.switchZone('projects');
+        else this.render();
         return;
       }
       if (featureId.startsWith('dyn:boot:')) {
-        this.selectedBootWorkDir = featureId.slice('dyn:boot:'.length);
-        this.activeZone = 'projects';
+        const dir = featureId.slice('dyn:boot:'.length);
+        this.selectedBootWorkDir = dir;
+        this.syncBootWorkDirDraft(dir);
         this.projectTab = 'partitions';
         this.activeToolByTab.partitions = 'mod-boot-studio';
         this.bootStudioSubTab = 'boot';
-        this.render();
+        if (this.activeZone !== 'projects') this.switchZone('projects');
+        else this.render();
         return;
       }
       if (featureId.startsWith('dyn:vboot:')) {
-        this.selectedVendorBootWorkDir = featureId.slice('dyn:vboot:'.length);
-        this.activeZone = 'projects';
+        const dir = featureId.slice('dyn:vboot:'.length);
+        this.selectedVendorBootWorkDir = dir;
+        this.syncVendorBootWorkDirDraft(dir);
         this.projectTab = 'partitions';
         this.activeToolByTab.partitions = 'mod-boot-studio';
         this.bootStudioSubTab = 'vendor_boot';
-        this.render();
+        if (this.activeZone !== 'projects') this.switchZone('projects');
+        else this.render();
         return;
       }
       if (featureId.startsWith('dyn:card:')) {
-        const [, , boardId, cardId] = featureId.split(':');
+        const rest = featureId.slice('dyn:card:'.length);
+        const sep = rest.indexOf(':');
+        const boardId = sep >= 0 ? rest.slice(0, sep) : rest;
+        const cardId = sep >= 0 ? rest.slice(sep + 1) : '';
         this.portingActiveBoardId = boardId || this.portingActiveBoardId;
         this.portingSelectedCardId = cardId || '';
         this.ideRightCollapsed = false;
-        this.activeZone = 'porting';
-        this.render();
+        try {
+          window.localStorage.setItem('of_ide_right_collapsed', '0');
+        } catch {
+          // ignore
+        }
+        if (this.activeZone !== 'porting') this.switchZone('porting');
+        else this.render();
         return;
       }
     }
@@ -2525,7 +2542,14 @@ export class OmniForgeApp {
     else if (target.id === 'payload') this.payloadMode = 'local';
     else if (target.id === 'vendor-boot') this.bootStudioSubTab = 'vendor_boot';
     else if (target.id === 'fstab') this.bootStudioSubTab = 'fstab';
-    else if (target.id === 'boot-studio') this.bootStudioSubTab = 'boot';
+    else if (target.id === 'boot-studio' || target.id === 'boot-ko-vermagic') this.bootStudioSubTab = 'boot';
+    if (target.zone === 'projects' && target.tab && target.tab !== 'overview' && target.anchor) {
+      const toolMap: Record<string, string> = {
+        'mod-preflight': 'mod-avb',
+        'mod-avb-batch': 'mod-avb',
+      };
+      this.activeToolByTab[target.tab] = toolMap[target.anchor] || target.anchor;
+    }
     if (target.zone !== this.activeZone) {
       this.switchZone(target.zone);
     }
@@ -2795,6 +2819,7 @@ export class OmniForgeApp {
           'debloat_scan',
           'debloat_module',
           'debloat_remove',
+          'slim_repack',
           'sysmodule_build',
           'semantic_gapps',
           'recipe_replay',
@@ -2818,7 +2843,7 @@ export class OmniForgeApp {
     }
 
     if (this.projectTab === 'verify') {
-      const liveBanner = renderLiveTaskBanner(st.tasks, new Set(['avb_sign', 'avb_inspect']));
+      const liveBanner = renderLiveTaskBanner(st.tasks, new Set(['avb_sign', 'avb_batch_sign', 'avb_inspect']));
       return `${liveBanner}${this.wrapMod('mod-avb', this.renderAVBSigning(st.tasks, outRoot))}`;
     }
 
@@ -4620,7 +4645,7 @@ export class OmniForgeApp {
       </div>
 
       <!-- D1: Pre-Flash Anti-Bootloop Health Audit -->
-      <div class="md3-card" style="margin-top:12px;">
+      <div class="md3-card" id="mod-preflight" style="margin-top:12px;">
         <div class="md3-card-header">
           <div>
             <h2 class="md3-card-title">刷前防卡米红黄绿灯总预检</h2>
@@ -4657,7 +4682,7 @@ export class OmniForgeApp {
       </div>
 
       <!-- D3: Batch vbmeta Multi-Partition Chain Sign Queue -->
-      <div class="md3-card" style="margin-top:12px;">
+      <div class="md3-card" id="mod-avb-batch" style="margin-top:12px;">
         <div class="md3-card-header">
           <div>
             <h2 class="md3-card-title">vbmeta 多分区批量链式重签队列</h2>
@@ -4665,9 +4690,15 @@ export class OmniForgeApp {
           </div>
           <div class="of-super-controls">
             <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="avb-batch-add">+ 添加替换分区</button>
-            <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="avb-batch-run" ${this.avbSignSource && this.avbSigningKey && this.avbBatchQueue.length > 0 ? '' : 'disabled'}>批量更新并重签 (${this.avbBatchQueue.length})</button>
+            <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="avb-batch-run"
+              ${this.avbSignSource && this.avbSigningKey && this.avbBatchQueue.length > 0 && !tasks.some((t) => t.kind === 'avb_batch_sign' && (t.status === 'queued' || t.status === 'running')) ? '' : 'disabled'}>批量更新并重签 (${this.avbBatchQueue.length})</button>
           </div>
         </div>
+        ${
+          this.avbBatchQueue.length > 0 && (!this.avbSignSource || !this.avbSigningKey)
+            ? '<p class="of-setting-sub" style="margin:0 0 8px; color:var(--of-warn);">请先在上方选好「原 vbmeta」与「RSA 私钥」，即可点击「批量更新并重签」。</p>'
+            : ''
+        }
         ${
           this.avbBatchQueue.length
             ? `<div class="of-super-partitions" style="max-height:170px; margin:0;">
@@ -4683,6 +4714,18 @@ export class OmniForgeApp {
               </div>`
             : '<p class="of-setting-sub" style="margin:0;">上方先选好「原 vbmeta」与「RSA 私钥」，再点击「+ 添加替换分区」加入待批量更新的分区镜像。</p>'
         }
+        ${(() => {
+          const lastBatch = tasks.find((t) => t.kind === 'avb_batch_sign' && t.status === 'succeeded')?.resultData as
+            { outputDir?: string; imagePath?: string; summary?: string } | undefined;
+          if (!lastBatch) return '';
+          return `<div class="of-alert-info" style="margin-top:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <div>
+              <strong>${esc(lastBatch.summary || '批量链式重签完成')}</strong>
+              ${lastBatch.imagePath ? `<div class="of-setting-sub md3-mono of-prop-path" style="font-size:11px;">${esc(lastBatch.imagePath)}</div>` : ''}
+            </div>
+            ${lastBatch.outputDir ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastBatch.outputDir)}">打开批量签名成品目录</button>` : ''}
+          </div>`;
+        })()}
       </div>`;
   }
 
@@ -5013,6 +5056,7 @@ export class OmniForgeApp {
       this.avbSignSource = '';
       this.avbSignPayload = '';
       this.avbSignPreviewId = '';
+      this.avbSizeGuardResult = null;
       this.chainAnchor = null;
       this.avbSignPartition = '';
       this.render();
@@ -5024,6 +5068,7 @@ export class OmniForgeApp {
     root.querySelector<HTMLSelectElement>('[data-avb-sign-partition]')?.addEventListener('change', (ev) => {
       this.chainAnchor = null;
       this.avbSignPayload = '';
+      this.avbSizeGuardResult = null;
       this.avbSignPartition = (ev.currentTarget as HTMLSelectElement).value;
       this.render();
     });
@@ -5039,6 +5084,7 @@ export class OmniForgeApp {
       if (mode === 'update') this.avbSignPayload = '';
       this.avbSignSource = picked.data;
       this.avbSignPreviewId = '';
+      this.avbSizeGuardResult = null;
       this.chainAnchor = null;
       this.avbSignPartition = '';
       this.render();
@@ -5064,6 +5110,7 @@ export class OmniForgeApp {
       if (picked.error) return this.showError(picked.error);
       if (!picked.data || mode !== this.avbSignMode) return;
       this.avbSignPayload = picked.data;
+      this.avbSizeGuardResult = null;
       this.render();
     });
     root.querySelector('[data-action="pick-vbmeta-key"]')?.addEventListener('click', async () => {
@@ -5206,6 +5253,9 @@ export class OmniForgeApp {
       const picked = await Backend.pickFastbootArchive();
       if (picked.error) return this.showError(picked.error);
       if (!picked.data) return;
+      void Backend.recordRecentFile('archive', picked.data).then((rf) => {
+        if (rf.ok && rf.data) this.recentFiles = rf.data;
+      });
       const result = await Backend.previewFastboot(picked.data);
       if (result.error) return this.showError(result.error);
       if (result.data) this.activateFastbootPreview(picked.data, result.data);
@@ -5597,6 +5647,9 @@ export class OmniForgeApp {
       const picked = await Backend.pickImageToolFile(false);
       if (picked.error) return this.showError(picked.error);
       if (!picked.data) return;
+      void Backend.recordRecentFile('image', picked.data).then((rf) => {
+        if (rf.ok && rf.data) this.recentFiles = rf.data;
+      });
       this.clearSuperSelectionState();
       this.superSource = picked.data;
       this.superSlot = '0';
@@ -5727,6 +5780,8 @@ export class OmniForgeApp {
       this.compareId = '';
       this.compareInspectPath = '';
       this.compareInspectDiff = null;
+      this.compareSelectedPaths.clear();
+      this.compareExportResult = null;
       this.render();
     });
     root.querySelectorAll<HTMLButtonElement>('[data-compare-pick]').forEach((button) => {
@@ -5746,6 +5801,8 @@ export class OmniForgeApp {
         this.compareId = '';
         this.compareInspectPath = '';
         this.compareInspectDiff = null;
+        this.compareSelectedPaths.clear();
+        this.compareExportResult = null;
         this.render();
       });
     });
@@ -5754,6 +5811,8 @@ export class OmniForgeApp {
       this.compareId = '';
       this.compareInspectPath = '';
       this.compareInspectDiff = null;
+      this.compareSelectedPaths.clear();
+      this.compareExportResult = null;
       this.render();
     });
     root.querySelector('[data-compare-run]')?.addEventListener('click', async () => {
@@ -5762,6 +5821,8 @@ export class OmniForgeApp {
       this.compareId = '';
       this.compareInspectPath = '';
       this.compareInspectDiff = null;
+      this.compareSelectedPaths.clear();
+      this.compareExportResult = null;
       this.compareCategoryFilter = 'all';
       this.compareStatusFilter = 'all';
       this.compareKeyword = '';
@@ -6446,6 +6507,29 @@ export class OmniForgeApp {
         this.superSource = '';
         this.superSlot = '0';
         this.superPreviewId = '';
+        this.compareSelectedPaths.clear();
+        this.compareExportResult = null;
+        this.dtboInspect = null;
+        this.externalDiffReport = null;
+        this.superFitResult = null;
+        this.bootModulesReport = null;
+        this.debloatDepsReport = null;
+        this.sysModTreePreview = null;
+        this.bootAnimSources = [];
+        this.bootAnimResult = null;
+        this.debugCleanReport = null;
+        this.preFlashAuditReport = null;
+        this.avbSizeGuardResult = null;
+        this.avbBatchQueue = [];
+        this.savedWirelessADB = [];
+        this.portingSnapshotBarOpen = false;
+        this.portingSnapshots = [];
+        this.portingELFReport = null;
+        this.droppedFileRecommendation = null;
+        this.recentFiles = [];
+        this.forceADBResult = null;
+        this.devSELinuxExtract = null;
+        this.devForceADBDiag = null;
         this.propEditor = new PropEditor();
         this.reapplyTheme();
         this.showNotice('已恢复出厂设置。');

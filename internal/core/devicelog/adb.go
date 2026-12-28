@@ -397,11 +397,22 @@ func (c *Client) ReadDeviceFileReadOnly(ctx context.Context, serial, remotePath 
 	if !safeRemoteFilePathRe.MatchString(remotePath) || strings.Contains(remotePath, "..") {
 		return "", apperr.New(apperr.CodeInvalidPath, "无效或包含危险字符的设备端文件路径（仅允许绝对路径如 /system/build.prop）。", remotePath)
 	}
-	out, err := c.readOnlyShell(ctx, serial, "cat "+remotePath)
+	const rcOK = "\n__OF_RC__:0"
+	const rcFail = "__OF_RC__:1"
+	cmd := fmt.Sprintf("if [ -f '%s' ] && [ -r '%s' ]; then cat '%s' 2>/dev/null && printf '\\n__OF_RC__:0\\n'; else printf '__OF_RC__:1\\n'; fi", remotePath, remotePath, remotePath)
+	out, err := c.readOnlyShell(ctx, serial, cmd)
 	if err != nil {
 		return "", apperr.Wrap(apperr.CodeFileNotFound, "无法通过 ADB 只读读取该设备文件（可能无权限或路径不存在）。", remotePath, err)
 	}
-	return out, nil
+	trimmed := strings.TrimRight(out, "\r\n")
+	if strings.HasSuffix(trimmed, rcFail) {
+		return "", apperr.New(apperr.CodeFileNotFound, "设备端文件不存在、不是普通文件或当前 Shell 无只读权限。", remotePath)
+	}
+	if !strings.HasSuffix(trimmed, rcOK) {
+		return "", apperr.New(apperr.CodeCorruptedInput, "读取设备端文件未完整结束（可能超出 2 MiB 限制或连接中断）。", remotePath)
+	}
+	body := strings.TrimSuffix(trimmed, rcOK)
+	return body, nil
 }
 
 // ReadDeviceInfo reads comprehensive strictly read-only system properties, hardware/storage/battery/network

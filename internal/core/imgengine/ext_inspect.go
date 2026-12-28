@@ -17,12 +17,12 @@ import (
 
 // ExternalWorkTreeChange describes a file changed externally outside OmniForge tools (B3).
 type ExternalWorkTreeChange struct {
-	RelPath      string `json:"relPath"`
-	Status       string `json:"status"` // added | removed | missing_context
-	SizeBytes    int64  `json:"sizeBytes"`
-	HasFsConfig  bool   `json:"hasFsConfig"`
-	HasSELinux   bool   `json:"hasSelinux"`
-	Warning      string `json:"warning,omitempty"`
+	RelPath     string `json:"relPath"`
+	Status      string `json:"status"` // added | removed | missing_context
+	SizeBytes   int64  `json:"sizeBytes"`
+	HasFsConfig bool   `json:"hasFsConfig"`
+	HasSELinux  bool   `json:"hasSelinux"`
+	Warning     string `json:"warning,omitempty"`
 }
 
 // ExternalWorkTreeDiffReport summarizes manual/external changes detected in an unpacked worktree (B3).
@@ -43,6 +43,9 @@ func DiffWorkTreeExternal(workTree, contextDir string) (ExternalWorkTreeDiffRepo
 	if strings.TrimSpace(workTree) == "" {
 		return ExternalWorkTreeDiffReport{}, apperr.New(apperr.CodeInvalidPath, "请先指定已解包分区工作树目录。", "")
 	}
+	if st, err := os.Stat(workTree); err != nil || !st.IsDir() {
+		return ExternalWorkTreeDiffReport{}, apperr.Wrap(apperr.CodeFileNotFound, "找不到指定的已解包分区工作树目录。", workTree, err)
+	}
 	bundle, err := fsctx.Load(contextDir)
 	if err != nil {
 		return ExternalWorkTreeDiffReport{}, err
@@ -50,15 +53,16 @@ func DiffWorkTreeExternal(workTree, contextDir string) (ExternalWorkTreeDiffRepo
 	part := bundle.Meta.PartitionName
 	baselineSet := make(map[string]bool, len(bundle.Meta.BaselineNodes)+len(bundle.FsConfig))
 	for _, b := range bundle.Meta.BaselineNodes {
-		n := fsctx.NormalizeRelPath(b, part)
-		if n != "" {
+		n := strings.Trim(filepath.ToSlash(strings.TrimSpace(b)), "/")
+		if n != "" && n != "." {
 			baselineSet[n] = true
 		}
 	}
 	if len(baselineSet) == 0 {
 		for k := range bundle.FsConfig {
-			if k != "" {
-				baselineSet[k] = true
+			n := strings.Trim(filepath.ToSlash(strings.TrimSpace(k)), "/")
+			if n != "" {
+				baselineSet[n] = true
 			}
 		}
 	}
@@ -72,7 +76,12 @@ func DiffWorkTreeExternal(workTree, contextDir string) (ExternalWorkTreeDiffRepo
 		if rErr != nil {
 			return nil
 		}
-		norm := fsctx.NormalizeRelPath(rel, part)
+		hostRelPosix := strings.Trim(filepath.ToSlash(rel), "/")
+		if hostRelPosix == "" || hostRelPosix == "." {
+			return nil
+		}
+		// Restore Windows NTFS-escaped filenames back to original POSIX paths (matching fsctx.ReconcileWithTree)
+		norm := strings.Trim(bundle.OrigPath(hostRelPosix), "/")
 		if norm == "" {
 			return nil
 		}
@@ -96,7 +105,8 @@ func DiffWorkTreeExternal(workTree, contextDir string) (ExternalWorkTreeDiffRepo
 
 	for norm, sz := range present {
 		_, hasFC := bundle.FsConfig[norm]
-		_, hasSE := bundle.FileContexts[norm]
+		seLabel, _ := bundle.LookupSELinuxLabel(norm)
+		hasSE := seLabel != ""
 		if !baselineSet[norm] {
 			rep.AddedCount++
 			warn := ""
@@ -120,19 +130,16 @@ func DiffWorkTreeExternal(workTree, contextDir string) (ExternalWorkTreeDiffRepo
 				SizeBytes:   sz,
 				HasFsConfig: false,
 				HasSELinux:  false,
-				Warning:     "缺少 fs_config 与 file_contexts 映射",
+				Warning:     "缺少 fs_config 与 SELinux 标签，回打包将自动按默认规则补齐",
 			})
 		}
 	}
 
-	for baseNode := range baselineSet {
-		if _, ok := present[baseNode]; !ok {
-			if _, isSym := bundle.Symlinks[baseNode]; isSym {
-				continue
-			}
+	for b := range baselineSet {
+		if _, ok := present[b]; !ok {
 			rep.RemovedCount++
 			rep.Items = append(rep.Items, ExternalWorkTreeChange{
-				RelPath: baseNode,
+				RelPath: b,
 				Status:  "removed",
 			})
 		}
@@ -147,14 +154,15 @@ func DiffWorkTreeExternal(workTree, contextDir string) (ExternalWorkTreeDiffRepo
 	if len(rep.Items) > 500 {
 		rep.Items = rep.Items[:500]
 	}
-	rep.Summary = fmt.Sprintf("扫描 %d 节点：外部新增 %d · 删除 %d · 缺上下文提醒 %d",
+	rep.Summary = fmt.Sprintf("共扫描 %d 节点：外部新增 %d · 外部删除 %d · 缺标签提醒 %d",
 		rep.TotalScanned, rep.AddedCount, rep.RemovedCount, rep.UnlabeledCount)
 	return rep, nil
 }
 
-// KernelModuleInfo describes one .ko kernel module inside a boot / vendor_boot ramdisk (B4).
+// KernelModuleInfo describes one `.ko` kernel module discovered inside an unpacked boot/vendor_boot workdir (B4).
 type KernelModuleInfo struct {
 	RelPath         string `json:"relPath"`
+	FileName        string `json:"fileName"`
 	SizeBytes       int64  `json:"sizeBytes"`
 	Vermagic        string `json:"vermagic,omitempty"`
 	License         string `json:"license,omitempty"`
@@ -163,7 +171,7 @@ type KernelModuleInfo struct {
 	Warning         string `json:"warning,omitempty"`
 }
 
-// BootModulesReport summarizes all .ko kernel modules discovered inside a boot/vendor_boot directory (B4).
+// BootModulesReport aggregates `.ko` ELF `.modinfo` inspections (B4).
 type BootModulesReport struct {
 	WorkDir       string             `json:"workDir"`
 	KernelBanner  string             `json:"kernelBanner,omitempty"`
@@ -173,29 +181,34 @@ type BootModulesReport struct {
 	Summary       string             `json:"summary"`
 }
 
-// InspectBootKernelModules scans a boot/vendor_boot workdir for .ko files and parses ELF .modinfo (B4).
+// InspectBootKernelModules scans an unpacked boot / vendor_boot directory for `.ko` files
+// and reads ELF `.modinfo` sections (`vermagic`, `license`, `depends`) (B4).
 func InspectBootKernelModules(workDir, kernelBanner string) (BootModulesReport, error) {
 	if strings.TrimSpace(workDir) == "" {
-		return BootModulesReport{}, apperr.New(apperr.CodeInvalidPath, "请先选择已解包的 Boot / Vendor_Boot 工作目录。", "")
+		return BootModulesReport{}, apperr.New(apperr.CodeInvalidPath, "请先选择已解包的 Boot / Vendor_Boot 工程目录。", "")
 	}
-	kernelVerToken := extractKernelVersionToken(kernelBanner)
+	if st, err := os.Stat(workDir); err != nil || !st.IsDir() {
+		return BootModulesReport{}, apperr.Wrap(apperr.CodeFileNotFound, "找不到指定的 Boot / Vendor_Boot 工程目录。", workDir, err)
+	}
 	rep := BootModulesReport{
 		WorkDir:      workDir,
 		KernelBanner: kernelBanner,
 		Modules:      []KernelModuleInfo{},
 	}
-	_ = filepath.WalkDir(workDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".ko") {
+	kernelRelease := extractKernelReleaseToken(kernelBanner)
+
+	err := filepath.WalkDir(workDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".ko") {
 			return nil
 		}
 		rel, _ := filepath.Rel(workDir, p)
-		info, _ := d.Info()
 		var sz int64
-		if info != nil {
+		if info, iErr := d.Info(); iErr == nil {
 			sz = info.Size()
 		}
 		mod := KernelModuleInfo{
 			RelPath:         filepath.ToSlash(rel),
+			FileName:        d.Name(),
 			SizeBytes:       sz,
 			VermagicMatches: true,
 		}
@@ -207,11 +220,11 @@ func InspectBootKernelModules(workDir, kernelBanner string) (BootModulesReport, 
 						if k, v, ok := strings.Cut(s, "="); ok {
 							switch k {
 							case "vermagic":
-								mod.Vermagic = v
+								mod.Vermagic = strings.TrimSpace(v)
 							case "license":
-								mod.License = v
+								mod.License = strings.TrimSpace(v)
 							case "depends":
-								mod.Depends = v
+								mod.Depends = strings.TrimSpace(v)
 							}
 						}
 					}
@@ -219,35 +232,73 @@ func InspectBootKernelModules(workDir, kernelBanner string) (BootModulesReport, 
 			}
 			_ = ef.Close()
 		}
-		if kernelVerToken != "" && mod.Vermagic != "" && !strings.HasPrefix(mod.Vermagic, kernelVerToken) {
-			mod.VermagicMatches = false
-			mod.Warning = fmt.Sprintf("vermagic (%s) 与内核版本 (%s) 不一致，加载可能失败", strings.Fields(mod.Vermagic)[0], kernelVerToken)
-			rep.MismatchCount++
+		vmFields := strings.Fields(mod.Vermagic)
+		if kernelRelease != "" && len(vmFields) > 0 {
+			modRel := vmFields[0]
+			if !kernelReleasesCompatible(modRel, kernelRelease) {
+				mod.VermagicMatches = false
+				mod.Warning = fmt.Sprintf("vermagic (%s) 与内核版本 (%s) 不一致，加载可能失败", modRel, kernelRelease)
+				rep.MismatchCount++
+			}
 		}
 		rep.Modules = append(rep.Modules, mod)
 		return nil
 	})
+	if err != nil {
+		return BootModulesReport{}, apperr.Wrap(apperr.CodeInvalidPath, "扫描内核驱动模块失败。", workDir, err)
+	}
 	rep.ModuleCount = len(rep.Modules)
 	if rep.ModuleCount == 0 {
 		rep.Summary = "未在该目录中发现 .ko 内核驱动模块。"
+	} else if kernelRelease == "" {
+		rep.Summary = fmt.Sprintf("共扫描到 %d 个 .ko 内核模块（未提供内核 Banner，仅列出 vermagic 未做跨内核比对）。", rep.ModuleCount)
 	} else if rep.MismatchCount > 0 {
-		rep.Summary = fmt.Sprintf("共扫描到 %d 个 .ko 模块，其中 %d 个 vermagic 与内核版本不匹配！", rep.ModuleCount, rep.MismatchCount)
+		rep.Summary = fmt.Sprintf("共扫描到 %d 个 .ko 模块，其中 %d 个 vermagic 与内核 (%s) 不匹配！", rep.ModuleCount, rep.MismatchCount, kernelRelease)
 	} else {
-		rep.Summary = fmt.Sprintf("共扫描到 %d 个 .ko 内核模块，vermagic 体检正常。", rep.ModuleCount)
+		rep.Summary = fmt.Sprintf("共扫描到 %d 个 .ko 内核模块，vermagic 与内核 (%s) 匹配正常。", rep.ModuleCount, kernelRelease)
 	}
 	return rep, nil
 }
 
-func extractKernelVersionToken(banner string) string {
-	// Example: "Linux version 5.15.104-android13-8-g123456 ..." -> "5.15.104"
-	fields := strings.Fields(banner)
+// extractKernelReleaseToken extracts the full uname -r release string (e.g. "5.15.104-android13-8-g123456")
+// from a Linux kernel banner or raw release string.
+func extractKernelReleaseToken(banner string) string {
+	fields := strings.Fields(strings.TrimSpace(banner))
 	for i, f := range fields {
 		if f == "version" && i+1 < len(fields) {
-			ver := fields[i+1]
-			if dash := strings.IndexByte(ver, '-'); dash > 0 {
-				return ver[:dash]
-			}
-			return ver
+			return strings.TrimSpace(fields[i+1])
+		}
+	}
+	if len(fields) > 0 && len(fields[0]) >= 3 && fields[0][0] >= '0' && fields[0][0] <= '9' && strings.Contains(fields[0], ".") {
+		return fields[0]
+	}
+	return ""
+}
+
+// kernelReleasesCompatible checks whether a .ko vermagic release matches a boot kernel release,
+// comparing both X.Y.Z base version and GKI androidXX generation if present.
+func kernelReleasesCompatible(modRel, kernelRel string) bool {
+	if strings.EqualFold(modRel, kernelRel) {
+		return true
+	}
+	modBase, modRest, _ := strings.Cut(modRel, "-")
+	kerBase, kerRest, _ := strings.Cut(kernelRel, "-")
+	if modBase != kerBase {
+		return false
+	}
+	// If both carry an androidNN GKI tag (e.g. android13 vs android14), require them to match!
+	modGKI := extractAndroidGKITag(modRest)
+	kerGKI := extractAndroidGKITag(kerRest)
+	if modGKI != "" && kerGKI != "" && !strings.EqualFold(modGKI, kerGKI) {
+		return false
+	}
+	return true
+}
+
+func extractAndroidGKITag(s string) string {
+	for _, tok := range strings.Split(strings.ToLower(s), "-") {
+		if strings.HasPrefix(tok, "android") && len(tok) > len("android") {
+			return tok
 		}
 	}
 	return ""
@@ -317,11 +368,24 @@ func InspectDTBO(imagePath string) (DTBOInspection, error) {
 		Entries:       []DTBOEntrySummary{},
 	}
 
-	if entrySize >= 32 && entryCount > 0 && entryCount <= 512 && entriesOffset >= headerSize {
+	const maxSafeEntrySize = 4096
+	const maxReadEntries = 512
+	truncated := false
+	if entrySize >= 32 && entrySize <= maxSafeEntrySize && entryCount > 0 && entriesOffset >= headerSize {
+		limit := entryCount
+		if limit > maxReadEntries {
+			limit = maxReadEntries
+			truncated = true
+		}
 		ebuf := make([]byte, entrySize)
-		for i := uint32(0); i < entryCount; i++ {
+		for i := uint32(0); i < limit; i++ {
 			off := int64(entriesOffset) + int64(i)*int64(entrySize)
+			if off < 0 || off+int64(entrySize) > info.Size() {
+				truncated = true
+				break
+			}
 			if _, rErr := f.ReadAt(ebuf, off); rErr != nil {
+				truncated = true
 				break
 			}
 			rep.Entries = append(rep.Entries, DTBOEntrySummary{
@@ -334,7 +398,13 @@ func InspectDTBO(imagePath string) (DTBOInspection, error) {
 		}
 	}
 
-	rep.Summary = fmt.Sprintf("标准 Android DTBO v%d · 共 %d 个设备树覆盖项 · 页大小 %d B · 表总长 %d B",
-		version, entryCount, pageSize, totalSize)
+	suffix := ""
+	if entrySize < 32 || entrySize > maxSafeEntrySize {
+		suffix = fmt.Sprintf("（警告：表项长度 %d B 异常，已跳过表项解析）", entrySize)
+	} else if truncated {
+		suffix = fmt.Sprintf("（仅展示前 %d 项或尾部截断）", len(rep.Entries))
+	}
+	rep.Summary = fmt.Sprintf("标准 Android DTBO v%d · 共 %d 个设备树覆盖项 · 页大小 %d B · 表总长 %d B%s",
+		version, entryCount, pageSize, totalSize, suffix)
 	return rep, nil
 }

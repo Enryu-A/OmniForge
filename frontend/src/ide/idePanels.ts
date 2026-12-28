@@ -5,6 +5,13 @@ import { type NavZone, type ProjectSubTab } from '../ui/catalog';
 import { NAV_ICONS, esc, formatBytes, outputFormatLabel, sourceBadgeHtml } from '../ui/format';
 import { renderPortingCardInspectorHtml } from '../zones/porting';
 
+let activeTreeCtxCleanup: (() => void) | null = null;
+function closeActiveTreeCtxMenu(): void {
+  if (activeTreeCtxCleanup) {
+    activeTreeCtxCleanup();
+  }
+}
+
 export interface IdeWorkspaceTabDef {
   id: string;
   label: string;
@@ -327,7 +334,7 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
                     app.projectTab === 'overview' ||
                     (app.projectTab === 'partitions' && app.getActiveTool('partitions') === 'mod-repack'));
                 return `
-                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-wt="${esc(w.workTree)}" title="${esc(`${w.projectName} · ${w.workTree}`)}">
+                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-wt="${esc(w.workTree)}" title="${esc(`${w.projectName} · ${w.workTree}（右键更多操作）`)}">
                     <span class="of-ide-node-dot ${partitionAccentTone(w.partition)}"></span>
                     <span class="of-ide-node-main">
                       <span class="of-ide-node-title">${esc(w.partition || w.projectName)}</span>
@@ -567,6 +574,8 @@ export function renderIdeRightInspectorHtml(app: OmniForgeApp): string {
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-ide-jump-tool="edit:mod-prop">Prop 编辑</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-ide-jump-tool="edit:mod-debloat">预装精简</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-ide-jump-tool="partitions:mod-repack">回打包</button>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-studio-ext-diff="${esc(activeWt.workTree)}">改动体检</button>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-ide-jump-tool="verify:mod-avb">刷前预检</button>
       </div>`;
   } else {
     const meta = app.getZoneHeaderMeta();
@@ -929,71 +938,218 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
     });
   });
 
-  // H1: Right-click context menu on Left Tree partition worktree items
-  const closeCtxMenu = () => {
-    document.querySelectorAll('.of-tree-ctx-menu').forEach((m) => m.remove());
+  // H1: Right-click context menu on Left Tree items (partition worktrees, Boot, Vendor_Boot, Fastboot)
+  const openTreeCtxMenu = (
+    ev: MouseEvent,
+    items: { id: string; label: string }[],
+    onSelect: (id: string) => Promise<void> | void,
+  ) => {
+    ev.preventDefault();
+    closeActiveTreeCtxMenu();
+    const menu = document.createElement('div');
+    menu.className = 'of-tree-ctx-menu';
+    menu.style.left = `${Math.max(8, Math.min(ev.clientX, window.innerWidth - 204))}px`;
+    menu.style.top = `${Math.max(8, Math.min(ev.clientY, window.innerHeight - (items.length * 36 + 24)))}px`;
+    menu.innerHTML = items
+      .map((it) => `<button type="button" data-ctx="${esc(it.id)}">${esc(it.label)}</button>`)
+      .join('');
+    const dismissOnMouse = (mev: MouseEvent) => {
+      if (!menu.contains(mev.target as Node)) closeActiveTreeCtxMenu();
+    };
+    const dismissOnKey = (kev: KeyboardEvent) => {
+      if (kev.key === 'Escape') closeActiveTreeCtxMenu();
+    };
+    const dismissOnScroll = () => closeActiveTreeCtxMenu();
+    const treeScroll = root.querySelector<HTMLElement>('.of-ide-tree-scroll');
+    activeTreeCtxCleanup = () => {
+      menu.remove();
+      window.removeEventListener('mousedown', dismissOnMouse);
+      window.removeEventListener('keydown', dismissOnKey);
+      treeScroll?.removeEventListener('scroll', dismissOnScroll);
+      activeTreeCtxCleanup = null;
+    };
+    menu.addEventListener('click', (cev) => {
+      const action = (cev.target as HTMLElement).closest<HTMLButtonElement>('[data-ctx]')?.dataset.ctx;
+      closeActiveTreeCtxMenu();
+      if (action) void onSelect(action);
+    });
+    document.body.appendChild(menu);
+    window.addEventListener('mousedown', dismissOnMouse);
+    window.addEventListener('keydown', dismissOnKey);
+    treeScroll?.addEventListener('scroll', dismissOnScroll, { passive: true });
   };
+
   root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-wt]').forEach((btn) => {
     btn.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      closeCtxMenu();
       const wt = btn.dataset.ideTreeWt;
       if (!wt) return;
-      const menu = document.createElement('div');
-      menu.className = 'of-tree-ctx-menu';
-      menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 200)}px`;
-      menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 210)}px`;
-      menu.innerHTML = `
-        <button type="button" data-ctx="prop">打开 Prop 编辑器</button>
-        <button type="button" data-ctx="repack">前往自定义回打包</button>
-        <button type="button" data-ctx="extdiff">扫描外部改动与标签</button>
-        <button type="button" data-ctx="debloat">预装应用精简</button>
-        <button type="button" data-ctx="open">在资源管理器打开</button>
-      `;
-      menu.addEventListener('click', async (cev) => {
-        const action = (cev.target as HTMLElement).closest<HTMLButtonElement>('[data-ctx]')?.dataset.ctx;
-        closeCtxMenu();
-        if (!action) return;
-        app.setActiveEditWorkTree(wt);
-        if (action === 'prop') {
-          app.activeZone = 'projects';
-          app.projectTab = 'edit';
-          app.activeToolByTab.edit = 'mod-prop';
-          app.render();
-        } else if (action === 'repack') {
-          app.studioWorkTree = wt;
-          app.activeZone = 'projects';
+      openTreeCtxMenu(
+        ev,
+        [
+          { id: 'prop', label: '打开 Prop 编辑器' },
+          { id: 'repack', label: '前往自定义回打包' },
+          { id: 'extdiff', label: '扫描外部改动与标签' },
+          { id: 'debloat', label: '预装应用精简' },
+          { id: 'open', label: '在资源管理器打开' },
+        ],
+        async (action) => {
+          app.setActiveEditWorkTree(wt);
+          if (action === 'prop') {
+            app.projectTab = 'edit';
+            app.activeToolByTab.edit = 'mod-prop';
+            if (app.activeZone !== 'projects') app.switchZone('projects');
+            else app.render();
+          } else if (action === 'repack') {
+            app.studioWorkTree = wt;
+            app.projectTab = 'partitions';
+            app.activeToolByTab.partitions = 'mod-repack';
+            if (app.activeZone !== 'projects') app.switchZone('projects');
+            else app.render();
+          } else if (action === 'debloat') {
+            app.debloatWorkTree = wt;
+            app.projectTab = 'edit';
+            app.activeToolByTab.edit = 'mod-debloat';
+            if (app.activeZone !== 'projects') app.switchZone('projects');
+            else app.render();
+          } else if (action === 'extdiff') {
+            const res = await Backend.diffWorkTreeExternalChanges(wt);
+            if (res.error) return app.showError(res.error);
+            app.externalDiffReport = res.data ?? null;
+            app.projectTab = 'partitions';
+            app.activeToolByTab.partitions = 'mod-unpack';
+            if (app.activeZone !== 'projects') app.switchZone('projects');
+            if (res.data) app.showNotice(res.data.summary);
+            app.render();
+          } else if (action === 'open') {
+            const res = await Backend.openExistingDirectory(wt);
+            if (res.error) app.showError(res.error);
+          }
+        },
+      );
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-boot]').forEach((btn) => {
+    btn.addEventListener('contextmenu', (ev) => {
+      const dir = btn.dataset.ideTreeBoot;
+      if (!dir) return;
+      const found = app.bootWorkDirs.find((b) => b.workDir === dir);
+      openTreeCtxMenu(
+        ev,
+        [
+          { id: 'studio', label: '打开 Boot 工作台' },
+          { id: 'ko', label: '体检 .ko 驱动 vermagic' },
+          { id: 'open', label: '在资源管理器打开' },
+        ],
+        async (action) => {
+          if (action === 'open') {
+            const res = await Backend.openExistingDirectory(dir);
+            if (res.error) app.showError(res.error);
+            return;
+          }
+          app.selectedBootWorkDir = dir;
+          if (found) {
+            app.bootRepackCmdline = found.meta.cmdline ?? '';
+            app.bootRepackClearCmdline = false;
+          }
           app.projectTab = 'partitions';
-          app.activeToolByTab.partitions = 'mod-repack';
-          app.render();
-        } else if (action === 'debloat') {
-          app.debloatWorkTree = wt;
-          app.activeZone = 'projects';
-          app.projectTab = 'edit';
-          app.activeToolByTab.edit = 'mod-debloat';
-          app.render();
-        } else if (action === 'extdiff') {
-          const res = await Backend.diffWorkTreeExternalChanges(wt);
-          if (res.error) return app.showError(res.error);
-          app.externalDiffReport = res.data ?? null;
-          app.activeZone = 'projects';
+          app.activeToolByTab.partitions = 'mod-boot-studio';
+          app.bootStudioSubTab = 'boot';
+          if (action === 'ko') {
+            const res = await Backend.inspectBootModules(dir, found?.meta.kernelBanner || '');
+            if (res.error) return app.showError(res.error);
+            app.bootModulesReport = res.data ?? null;
+            if (res.data) app.showNotice(res.data.summary);
+          }
+          if (app.activeZone !== 'projects') app.switchZone('projects');
+          else app.render();
+        },
+      );
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-vboot]').forEach((btn) => {
+    btn.addEventListener('contextmenu', (ev) => {
+      const dir = btn.dataset.ideTreeVboot;
+      if (!dir) return;
+      const found = app.vendorBootWorkDirs.find((v) => v.workDir === dir);
+      openTreeCtxMenu(
+        ev,
+        [
+          { id: 'studio', label: '打开 Vendor_Boot 工作台' },
+          { id: 'fstab', label: '扫描并修补 fstab' },
+          { id: 'ko', label: '体检 .ko 驱动 vermagic' },
+          { id: 'open', label: '在资源管理器打开' },
+        ],
+        async (action) => {
+          if (action === 'open') {
+            const res = await Backend.openExistingDirectory(dir);
+            if (res.error) app.showError(res.error);
+            return;
+          }
+          app.selectedVendorBootWorkDir = dir;
+          if (found) {
+            app.vendorBootCmdline = found.cmdline ?? '';
+            app.vendorBootConfig = found.bootconfig ?? '';
+            app.vendorBootClearCmdline = false;
+          }
           app.projectTab = 'partitions';
-          app.activeToolByTab.partitions = 'mod-unpack';
-          if (res.data) app.showNotice(res.data.summary);
-          app.render();
-        } else if (action === 'open') {
-          const res = await Backend.openExistingDirectory(wt);
-          if (res.error) app.showError(res.error);
-        }
-      });
-      document.body.appendChild(menu);
-      const dismiss = (mev: MouseEvent) => {
-        if (!menu.contains(mev.target as Node)) {
-          closeCtxMenu();
-          window.removeEventListener('mousedown', dismiss);
-        }
-      };
-      window.addEventListener('mousedown', dismiss);
+          app.activeToolByTab.partitions = 'mod-boot-studio';
+          if (action === 'fstab') {
+            app.fstabRootDir = dir;
+            app.bootStudioSubTab = 'fstab';
+            const res = await Backend.scanFstabInDir(dir);
+            if (res.ok && res.data) {
+              app.fstabFiles = res.data;
+              app.selectedFstabRelPath = res.data[0]?.relPath ?? '';
+            }
+          } else {
+            app.bootStudioSubTab = 'vendor_boot';
+            if (action === 'ko') {
+              const refBoot =
+                app.bootWorkDirs.find((b) => b.workDir === app.selectedBootWorkDir) ?? app.bootWorkDirs[0];
+              const res = await Backend.inspectBootModules(dir, refBoot?.meta.kernelBanner || '');
+              if (res.error) return app.showError(res.error);
+              app.bootModulesReport = res.data ?? null;
+              if (res.data) app.showNotice(res.data.summary);
+            }
+          }
+          if (app.activeZone !== 'projects') app.switchZone('projects');
+          else app.render();
+        },
+      );
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-fb]').forEach((btn) => {
+    btn.addEventListener('contextmenu', (ev) => {
+      const id = btn.dataset.ideTreeFb;
+      if (!id) return;
+      const found = app.fastbootProjects.find((fp) => fp.id === id);
+      openTreeCtxMenu(
+        ev,
+        [
+          { id: 'open-proj', label: '打开线刷包工程' },
+          ...(found?.directory ? [{ id: 'open-dir', label: '在资源管理器打开' }] : []),
+        ],
+        async (action) => {
+          if (action === 'open-dir' && found?.directory) {
+            const res = await Backend.openExistingDirectory(found.directory);
+            if (res.error) app.showError(res.error);
+          } else if (action === 'open-proj') {
+            const res = await Backend.openFastbootProject(id);
+            if (res.error) return app.showError(res.error);
+            if (res.data) {
+              app.fastbootProject = res.data;
+              app.fastbootBaseline = null;
+            }
+            app.projectTab = 'packages';
+            app.activeToolByTab.packages = 'mod-fastboot';
+            if (app.activeZone !== 'projects') app.switchZone('projects');
+            else app.render();
+          }
+        },
+      );
     });
   });
 }

@@ -63,7 +63,8 @@ func AnalyzeBootTimeline(lines []ParsedLine) []BootTimelineStage {
 
 	seen := make(map[string]bool)
 	var stages []BootTimelineStage
-	var firstTs, prevTs int64 = -1, -1
+	var prevRawMs int64 = -1
+	var cumOffsetMs int64 = 0
 
 	for i, l := range lines {
 		lowTag := strings.ToLower(l.Tag)
@@ -75,23 +76,34 @@ func AnalyzeBootTimeline(lines []ParsedLine) []BootTimelineStage {
 			if d.match(lowTag, lowMsg) {
 				seen[d.name] = true
 				ms := parseLogcatTimeMs(l.Timestamp)
-				var offset, delta int64
+				var delta int64
 				if ms >= 0 {
-					if firstTs < 0 {
-						firstTs = ms
-						prevTs = ms
+					if prevRawMs < 0 {
+						prevRawMs = ms
 					} else {
-						offset = max(0, ms-firstTs)
-						delta = max(0, ms-prevTs)
-						prevTs = ms
+						diff := ms - prevRawMs
+						// Handle Dec 31 -> Jan 1 year rollover
+						if diff < -300*24*3600*1000 {
+							diff += 366 * 24 * 3600 * 1000
+						}
+						// Ignore negative jumps or absurd RTC epoch jumps (> 1 hour between boot stages)
+						if diff >= 0 && diff <= 3600*1000 {
+							delta = diff
+							cumOffsetMs += diff
+						}
+						prevRawMs = ms
 					}
+				}
+				lineID := l.ID
+				if lineID == 0 {
+					lineID = uint64(i + 1)
 				}
 				stages = append(stages, BootTimelineStage{
 					StageName: d.name,
 					Timestamp: l.Timestamp,
-					OffsetMs:  offset,
+					OffsetMs:  cumOffsetMs,
 					DeltaMs:   delta,
-					LineID:    uint64(i + 1),
+					LineID:    lineID,
 				})
 			}
 		}
@@ -100,16 +112,18 @@ func AnalyzeBootTimeline(lines []ParsedLine) []BootTimelineStage {
 }
 
 func parseLogcatTimeMs(ts string) int64 {
-	// Typical logcat threadtime timestamp: "12-28 14:22:01.421"
+	// Typical logcat threadtime timestamp: "12-28 14:22:01.421", or brief "14:22:01.421"
 	ts = strings.TrimSpace(ts)
-	if len(ts) < 12 {
+	if len(ts) < 8 {
 		return -1
 	}
-	t, err := time.Parse("2006-01-02 15:04:05.000", "2024-"+ts)
-	if err != nil {
-		return -1
+	if t, err := time.Parse("2006-01-02 15:04:05.000", "2024-"+ts); err == nil {
+		return t.UnixMilli()
 	}
-	return t.UnixMilli()
+	if t, err := time.Parse("2006-01-02 15:04:05.000", "2024-01-01 "+ts); err == nil {
+		return t.UnixMilli()
+	}
+	return -1
 }
 
 var (
@@ -118,7 +132,7 @@ var (
 	redactEmailRe  = regexp.MustCompile(`[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}`)
 	redactIPv4Re   = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	redactSerialRe = regexp.MustCompile(`(?i)(ro\.serialno|ro\.boot\.serialno|androidboot\.serialno)\s*[=:]\s*([^\s,\]]+)`)
-	redactWinUser  = regexp.MustCompile(`(?i)([A-Z]:\\Users\\)([^\\/\s]+)`)
+	redactWinUser  = regexp.MustCompile(`(?i)([A-Z]:[\\/]Users[\\/])([^\\/\s]+)`)
 )
 
 // RedactSensitiveLogText strips IMEI, MAC, email, IPv4, device serials, and Windows usernames (E1).
@@ -129,6 +143,17 @@ func RedactSensitiveLogText(in string) string {
 	s = redactIPv4Re.ReplaceAllString(s, "[REDACTED_IP]")
 	s = redactIMEIRe.ReplaceAllString(s, "[REDACTED_ID]")
 	s = redactWinUser.ReplaceAllString(s, "${1}[REDACTED_USER]")
+	return s
+}
+
+func redactWithSerial(in string, info *DeviceInfo) string {
+	s := RedactSensitiveLogText(in)
+	if info != nil {
+		serial := strings.TrimSpace(info.Serial)
+		if len(serial) >= 4 && serial != "未读到" {
+			s = strings.ReplaceAll(s, serial, "[REDACTED_SERIAL]")
+		}
+	}
 	return s
 }
 
@@ -152,7 +177,7 @@ func BuildRedactedHelpBundleMarkdown(info *DeviceInfo, analysis LogAnalysis) str
 		for _, d := range analysis.PortingDiagnostics {
 			fmt.Fprintf(&sb, "- **[%s] %s**（命中 %d 次）\n  - 建议：%s\n", strings.ToUpper(d.Severity), d.Title, d.Hits, d.Suggestion)
 			if d.SampleLine != "" {
-				fmt.Fprintf(&sb, "  - 样本：`%s`\n", RedactSensitiveLogText(d.SampleLine))
+				fmt.Fprintf(&sb, "  - 样本：`%s`\n", redactWithSerial(d.SampleLine, info))
 			}
 		}
 		sb.WriteString("\n")

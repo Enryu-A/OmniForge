@@ -812,20 +812,23 @@ export class PropEditor {
         void this.perform(async () => {
           let snap = this.snapshot!;
           let applied = 0;
-          for (const [k, v] of Object.entries(suite.props)) {
-            const existing = snap.properties.find((r) => r.key === k);
-            snap = this.unwrap(
-              await Backend.editProp(this.workTree, snap.path, snap.sha256, {
-                line: existing?.line ?? 0,
-                key: k,
-                value: v,
-                delete: false,
-              }),
-            );
-            applied++;
+          try {
+            for (const [k, v] of Object.entries(suite.props)) {
+              const existing = snap.properties.find((r) => r.key === k);
+              snap = this.unwrap(
+                await Backend.editProp(this.workTree, snap.path, snap.sha256, {
+                  line: existing?.line ?? 0,
+                  key: k,
+                  value: v,
+                  delete: false,
+                }),
+              );
+              applied++;
+            }
+          } finally {
+            if (applied > 0) this.load(snap);
           }
-          this.load(snap);
-          this.notice = `已一键套用安全预设「${suite.name}」（写入 ${applied} 项属性，已记录可撤销历史）。`;
+          this.notice = `已一键套用安全预设「${suite.name}」（逐项写入 ${applied} 项属性，均已记录可逐步撤销历史）。`;
         });
       });
     });
