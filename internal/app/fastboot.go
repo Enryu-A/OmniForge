@@ -38,6 +38,24 @@ func (s *Service) PickFastbootArchive() Response[string] {
 	return okResp(file)
 }
 
+func (s *Service) PickCompareArchive() Response[string] {
+	ctx := s.wailsCtx()
+	if ctx == nil {
+		return errResp[string](s.logger, "compare", apperr.New(apperr.CodeInternalError, "桌面窗口尚未就绪。", ""))
+	}
+	file, err := wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title: "选择要对比的固件压缩包",
+		Filters: []wailsruntime.FileFilter{
+			{DisplayName: "固件压缩包 (*.tgz;*.tar.gz;*.zip)", Pattern: "*.tgz;*.tar.gz;*.zip"},
+			{DisplayName: "所有文件 (*.*)", Pattern: "*.*"},
+		},
+	})
+	if err != nil {
+		return errResp[string](s.logger, "compare", apperr.Wrap(apperr.CodeInvalidPath, "无法选择固件压缩包。", "", err))
+	}
+	return okResp(file)
+}
+
 type fastbootRepackExport struct {
 	fastboot.RepackResult
 	PreviewID   string `json:"previewId"`

@@ -410,7 +410,7 @@ function renderPropMergePanel(app: OmniForgeApp, board: PortingBoard, card: Port
       ${
         items.length > 0
           ? `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:6px;">
-              <input type="text" class="md3-input md3-mono" style="height:28px; width:160px; font-size:12px;" data-porting-prop-codename-input placeholder="统一机型代号 (如 houji)…" />
+              <input type="text" class="md3-input md3-mono" style="height:28px; width:160px; font-size:12px;" data-porting-prop-codename-input value="${esc(String(cfg.unifiedCodename || ''))}" placeholder="统一机型代号 (如 houji)…" />
               <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-prop-unify-codename>一键统一各分区 device/product 代号</button>
             </div>`
           : ''
@@ -864,6 +864,15 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
     app.showNotice(`已将 ${count} 项机型身份与指纹属性（ro.product.* / fingerprint）锁定为目标底包值。`);
   });
 
+  root.querySelector<HTMLInputElement>('[data-porting-prop-codename-input]')?.addEventListener('input', (ev) => {
+    const val = (ev.currentTarget as HTMLInputElement).value;
+    const b = app.getActivePortingBoard();
+    const card = b?.cards.find((c) => c.id === app.portingSelectedCardId);
+    if (card) {
+      card.config = { ...card.config, unifiedCodename: val };
+    }
+  });
+
   root.querySelector('[data-porting-prop-unify-codename]')?.addEventListener('click', () => {
     const inp = root.querySelector<HTMLInputElement>('[data-porting-prop-codename-input]');
     const codename = (inp?.value || '').trim();
@@ -894,9 +903,13 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
         }
         return it;
       });
-      card.config = { ...card.config, items };
+      card.config = { ...card.config, unifiedCodename: codename, items };
     });
-    app.showNotice(`已将 ${updated} 项代号相关属性统一自定义为「${codename}」。`);
+    if (updated === 0) {
+      app.showNotice(`未在当前扫描差异中命中 ro.product.*.device 等 9 个代号键（可能未扫描对应分区或两包原本一致）。`);
+    } else {
+      app.showNotice(`已将 ${updated} 项代号相关属性统一自定义为「${codename}」。`);
+    }
   });
 
   root.querySelector<HTMLSelectElement>('[data-porting-prop-group]')?.addEventListener('change', (ev) => {

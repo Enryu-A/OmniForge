@@ -1812,6 +1812,8 @@ export interface PortingDiagnosticHint {
   severity: 'error' | 'warn' | 'info';
   title: string;
   hits: number;
+  sampleLineId?: number;
+  filterKeyword?: string;
   sampleLine: string;
   suggestion: string;
 }

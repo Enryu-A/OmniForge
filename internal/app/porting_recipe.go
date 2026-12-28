@@ -273,7 +273,12 @@ func (s *Service) GeneratePortingReleaseNotes(boardID, cardID string) Response[s
 	card := board.Cards[idx]
 	hasContent := strings.TrimSpace(firstNonEmptyStr(cfgStr(card.Config, "donorModel"), board.DonorModel)) != "" ||
 		strings.TrimSpace(firstNonEmptyStr(cfgStr(card.Config, "targetModel"), board.TargetModel)) != "" ||
+		strings.TrimSpace(cfgStr(card.Config, "requiredBaseVersion")) != "" ||
+		strings.TrimSpace(cfgStr(card.Config, "selinuxMode")) != "" ||
 		strings.TrimSpace(cfgStr(card.Config, "knownIssues")) != "" ||
+		strings.TrimSpace(cfgStr(card.Config, "wontFix")) != "" ||
+		strings.TrimSpace(cfgStr(card.Config, "flashSteps")) != "" ||
+		strings.TrimSpace(cfgStr(card.Config, "rollbackNote")) != "" ||
 		strings.TrimSpace(cfgStr(card.Config, "extraNotes")) != ""
 	if !hasContent {
 		var cl []porting.HardwareCheckItem

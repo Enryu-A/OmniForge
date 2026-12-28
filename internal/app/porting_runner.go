@@ -646,14 +646,6 @@ func (s *Service) executeSinglePortingCard(
 		if !permissive && policyFile == "" && inlineRules == "" {
 			return porting.CardRunSummary{}, "", apperr.New(apperr.CodeInvalidPath, "SELinux 卡片未开启 Permissive 且未导入策略补丁或内联 .te 规则，请先配置或关闭此卡开关。", card.ID)
 		}
-		if inlineRules != "" && policyFile == "" {
-			tmpRulePath := filepath.Join(targetWorkTree, ".omniforge-inline-selinux.te")
-			if err := os.WriteFile(tmpRulePath, []byte(inlineRules+"\n"), 0o644); err != nil {
-				return porting.CardRunSummary{}, "", err
-			}
-			defer os.Remove(tmpRulePath)
-			policyFile = tmpRulePath
-		}
 		snap := s.portingSnaps.Begin(board.ID, card.ID, card.Title)
 		var changed []string
 		if permissive {
@@ -682,17 +674,49 @@ func (s *Service) executeSinglePortingCard(
 			}
 			changed = append(changed, dst)
 		}
+		if inlineRules != "" {
+			dst := filepath.Join(targetWorkTree, "etc", "selinux", "omniforge_inline_selinux.te")
+			_ = s.portingSnaps.RecordBeforeWrite(snap, dst)
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return porting.CardRunSummary{}, "", err
+			}
+			if err := os.WriteFile(dst, []byte(inlineRules+"\n"), 0o644); err != nil {
+				return porting.CardRunSummary{}, "", err
+			}
+			changed = append(changed, dst)
+		}
 		snap.Summary = fmt.Sprintf("SELinux 配置已应用（permissive=%v，文件 %d）", permissive, len(changed))
 		_ = s.portingSnaps.Commit(snap)
 		return porting.CardRunSummary{Summary: snap.Summary, ChangedFiles: changed}, snap.ID, nil
 
 	case porting.CardModifyForceADB:
-		presetID := forceadb.PresetID(strings.TrimSpace(cfgStr(card.Config, "presetId")))
-		exportMod := cfgBool(card.Config, "exportAsModule", false)
+		presetID := forceadb.PresetID(firstNonEmptyStr(cfgStr(card.Config, "presetId"), string(forceadb.PresetColorOS1516)))
+		exportMod := cfgBool(card.Config, "exportAsModule", presetID != forceadb.PresetRamdiskRescue)
+		if presetID == forceadb.PresetRamdiskRescue {
+			exportMod = false
+		}
 		wt := firstNonEmptyStr(cfgStr(card.Config, "workTree"), targetWorkTree)
 		outDir := firstNonEmptyStr(cfgStr(card.Config, "outputDir"), filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-exports"))
 		codename := strings.TrimSpace(cfgStr(card.Config, "deviceCodename"))
 		patchInitRC := cfgBool(card.Config, "patchInitRc", false)
+
+		var snap *porting.SnapshotManifest
+		if !exportMod && strings.TrimSpace(wt) != "" {
+			snap = s.portingSnaps.Begin(board.ID, card.ID, card.Title)
+			for _, candidate := range []string{
+				filepath.Join(wt, "build.prop"),
+				filepath.Join(wt, "default.prop"),
+				filepath.Join(wt, "prop.default"),
+				filepath.Join(wt, "init.rc"),
+				filepath.Join(wt, "system", "build.prop"),
+				filepath.Join(wt, "system", "etc", "prop.default"),
+			} {
+				if st, sErr := os.Stat(candidate); sErr == nil && !st.IsDir() {
+					_ = s.portingSnaps.RecordBeforeWrite(snap, candidate)
+				}
+			}
+		}
+
 		res, err := forceadb.Apply(forceadb.ApplyRequest{
 			PresetID:       presetID,
 			WorkTreeDir:    wt,
@@ -704,6 +728,12 @@ func (s *Service) executeSinglePortingCard(
 		if err != nil {
 			return porting.CardRunSummary{}, "", err
 		}
+		snapID := ""
+		if snap != nil && len(res.ModifiedFiles) > 0 {
+			snap.Summary = res.Summary
+			_ = s.portingSnaps.Commit(snap)
+			snapID = snap.ID
+		}
 		var outputs []string
 		if res.OutputZipPath != "" {
 			outputs = []string{res.OutputZipPath}
@@ -712,7 +742,7 @@ func (s *Service) executeSinglePortingCard(
 			Summary:      res.Summary,
 			ChangedFiles: res.ModifiedFiles,
 			OutputPaths:  outputs,
-		}, "", nil
+		}, snapID, nil
 
 	case porting.CardModifyDebloat:
 		wt := firstNonEmptyStr(cfgStr(card.Config, "workTree"), targetWorkTree)

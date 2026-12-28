@@ -527,7 +527,17 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
       </div>
       <div class="of-kanban-bottom-right">
         <span class="of-setting-sub">
-          ${active.runState?.running ? `正在执行：${esc(active.runState.currentCardId || '')}` : `共 ${active.cards.length} 张卡 · ${enabledCount} 张启用`}
+          ${(() => {
+            if (active.runState?.running) {
+              const curCard = active.cards.find((c) => c.id === active.runState?.currentCardId);
+              const label = curCard?.title || active.runState.currentCardId || '执行中';
+              const prog = active.runState.totalEnabled
+                ? ` [${active.runState.completedCount}/${active.runState.totalEnabled}]`
+                : '';
+              return `正在执行${prog}：${esc(label)}`;
+            }
+            return `共 ${active.cards.length} 张卡 · ${enabledCount} 张启用`;
+          })()}
         </span>
         ${
           active.runState?.failedCardId
@@ -838,35 +848,39 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
     void app.saveActivePortingBoard(true);
   });
 
-  root.querySelector('[data-porting-action="validate-board"]')?.addEventListener('click', async () => {
-    await app.saveActivePortingBoard(false);
-    const active = app.getActivePortingBoard();
-    if (!active) return;
-    const res = await Backend.validatePortingBoard(active.id);
-    if (!res.ok) {
-      if (res.error) app.showError(res.error);
-      return;
-    }
-    const issues = res.data ?? [];
-    if (issues.length === 0) {
-      app.showNotice('配置完整性检查通过：所有已启用卡片均具备执行条件。');
-    } else {
-      const hasErr = issues.some((i) => i.severity === 'error');
-      const summary = `配置检查发现 ${issues.length} 项未满足的前置条件：${issues.map((i) => `[${i.cardName}] ${i.message}`).join('；')}`;
-      if (hasErr) {
-        app.showError({ code: 'OF-1005', userMessage: summary });
-      } else {
-        app.showNotice(summary);
+  root.querySelectorAll('[data-porting-action="validate-board"]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      await app.saveActivePortingBoard(false);
+      const active = app.getActivePortingBoard();
+      if (!active) return;
+      const res = await Backend.validatePortingBoard(active.id);
+      if (!res.ok) {
+        if (res.error) app.showError(res.error);
+        return;
       }
-    }
+      const issues = res.data ?? [];
+      if (issues.length === 0) {
+        app.showNotice('配置完整性检查通过：所有已启用卡片均具备执行条件。');
+      } else {
+        const hasErr = issues.some((i) => i.severity === 'error');
+        const summary = `配置检查发现 ${issues.length} 项未满足的前置条件：${issues.map((i) => `[${i.cardName}] ${i.message}`).join('；')}`;
+        if (hasErr) {
+          app.showError({ code: 'OF-1005', userMessage: summary });
+        } else {
+          app.showNotice(summary);
+        }
+      }
+    });
   });
 
-  root.querySelector('[data-porting-action="run-all"]')?.addEventListener('click', async () => {
-    await app.saveActivePortingBoard(false);
-    const active = app.getActivePortingBoard();
-    if (!active) return;
-    const res = await Backend.runPortingBoard(active.id, '');
-    if (!res.ok && res.error) app.showError(res.error);
+  root.querySelectorAll('[data-porting-action="run-all"]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      await app.saveActivePortingBoard(false);
+      const active = app.getActivePortingBoard();
+      if (!active) return;
+      const res = await Backend.runPortingBoard(active.id, '');
+      if (!res.ok && res.error) app.showError(res.error);
+    });
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-run-card]').forEach((btn) => {
@@ -897,6 +911,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
       const active = app.getActivePortingBoard();
       const snapId = btn.dataset.portingRollbackSnapFull;
       if (!active || !snapId) return;
+      if (!window.confirm('确定回滚到该卡片执行前的快照吗？本步骤改动的文件将被恢复。')) return;
       const res = await Backend.rollbackPortingSnapshot(active.id, snapId);
       if (!res.ok || !res.data) {
         if (res.error) app.showError(res.error);
@@ -971,6 +986,14 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelector('[data-porting-action="close-drawer"]')?.addEventListener('click', () => {
     app.portingSelectedCardId = '';
+    if (window.innerWidth <= 960) {
+      app.ideRightCollapsed = true;
+      try {
+        window.localStorage.setItem('of_ide_right_collapsed', '1');
+      } catch {
+        // ignore
+      }
+    }
     app.render();
   });
 

@@ -247,7 +247,32 @@ func Apply(req ApplyRequest) (ApplyResult, error) {
 	}, nil
 }
 
+func looksLikeRamdiskDir(dir string) bool {
+	markers := []string{
+		"prop.default",
+		"default.prop",
+		"init",
+		"init.rc",
+		filepath.Join("system", "etc", "prop.default"),
+		filepath.Join("system", "etc", "ramdisk"),
+	}
+	for _, m := range markers {
+		if _, err := os.Stat(filepath.Join(dir, m)); err == nil {
+			return true
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "fstab.*")); err == nil && len(matches) > 0 {
+		return true
+	}
+	return false
+}
+
 func patchRamdiskRescue(ramdiskDir string, props map[string]string, appliedKeys []string, patchInitRC bool, secNote string) (ApplyResult, error) {
+	if !looksLikeRamdiskDir(ramdiskDir) {
+		return ApplyResult{}, apperr.New(apperr.CodeInvalidPath,
+			"所选目录看起来不是已解包的 Boot / Recovery Ramdisk 目录（未找到 prop.default / default.prop / init / init.rc / fstab.*）。请先解包 boot.img 或 vendor_boot.img 后选择其 ramdisk 子目录。",
+			ramdiskDir)
+	}
 	candidates := []string{
 		filepath.Join(ramdiskDir, "prop.default"),
 		filepath.Join(ramdiskDir, "default.prop"),

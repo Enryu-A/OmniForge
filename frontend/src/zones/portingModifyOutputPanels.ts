@@ -215,7 +215,7 @@ function renderSELinuxPanel(card: PortingCard): string {
       </label>
       <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-pick-cfg-file="policyPatchPath">导入策略补丁 (.cil / .te)</button>
-        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-nav="device_log">前往 ADB 审计日志提取 avc</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-zone="device_log">前往 ADB 审计日志提取 avc</button>
       </div>
       ${policyPatchPath ? `<div class="of-setting-sub md3-mono" style="margin-top:6px; word-break:break-all;">补丁文件：${esc(policyPatchPath)}</div>` : ''}
       <label class="of-setting-sub" style="display:block; margin-top:8px;">内联 SELinux 策略规则 (.te，可由 ADB 日志页一键提取并带入)：</label>
@@ -264,7 +264,7 @@ function renderForceADBPortingPanel(board: PortingBoard, card: PortingCard): str
               同时在 init.rc 追加 USB configfs 触发段
             </label>`
       }
-      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+      <div class="of-setting-sub" style="margin-top:6px;">
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-pick-cfg-dir="workTree">指定目标目录</button>
       </div>
       <div class="of-setting-sub md3-mono" style="margin-top:4px; word-break:break-all;">目录：${esc(workTree || '跟随底包工作树 / 导出模块')}</div>
@@ -516,12 +516,21 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
   });
 
   root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-porting-cfg-text]').forEach((el) => {
-    el.addEventListener('change', () => {
+    const syncText = (rerender: boolean) => {
       const key = el.dataset.portingCfgText!;
-      patchCardCfg((cfg) => {
-        cfg[key] = el.value;
-      });
-    });
+      const id = app.portingSelectedCardId;
+      if (!id) return;
+      const b = app.getActivePortingBoard();
+      const card = b?.cards.find((c) => c.id === id);
+      if (!card) return;
+      card.config = { ...card.config, [key]: el.value };
+      if (card.enabled && card.status === 'unconfigured') card.status = 'configured';
+      app.portingDirty = true;
+      app.schedulePortingAutoSave();
+      if (rerender) app.render();
+    };
+    el.addEventListener('input', () => syncText(false));
+    el.addEventListener('change', () => syncText(false));
   });
 
   root.querySelectorAll<HTMLTextAreaElement>('[data-porting-cfg-lines]').forEach((el) => {

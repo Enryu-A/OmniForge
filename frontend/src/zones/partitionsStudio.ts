@@ -539,12 +539,24 @@ export function renderPartitionStudioCard(
               ? `
             <div class="md3-card-filled" style="padding:14px 16px;">
               <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <div class="of-setting-sub of-prop-path" style="flex:1;">当前工作树：<span class="md3-mono">${esc(activeWorkTree)}</span></div>
+                <div class="of-super-controls" style="flex:1; min-width:0;">
+                  <strong style="font-size:12.5px;">切换分区：</strong>
+                  <select class="md3-input" style="max-width:280px; height:32px;" data-repack-wt-switch ${isBusy ? 'disabled' : ''}>
+                    ${app.partitionWorkTrees
+                      .map(
+                        (w) =>
+                          `<option value="${esc(w.workTree)}" ${w.workTree === activeWorkTree ? 'selected' : ''}>${esc(w.partition || w.projectName)} · ${esc(w.projectName)} (${esc((w.filesystem || '').toUpperCase())})</option>`,
+                      )
+                      .join('')}
+                  </select>
+                  <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="studio-pick-wt" ${isBusy ? 'disabled' : ''}>手动选目录</button>
+                </div>
                 <div class="of-super-controls">
                   <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(activeWorkTree)}">打开文件目录</button>
                   ${selected?.contextDir ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(selected.contextDir)}">查看锁定上下文</button>` : ''}
                 </div>
               </div>
+              <div class="of-setting-sub of-prop-path" style="margin-top:6px;">当前工作树：<span class="md3-mono" title="${esc(activeWorkTree)}">${esc(activeWorkTree)}</span></div>
 
               <div class="of-param-grid">
                 <label class="of-param-field">
@@ -647,8 +659,9 @@ export function renderPartitionStudioCard(
 
               <div class="of-super-controls" style="margin:6px 0 8px;">
                 <span class="of-setting-sub">常用防卡米预设：</span>
-                <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-repack-preset="erofs_lz4hc4">EROFS lz4hc,4 省空间</button>
-                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-repack-preset="ext4_compat">转 ext4 兼容老机型 (自动扩容)</button>
+                <button type="button" class="md3-btn ${app.repackTargetFS === 'erofs' && app.erofsCompressor === 'lz4hc,4' ? 'md3-btn-filled' : 'md3-btn-tonal'} md3-btn-sm" data-repack-preset="erofs_lz4hc4">EROFS lz4hc,4 省空间</button>
+                <button type="button" class="md3-btn ${app.repackTargetFS === 'ext4' && app.ext4SizeMode === 'auto' ? 'md3-btn-filled' : 'md3-btn-outlined'} md3-btn-sm" data-repack-preset="ext4_compat">转 ext4 兼容老机型 (自动扩容)</button>
+                <button type="button" class="md3-btn ${app.repackTargetFS === 'keep' ? 'md3-btn-tonal' : 'md3-btn-outlined'} md3-btn-sm" data-repack-preset="keep_orig">恢复原格式</button>
               </div>
 
               ${
@@ -1644,6 +1657,26 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
     app.render();
   });
 
+  const resetRepackPreset = () => {
+    app.repackOutName = '';
+    app.repackTargetFS = 'keep';
+    app.repackSparseMode = 'keep';
+    app.erofsCompressor = '';
+    app.erofsPCluster = 0;
+    app.ext4SizeMode = 'keep';
+  };
+
+  root.querySelector<HTMLSelectElement>('[data-repack-wt-switch]')?.addEventListener('change', (ev) => {
+    const wt = (ev.currentTarget as HTMLSelectElement).value;
+    if (!wt) return;
+    app.studioWorkTree = wt;
+    app.studioWorkTreeManual = false;
+    app.studioManualFilesystem = '';
+    app.studioManualPartition = '';
+    resetRepackPreset();
+    app.render();
+  });
+
   root.querySelectorAll<HTMLButtonElement>('[data-studio-select-wt]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const wt = btn.dataset.studioSelectWt!;
@@ -1651,7 +1684,7 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
       app.studioWorkTreeManual = false;
       app.studioManualFilesystem = '';
       app.studioManualPartition = '';
-      app.repackOutName = '';
+      resetRepackPreset();
       app.render();
     });
   });
@@ -1663,8 +1696,9 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
       app.studioWorkTreeManual = false;
       app.studioManualFilesystem = '';
       app.studioManualPartition = '';
-      app.repackOutName = '';
+      resetRepackPreset();
       app.projectTab = 'partitions';
+      app.activeToolByTab.partitions = 'mod-repack';
       app.highlightedAnchor = 'mod-repack';
       app.render();
     });
@@ -1749,6 +1783,13 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
         app.ext4SizeMode = 'auto';
         app.ext4AutoMarginMiB = 64;
         app.showNotice('已套用预设：ext4 自动扩容（+64 MiB 余量）。若原分区为 EROFS 请同步修改 fstab！');
+      } else if (preset === 'keep_orig') {
+        app.repackTargetFS = 'keep';
+        app.repackSparseMode = 'keep';
+        app.erofsCompressor = '';
+        app.erofsPCluster = 0;
+        app.ext4SizeMode = 'keep';
+        app.showNotice('已恢复沿用原分区文件系统与压缩参数。');
       }
       app.render();
     });

@@ -417,6 +417,7 @@ export class OmniForgeApp {
   public forceADBPresets: ForceADBPresetSpec[] = [];
   public forceADBPresetId = 'coloros_15_16';
   public forceADBWorkTree = '';
+  public forceADBRamdiskDir = '';
   public forceADBCodename = '';
   public forceADBExportModule = true;
   public forceADBPatchInitRc = false;
@@ -830,6 +831,8 @@ export class OmniForgeApp {
       bootDirsSettled,
       vendorBootDirsSettled,
       dictSettled,
+      portingBoardsSettled,
+      forceADBPresetsSettled,
     ] = await Promise.allSettled([
       Backend.listWorkspaceStorage(),
       Backend.listPlugins(),
@@ -838,10 +841,31 @@ export class OmniForgeApp {
       Backend.listBootWorkDirs(),
       Backend.listVendorBootWorkDirs(),
       Backend.getLogDictionary(),
+      Backend.listPortingBoards(),
+      Backend.listForceADBPresets(),
     ]);
     await this.reloadDebloatPresets(false);
 
     let changed = false;
+    if (
+      portingBoardsSettled.status === 'fulfilled' &&
+      portingBoardsSettled.value.ok &&
+      portingBoardsSettled.value.data
+    ) {
+      this.portingBoards = portingBoardsSettled.value.data;
+      if (!this.portingActiveBoardId && this.portingBoards[0]) {
+        this.portingActiveBoardId = this.portingBoards[0].id;
+      }
+      changed = true;
+    }
+    if (
+      forceADBPresetsSettled.status === 'fulfilled' &&
+      forceADBPresetsSettled.value.ok &&
+      forceADBPresetsSettled.value.data
+    ) {
+      this.forceADBPresets = forceADBPresetsSettled.value.data;
+      changed = true;
+    }
     if (storageSettled.status === 'fulfilled' && storageSettled.value.ok && storageSettled.value.data) {
       this.workspaceStorage = storageSettled.value.data;
       changed = true;
@@ -923,20 +947,49 @@ export class OmniForgeApp {
       const savedRight = window.localStorage.getItem('of_ide_right_collapsed');
       const savedConsole = window.localStorage.getItem('of_ide_console_open');
       this.sidebarCollapsed = savedLeft !== null ? savedLeft === '1' : window.innerWidth < 1040;
-      this.ideRightCollapsed = savedRight !== null ? savedRight === '1' : window.innerWidth < 1260;
-      this.ideConsoleOpen = savedConsole !== null ? savedConsole === '1' : window.innerHeight >= 660;
+      this.ideRightCollapsed = savedRight !== null ? savedRight === '1' : window.innerWidth < 1440;
+      this.ideConsoleOpen = savedConsole !== null ? savedConsole === '1' : window.innerHeight >= 860;
       this.sdatBrotliPath = window.localStorage.getItem('of_sdat_brotli_path') || '';
     } catch {
       // Ignore storage access restrictions
     }
     window.addEventListener('keydown', (ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+      const mod = ev.ctrlKey || ev.metaKey;
+      const key = ev.key.toLowerCase();
+      if (mod && key === 'k') {
         ev.preventDefault();
         const inp = document.querySelector<HTMLInputElement>('[data-action="feature-search"]');
         if (inp) {
           inp.focus();
           inp.select();
         }
+      } else if (mod && ev.altKey && key === 'b') {
+        ev.preventDefault();
+        this.ideRightCollapsed = !this.ideRightCollapsed;
+        try {
+          window.localStorage.setItem('of_ide_right_collapsed', this.ideRightCollapsed ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        this.render();
+      } else if (mod && !ev.altKey && !ev.shiftKey && key === 'b') {
+        ev.preventDefault();
+        this.sidebarCollapsed = !this.sidebarCollapsed;
+        try {
+          window.localStorage.setItem('of_sidebar_collapsed', this.sidebarCollapsed ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        this.render();
+      } else if (mod && !ev.altKey && key === 'j') {
+        ev.preventDefault();
+        this.ideConsoleOpen = !this.ideConsoleOpen;
+        try {
+          window.localStorage.setItem('of_ide_console_open', this.ideConsoleOpen ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        this.render();
       } else if (ev.key === 'Escape') {
         if (this.closePrompt) {
           this.closePrompt = null;
@@ -959,11 +1012,16 @@ export class OmniForgeApp {
         } else if (this.portingShareModalOpen) {
           this.portingShareModalOpen = false;
           this.render();
+        } else if (this.portingAddPickerCol) {
+          this.portingAddPickerCol = null;
+          this.render();
         } else if (this.droppedAnalysis) {
           this.droppedAnalysis = null;
           this.render();
         } else if (this.featureSearchQuery) {
           this.closeQuickSearchInPlace();
+        } else if (document.activeElement?.getAttribute('data-action') === 'feature-search') {
+          (document.activeElement as HTMLElement).blur();
         }
       }
     });
@@ -1078,8 +1136,12 @@ export class OmniForgeApp {
         } else {
           this.portingBoards.unshift(updatedBoard);
         }
-        if (this.activeZone === 'porting' && !this.isTextEntryElement(document.activeElement) && !this.imeComposing) {
-          this.render();
+        if (this.activeZone === 'porting') {
+          if (!this.isTextEntryElement(document.activeElement) && !this.imeComposing) {
+            this.render();
+          } else {
+            this.pendingRenderAfterTyping = true;
+          }
         }
       });
       Backend.onDeviceLogBatch((batch) => {
@@ -1105,7 +1167,13 @@ export class OmniForgeApp {
           stopBtn.style.display = status.capturing ? '' : 'none';
         }
         const hasLogs = status.totalLines > 0 || Boolean(status.sourceFile);
-        for (const act of ['dev-analyze', 'dev-retranslate', 'dev-export-raw', 'dev-export-translated']) {
+        for (const act of [
+          'dev-analyze',
+          'dev-extract-selinux',
+          'dev-retranslate',
+          'dev-export-raw',
+          'dev-export-translated',
+        ]) {
           const btn = document.querySelector<HTMLButtonElement>(`[data-action="${act}"]`);
           if (btn) btn.disabled = !hasLogs;
         }
@@ -1752,6 +1820,8 @@ export class OmniForgeApp {
   public addPortingCard(cardType: string, col: PortingColumnId): void {
     const entry = this.portingCatalog.find((e) => e.type === cardType);
     const id = `card-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const initialConfig: Record<string, unknown> =
+      cardType === 'modify_force_adb' ? { presetId: 'coloros_15_16', exportAsModule: true } : {};
     const card: PortingCard = {
       id,
       type: cardType,
@@ -1759,10 +1829,16 @@ export class OmniForgeApp {
       title: entry?.title || cardType,
       status: 'unconfigured',
       enabled: true,
-      config: {},
+      config: initialConfig,
     };
     this.portingAddPickerCol = null;
     this.portingSelectedCardId = id;
+    this.ideRightCollapsed = false;
+    try {
+      window.localStorage.setItem('of_ide_right_collapsed', '0');
+    } catch {
+      // ignore
+    }
     this.mutateActivePortingBoard((b) => {
       b.cards.push(card);
     });
@@ -1823,7 +1899,7 @@ export class OmniForgeApp {
     this.schedulePortingAutoSave();
   }
 
-  private schedulePortingAutoSave(): void {
+  public schedulePortingAutoSave(): void {
     if (this.portingAutoSaveTimer !== null) {
       window.clearTimeout(this.portingAutoSaveTimer);
     }
@@ -2052,11 +2128,25 @@ export class OmniForgeApp {
     const prevScrollTop = sameView
       ? (appRoot.querySelector<HTMLElement>('[data-role="zone-body"]')?.scrollTop ?? 0)
       : 0;
+    const prevTreeScroll = appRoot.querySelector<HTMLElement>('.of-ide-tree-scroll')?.scrollTop ?? 0;
+    const prevInspScroll = sameView
+      ? (appRoot.querySelector<HTMLElement>('.of-ide-inspector-scroll')?.scrollTop ?? 0)
+      : 0;
+    const prevBoardScrollLeft = sameView
+      ? (appRoot.querySelector<HTMLElement>('.of-kanban-board-scroll')?.scrollLeft ?? 0)
+      : 0;
+    const prevTabsScrollLeft = appRoot.querySelector<HTMLElement>('.of-ide-tabs-scroll')?.scrollLeft ?? 0;
 
     const openDetailsSummaries = new Set<string>();
-    appRoot.querySelectorAll<HTMLDetailsElement>('details[open]').forEach((el) => {
-      const label = el.querySelector('summary')?.textContent?.trim();
-      if (label) openDetailsSummaries.add(label);
+    const detailsKeyStates = new Map<string, boolean>();
+    appRoot.querySelectorAll<HTMLDetailsElement>('details').forEach((el) => {
+      const dKey = el.dataset.detailsKey;
+      if (dKey) {
+        detailsKeyStates.set(dKey, el.open);
+      } else if (el.open) {
+        const label = el.querySelector('summary')?.textContent?.trim();
+        if (label) openDetailsSummaries.add(label);
+      }
     });
 
     if (!this.state || !this.monet) {
@@ -2174,8 +2264,13 @@ export class OmniForgeApp {
         this.auditLogViewer.mount(auditMount);
       }
     }
-    if (openDetailsSummaries.size > 0) {
+    if (openDetailsSummaries.size > 0 || detailsKeyStates.size > 0) {
       appRoot.querySelectorAll<HTMLDetailsElement>('details').forEach((el) => {
+        const dKey = el.dataset.detailsKey;
+        if (dKey && detailsKeyStates.has(dKey)) {
+          el.open = detailsKeyStates.get(dKey)!;
+          return;
+        }
         const label = el.querySelector('summary')?.textContent?.trim();
         if (label && openDetailsSummaries.has(label)) {
           el.open = true;
@@ -2186,6 +2281,22 @@ export class OmniForgeApp {
     if (sameView && prevScrollTop > 0) {
       const nextBody = appRoot.querySelector<HTMLElement>('[data-role="zone-body"]');
       if (nextBody) nextBody.scrollTop = prevScrollTop;
+    }
+    if (prevTreeScroll > 0) {
+      const el = appRoot.querySelector<HTMLElement>('.of-ide-tree-scroll');
+      if (el) el.scrollTop = prevTreeScroll;
+    }
+    if (sameView && prevInspScroll > 0) {
+      const el = appRoot.querySelector<HTMLElement>('.of-ide-inspector-scroll');
+      if (el) el.scrollTop = prevInspScroll;
+    }
+    if (sameView && prevBoardScrollLeft > 0) {
+      const el = appRoot.querySelector<HTMLElement>('.of-kanban-board-scroll');
+      if (el) el.scrollLeft = prevBoardScrollLeft;
+    }
+    if (prevTabsScrollLeft > 0) {
+      const el = appRoot.querySelector<HTMLElement>('.of-ide-tabs-scroll');
+      if (el) el.scrollLeft = prevTabsScrollLeft;
     }
   }
 
@@ -2229,7 +2340,7 @@ export class OmniForgeApp {
       case 'projects':
         return this.renderProjectsZone();
       case 'porting':
-        return renderPortingZone(this, !this.ideRightCollapsed);
+        return renderPortingZone(this, true);
       case 'device_log':
         return renderDeviceLogZone(this);
       case 'schemes':
@@ -5399,7 +5510,7 @@ export class OmniForgeApp {
                 index ? '选择对照目录' : '选择基准目录',
                 paths[index] || this.unpackOutputRoot,
               )
-            : await Backend.pickFastbootArchive();
+            : await Backend.pickCompareArchive();
         if (picked.error) return this.showError(picked.error);
         if (!picked.data || paths !== this.comparePaths) return;
         paths[index] = picked.data;
@@ -5480,8 +5591,33 @@ export class OmniForgeApp {
         } finally {
           this.compareInspectLoading = false;
           this.render();
+          requestAnimationFrame(() => {
+            document.querySelector('.of-diff-viewer-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          });
         }
       });
+    });
+    root.querySelector('[data-compare-inspect-copy]')?.addEventListener('click', async () => {
+      const d = this.compareInspectDiff;
+      if (!d) return;
+      const lines: string[] = [`# Diff: ${d.path}`, d.summary];
+      if (d.propChanges?.length) {
+        for (const pc of d.propChanges) {
+          lines.push(`[${pc.status}] ${pc.key}: ${pc.before ?? '(none)'} -> ${pc.after ?? '(none)'}`);
+        }
+      }
+      if (d.lines?.length) {
+        for (const ln of d.lines) {
+          const pfx = ln.op === 'add' ? '+' : ln.op === 'del' ? '-' : ln.op === 'hunk' ? '' : ' ';
+          lines.push(`${pfx}${ln.text}`);
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'));
+        this.showNotice(`已复制 ${d.path} 的精确差异到剪贴板。`);
+      } catch {
+        this.showNotice('无法自动写入剪贴板，请手动选中文本复制。');
+      }
     });
     root.querySelector('[data-compare-inspect-close]')?.addEventListener('click', () => {
       this.compareInspectPath = '';

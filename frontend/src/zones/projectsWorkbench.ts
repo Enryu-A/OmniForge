@@ -158,6 +158,7 @@ const COMPARE_CATEGORY_LABELS: Record<string, string> = {
   vintf_xml: 'VINTF / XML',
   script_fstab: '脚本 / fstab',
   selinux: 'SELinux',
+  apk: 'APK / APEX',
   app: 'APK / APEX',
   native_lib: '原生库 (.so)',
   media_asset: '资源媒体',
@@ -211,17 +212,21 @@ export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): stri
   });
 
   const catCounts = result?.categoryCounts ?? {};
-  const orderedCats = [
+  const knownOrder = [
     'partition',
     'prop',
     'vintf_xml',
     'script_fstab',
     'selinux',
-    'app',
+    'apk',
     'native_lib',
     'media_asset',
     'other',
-  ].filter((c) => (catCounts[c] ?? 0) > 0);
+  ];
+  const orderedCats = [
+    ...knownOrder.filter((c) => (catCounts[c] ?? 0) > 0),
+    ...Object.keys(catCounts).filter((c) => !knownOrder.includes(c) && (catCounts[c] ?? 0) > 0),
+  ];
 
   const inspectDiff = app.compareInspectDiff;
   const totalChanges = (result?.added ?? 0) + (result?.modified ?? 0) + (result?.removed ?? 0);
@@ -251,26 +256,26 @@ export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): stri
     ${
       result
         ? `<div class="of-kpi-strip" style="margin:10px 0;">
-            <div class="of-kpi-card">
+            <button type="button" class="of-kpi-card of-compare-kpi-btn ${statusFilter === 'added' ? 'active' : ''}" data-compare-status="added">
               <span class="of-kpi-label">新增条目</span>
               <span class="of-kpi-value" style="font-size:17px; color:var(--of-ok);">+${result.added}</span>
-              <span class="of-kpi-sub">对照侧独有</span>
-            </div>
-            <div class="of-kpi-card">
+              <span class="of-kpi-sub">点击只看新增</span>
+            </button>
+            <button type="button" class="of-kpi-card of-compare-kpi-btn ${statusFilter === 'modified' ? 'active' : ''}" data-compare-status="modified">
               <span class="of-kpi-label">内容修改</span>
               <span class="of-kpi-value" style="font-size:17px; color:var(--md-sys-color-primary);">~${result.modified}</span>
-              <span class="of-kpi-sub">${directory ? '已自动解析 Prop 键值' : `分区变化 ${result.changedPartitions} / ${result.partitions}`}</span>
-            </div>
-            <div class="of-kpi-card">
+              <span class="of-kpi-sub">${directory ? '点击只看修改' : `分区变化 ${result.changedPartitions} / ${result.partitions}`}</span>
+            </button>
+            <button type="button" class="of-kpi-card of-compare-kpi-btn ${statusFilter === 'removed' ? 'active' : ''}" data-compare-status="removed">
               <span class="of-kpi-label">删除条目</span>
               <span class="of-kpi-value" style="font-size:17px; color:var(--of-danger);">-${result.removed}</span>
-              <span class="of-kpi-sub">仅基准侧存在</span>
-            </div>
-            <div class="of-kpi-card">
+              <span class="of-kpi-sub">点击只看删除</span>
+            </button>
+            <button type="button" class="of-kpi-card of-compare-kpi-btn ${statusFilter === 'all' ? 'active' : ''}" data-compare-status="all">
               <span class="of-kpi-label">完全一致</span>
               <span class="of-kpi-value" style="font-size:17px;">${result.same}</span>
-              <span class="of-kpi-sub">Prop 变更文件 ${result.propSummaries?.length ?? 0} 个</span>
-            </div>
+              <span class="of-kpi-sub">Prop 变更文件 ${result.propSummaries?.length ?? 0} 个 · 点击看全部</span>
+            </button>
           </div>
       ${result.leftSha256 ? `<p class="of-setting-sub of-prop-path">整包 SHA-256<br>基准　${esc(result.leftSha256)}<br>对照　${esc(result.rightSha256 ?? '')}</p>` : ''}
       <div class="of-super-controls" style="margin-bottom:10px;">
@@ -334,7 +339,10 @@ export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): stri
                       : ''
                   }
                 </div>
-                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-compare-inspect-close>关闭差异视图</button>
+                <div class="of-super-controls">
+                  ${inspectDiff ? `<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-compare-inspect-copy>复制差异</button>` : ''}
+                  <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-compare-inspect-close>关闭差异视图</button>
+                </div>
               </div>
               ${
                 app.compareInspectLoading

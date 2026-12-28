@@ -129,11 +129,17 @@ func ValidateBoardBeforeRun(b Board) []ValidationIssue {
 			}
 		case CardModifyForceADB:
 			preset := strings.TrimSpace(stringFromMap(c.Config, "presetId"))
-			exportMod, _ := c.Config["exportAsModule"].(bool)
-			wt := strings.TrimSpace(stringFromMap(c.Config, "workTree"))
 			if preset == "" {
-				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "请选择强开 ADB 预设模式"})
-			} else if !exportMod && wt == "" && !hasValidInputDir {
+				preset = "coloros_15_16"
+			}
+			exportMod := preset != "ramdisk_rescue"
+			if raw, exists := c.Config["exportAsModule"]; exists {
+				if bVal, ok := raw.(bool); ok {
+					exportMod = bVal && preset != "ramdisk_rescue"
+				}
+			}
+			wt := strings.TrimSpace(stringFromMap(c.Config, "workTree"))
+			if !exportMod && wt == "" && !hasValidInputDir {
 				issues = append(issues, ValidationIssue{CardID: c.ID, CardName: c.Title, Severity: "error", Message: "未指定目标工作树 / ramdisk 目录"})
 			}
 		case CardModifyDebloat:
@@ -174,7 +180,12 @@ func ValidateBoardBeforeRun(b Board) []ValidationIssue {
 				strings.TrimSpace(b.DonorModel) != "" ||
 				strings.TrimSpace(stringFromMap(c.Config, "targetModel")) != "" ||
 				strings.TrimSpace(b.TargetModel) != "" ||
+				strings.TrimSpace(stringFromMap(c.Config, "requiredBaseVersion")) != "" ||
+				strings.TrimSpace(stringFromMap(c.Config, "selinuxMode")) != "" ||
 				strings.TrimSpace(stringFromMap(c.Config, "knownIssues")) != "" ||
+				strings.TrimSpace(stringFromMap(c.Config, "wontFix")) != "" ||
+				strings.TrimSpace(stringFromMap(c.Config, "flashSteps")) != "" ||
+				strings.TrimSpace(stringFromMap(c.Config, "rollbackNote")) != "" ||
 				strings.TrimSpace(stringFromMap(c.Config, "extraNotes")) != ""
 			if !hasContent {
 				if rawCL, ok := c.Config["checklist"].([]any); ok {

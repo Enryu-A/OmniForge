@@ -89,7 +89,7 @@ export function renderIdeTopBarHtml(app: OmniForgeApp): string {
       <div class="of-ide-top-center">
         <div class="of-quick-search-wrap">
           <input type="search" class="of-quick-search-input" data-action="feature-search"
-            placeholder="搜索分区、文件、操作… (Ctrl+K)"
+            placeholder="搜索功能、分区、工程、看板… (Ctrl+K)"
             value="${esc(app.featureSearchQuery)}" />
           <div data-role="quick-search-results">${app.renderQuickSearchResultsHtml()}</div>
         </div>
@@ -98,15 +98,15 @@ export function renderIdeTopBarHtml(app: OmniForgeApp): string {
       <div class="of-ide-top-right">
         <div class="of-ide-layout-toggles" role="group" aria-label="布局面板切换">
           <button type="button" class="of-icon-btn ${app.sidebarCollapsed ? '' : 'is-active'}" data-action="toggle-sidebar"
-            title="${app.sidebarCollapsed ? '展开左侧项目/分区树' : '折叠左侧项目/分区树'}" aria-label="切换左栏">
+            title="${app.sidebarCollapsed ? '展开左侧项目/分区树 (Ctrl+B)' : '折叠左侧项目/分区树 (Ctrl+B)'}" aria-label="切换左栏">
             ${NAV_ICONS.panelLeft}
           </button>
           <button type="button" class="of-icon-btn ${app.ideConsoleOpen ? 'is-active' : ''}" data-action="toggle-ide-console"
-            title="${app.ideConsoleOpen ? '折叠底部日志控制台' : '展开底部日志控制台'}" aria-label="切换底栏日志台">
+            title="${app.ideConsoleOpen ? '折叠底部日志控制台 (Ctrl+J)' : '展开底部日志控制台 (Ctrl+J)'}" aria-label="切换底栏日志台">
             ${NAV_ICONS.panelBottom}
           </button>
           <button type="button" class="of-icon-btn ${app.ideRightCollapsed ? '' : 'is-active'}" data-action="toggle-ide-inspector"
-            title="${app.ideRightCollapsed ? '展开右侧属性检查器' : '折叠右侧属性检查器'}" aria-label="切换右栏检查器">
+            title="${app.ideRightCollapsed ? '展开右侧属性检查器 (Ctrl+Alt+B)' : '折叠右侧属性检查器 (Ctrl+Alt+B)'}" aria-label="切换右栏检查器">
             ${NAV_ICONS.panelRight}
           </button>
         </div>
@@ -153,6 +153,7 @@ export function renderIdeWorkspaceTabsHtml(app: OmniForgeApp): string {
 
   return `
     <nav class="of-ide-tabbar" role="tablist" aria-label="工作区标签页">
+      <button type="button" class="of-ide-tab-scroll-btn" data-action="ide-tabs-scroll-left" title="向左滚动标签页" aria-label="向左滚动">‹</button>
       <div class="of-ide-tabs-scroll">
         ${IDE_WORKSPACE_TABS.map((tab) => {
           const active = isTabActive(app, tab);
@@ -170,6 +171,7 @@ export function renderIdeWorkspaceTabsHtml(app: OmniForgeApp): string {
             </button>`;
         }).join('')}
       </div>
+      <button type="button" class="of-ide-tab-scroll-btn" data-action="ide-tabs-scroll-right" title="向右滚动标签页" aria-label="向右滚动">›</button>
     </nav>
   `;
 }
@@ -186,9 +188,10 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
   const externalFiles: { cardId: string; path: string; name: string }[] = [];
   for (const c of inputCards) {
     if (c.type === 'input_external' && Array.isArray(c.config?.files)) {
-      for (const f of c.config.files as string[]) {
-        if (typeof f === 'string' && f.trim()) {
-          externalFiles.push({ cardId: c.id, path: f, name: baseName(f) });
+      for (const f of c.config.files as Array<string | { path?: string; target?: string }>) {
+        const rawPath = typeof f === 'string' ? f : f && typeof f.path === 'string' ? f.path : '';
+        if (rawPath.trim()) {
+          externalFiles.push({ cardId: c.id, path: rawPath, name: baseName(rawPath) });
         }
       }
     }
@@ -219,8 +222,8 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
       <div class="of-ide-pane-head">
         <span class="of-ide-pane-title">项目 / 分区树</span>
         <div class="of-ide-pane-head-actions">
-          <button type="button" class="of-icon-btn of-icon-btn-xs" data-sidebar-project-tab="packages" title="导入整包 / OTA">+</button>
-          <button type="button" class="of-icon-btn of-icon-btn-xs" data-action="toggle-sidebar" title="折叠左栏">«</button>
+          <button type="button" class="of-icon-btn of-icon-btn-xs" data-ide-jump-tool="packages:mod-fastboot" title="导入整包 / OTA">+</button>
+          <button type="button" class="of-icon-btn of-icon-btn-xs" data-action="toggle-sidebar" title="折叠左栏 (Ctrl+B)">«</button>
         </div>
       </div>
 
@@ -253,7 +256,7 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
         </div>
 
         <!-- Group 1: Porting Inputs (Donor / Base / GSI) -->
-        <details class="of-ide-tree-group" open>
+        <details class="of-ide-tree-group" data-details-key="ide-tree-porting" open>
           <summary class="of-ide-tree-summary">
             <span>移植输入包</span>
             <span class="of-ide-tree-count">${visibleInputCards.length}</span>
@@ -286,13 +289,13 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
                         </button>`;
                     })
                     .join('')
-                : `<div class="of-ide-tree-empty">在「移植看板」添加供体包或底包卡片</div>`
+                : `<button type="button" class="of-ide-tree-empty of-ide-tree-empty-btn" data-zone="porting">去「移植看板」添加供体 / 底包卡片 →</button>`
             }
           </div>
         </details>
 
         <!-- Group 2: Unpacked Partitions (Click opens Editor!) -->
-        <details class="of-ide-tree-group" open>
+        <details class="of-ide-tree-group" data-details-key="ide-tree-partitions" open>
           <summary class="of-ide-tree-summary">
             <span>固件分区</span>
             <span class="of-ide-tree-count">${visibleWorkTrees.length + visibleBoots.length + visibleVBoots.length}</span>
@@ -301,13 +304,17 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
             ${visibleWorkTrees
               .map((w) => {
                 const selected =
-                  w.workTree === activeEditTree && app.activeZone === 'projects' && app.projectTab === 'edit';
+                  w.workTree === activeEditTree &&
+                  app.activeZone === 'projects' &&
+                  (app.projectTab === 'edit' ||
+                    app.projectTab === 'overview' ||
+                    (app.projectTab === 'partitions' && app.getActiveTool('partitions') === 'mod-repack'));
                 return `
-                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-wt="${esc(w.workTree)}" title="点击在编辑区打开 ${esc(w.partition)}">
+                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-wt="${esc(w.workTree)}" title="${esc(`${w.projectName} · ${w.workTree}`)}">
                     <span class="of-ide-node-dot ${partitionAccentTone(w.partition)}"></span>
                     <span class="of-ide-node-main">
                       <span class="of-ide-node-title">${esc(w.partition || w.projectName)}</span>
-                      <span class="of-ide-node-sub">${w.logicalBytes ? `${formatBytes(w.logicalBytes)} · ` : ''}${esc((w.filesystem || 'fs').toLowerCase())}</span>
+                      <span class="of-ide-node-sub">${esc(w.projectName)}${w.logicalBytes ? ` · ${formatBytes(w.logicalBytes)}` : ''} · ${esc((w.filesystem || 'fs').toLowerCase())}</span>
                     </span>
                     <span class="of-ide-node-tag md3-mono">${esc((w.partition || 'part') + '.img')}</span>
                   </button>`;
@@ -321,11 +328,11 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
                   app.projectTab === 'partitions' &&
                   app.bootStudioSubTab === 'boot';
                 return `
-                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-boot="${esc(b.workDir)}" title="点击打开 Boot 编辑器">
+                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-boot="${esc(b.workDir)}" title="${esc(`${b.projectName} · ${b.workDir}`)}">
                     <span class="of-ide-node-dot is-amber"></span>
                     <span class="of-ide-node-main">
                       <span class="of-ide-node-title">boot</span>
-                      <span class="of-ide-node-sub">${formatBytes(b.meta.originalFileSize)} · v${b.meta.headerVersion}</span>
+                      <span class="of-ide-node-sub">${esc(b.projectName)} · ${formatBytes(b.meta.originalFileSize)} · v${b.meta.headerVersion}</span>
                     </span>
                     <span class="of-ide-node-tag md3-mono">boot.img</span>
                   </button>`;
@@ -339,11 +346,11 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
                   app.projectTab === 'partitions' &&
                   app.bootStudioSubTab === 'vendor_boot';
                 return `
-                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-vboot="${esc(vb.workDir)}" title="点击打开 Vendor_Boot 编辑器">
+                  <button type="button" class="of-ide-tree-item ${selected ? 'active' : ''}" data-ide-tree-vboot="${esc(vb.workDir)}" title="${esc(`${vb.projectName} · ${vb.workDir}`)}">
                     <span class="of-ide-node-dot is-violet"></span>
                     <span class="of-ide-node-main">
                       <span class="of-ide-node-title">vendor_boot</span>
-                      <span class="of-ide-node-sub">${vb.fstabCount} fstab · v${vb.headerVersion}</span>
+                      <span class="of-ide-node-sub">${esc(vb.projectName)} · ${vb.fstabCount} fstab · v${vb.headerVersion}</span>
                     </span>
                     <span class="of-ide-node-tag md3-mono">vboot</span>
                   </button>`;
@@ -351,14 +358,14 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
               .join('')}
             ${
               visibleWorkTrees.length + visibleBoots.length + visibleVBoots.length === 0
-                ? `<div class="of-ide-tree-empty">暂无已解包分区，点击顶部或上方按钮解包镜像</div>`
+                ? `<button type="button" class="of-ide-tree-empty of-ide-tree-empty-btn" data-ide-jump-tool="partitions:mod-unpack">暂无已解包分区，点击去解包镜像 →</button>`
                 : ''
             }
           </div>
         </details>
 
         <!-- Group 3: Fastboot Projects & External Files -->
-        <details class="of-ide-tree-group" ${visibleFastboot.length + visibleExternal.length > 0 ? 'open' : ''}>
+        <details class="of-ide-tree-group" data-details-key="ide-tree-fastboot" ${visibleFastboot.length + visibleExternal.length > 0 ? 'open' : ''}>
           <summary class="of-ide-tree-summary">
             <span>整包工程与外部文件</span>
             <span class="of-ide-tree-count">${visibleFastboot.length + visibleExternal.length}</span>
@@ -367,7 +374,7 @@ export function renderIdeLeftTreeHtml(app: OmniForgeApp): string {
             ${visibleFastboot
               .map(
                 (fp) => `
-              <button type="button" class="of-ide-tree-item ${app.fastbootProject?.id === fp.id ? 'active' : ''}" data-ide-tree-fb="${esc(fp.id)}" title="${esc(fp.directory)}">
+              <button type="button" class="of-ide-tree-item ${app.activeZone === 'projects' && app.projectTab === 'packages' && app.fastbootProject?.id === fp.id ? 'active' : ''}" data-ide-tree-fb="${esc(fp.id)}" title="${esc(fp.directory)}">
                 <span class="of-ide-node-dot is-teal"></span>
                 <span class="of-ide-node-main">
                   <span class="of-ide-node-title">${esc(baseName(fp.source) || baseName(fp.directory) || fp.id)}</span>
@@ -678,14 +685,37 @@ export function renderIdeBottomConsoleHtml(app: OmniForgeApp): string {
 }
 
 export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
-  root.querySelector('[data-action="toggle-ide-inspector"]')?.addEventListener('click', () => {
-    app.ideRightCollapsed = !app.ideRightCollapsed;
-    try {
-      window.localStorage.setItem('of_ide_right_collapsed', app.ideRightCollapsed ? '1' : '0');
-    } catch {
-      // Ignore storage error
-    }
-    app.render();
+  root.querySelectorAll('[data-action="toggle-ide-inspector"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      app.ideRightCollapsed = !app.ideRightCollapsed;
+      try {
+        window.localStorage.setItem('of_ide_right_collapsed', app.ideRightCollapsed ? '1' : '0');
+      } catch {
+        // Ignore storage error
+      }
+      app.render();
+    });
+  });
+
+  // Tab bar horizontal wheel scroll + arrow buttons
+  const tabsScroll = root.querySelector<HTMLElement>('.of-ide-tabs-scroll');
+  if (tabsScroll) {
+    tabsScroll.addEventListener(
+      'wheel',
+      (ev) => {
+        if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX) && tabsScroll.scrollWidth > tabsScroll.clientWidth) {
+          ev.preventDefault();
+          tabsScroll.scrollLeft += ev.deltaY;
+        }
+      },
+      { passive: false },
+    );
+  }
+  root.querySelector('[data-action="ide-tabs-scroll-left"]')?.addEventListener('click', () => {
+    if (tabsScroll) tabsScroll.scrollBy({ left: -220, behavior: 'smooth' });
+  });
+  root.querySelector('[data-action="ide-tabs-scroll-right"]')?.addEventListener('click', () => {
+    if (tabsScroll) tabsScroll.scrollBy({ left: 220, behavior: 'smooth' });
   });
 
   root.querySelectorAll('[data-action="toggle-ide-console"]').forEach((el) => {
@@ -727,15 +757,22 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
     }
   });
 
-  // Left tree -> Partition worktree click: activate & open Prop Editor in center workspace!
+  // Left tree -> Partition worktree click: stay in current edit/repack tool if applicable, else open Prop Editor
   root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-wt]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const wt = btn.dataset.ideTreeWt;
       if (!wt) return;
       app.setActiveEditWorkTree(wt);
-      if (app.activeZone !== 'projects') app.switchZone('projects');
-      app.projectTab = 'edit';
-      app.activeToolByTab.edit = 'mod-prop';
+      const stayInEdit = app.activeZone === 'projects' && app.projectTab === 'edit';
+      const stayInRepack =
+        app.activeZone === 'projects' &&
+        app.projectTab === 'partitions' &&
+        app.getActiveTool('partitions') === 'mod-repack';
+      if (!stayInEdit && !stayInRepack) {
+        if (app.activeZone !== 'projects') app.switchZone('projects');
+        app.projectTab = 'edit';
+        app.activeToolByTab.edit = 'mod-prop';
+      }
       app.render();
     });
   });
@@ -808,6 +845,11 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
       if (app.activeZone !== 'porting') app.switchZone('porting');
       app.portingSelectedCardId = cardId;
       app.ideRightCollapsed = false;
+      try {
+        window.localStorage.setItem('of_ide_right_collapsed', '0');
+      } catch {
+        // ignore
+      }
       app.render();
     });
   });
@@ -828,16 +870,6 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
   root.querySelectorAll<HTMLButtonElement>('[data-ide-open-cleanup]').forEach((btn) => {
     btn.addEventListener('click', () => {
       app.jumpToFeatureById('data-cleanup');
-    });
-  });
-
-  // Open folder buttons in inspector (reusing Backend.openDirectory)
-  root.querySelectorAll<HTMLButtonElement>('.of-ide-right [data-open-path]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const p = btn.dataset.openPath;
-      if (!p) return;
-      const res = await Backend.openDirectory(p);
-      if (!res.ok && res.error) app.showError(res.error);
     });
   });
 }

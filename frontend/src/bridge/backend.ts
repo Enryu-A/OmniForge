@@ -187,6 +187,7 @@ interface WailsServiceBinding {
   InspectPartitionImageQuick(source: string): Promise<ApiResponse<QuickImageSummary>>;
   UnpackPartitionsBatch(sources: string[], outputRoot: string): Promise<ApiResponse<string>>;
   PickFastbootArchive(): Promise<ApiResponse<string>>;
+  PickCompareArchive(): Promise<ApiResponse<string>>;
   FirmwareHashes(
     action: string,
     payload: string,
@@ -712,6 +713,7 @@ export const Backend = {
   unpackPartitionsBatch: (sources: string[], outputRoot: string) =>
     getService().UnpackPartitionsBatch(sources, outputRoot),
   pickFastbootArchive: () => getService().PickFastbootArchive(),
+  pickCompareArchive: () => getService().PickCompareArchive(),
   firmwareHashes: (action: string, payload: string) => getService().FirmwareHashes(action, payload),
   exportFirmwareHashes: (dir: string) => getService().ExportFirmwareHashes(dir),
   browsePartition: (source: string, dir: string, leaf: string, page: number) =>

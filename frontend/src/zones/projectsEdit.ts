@@ -2057,8 +2057,17 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
   const activeId = app.forceADBPresetId || 'coloros_15_16';
   const spec = presets.find((p) => p.id === activeId) || presets[0];
   const isRamdisk = spec.id === 'ramdisk_rescue';
-  const effectiveDir = app.forceADBWorkTree || recentWorkTree;
+  const effectiveDir = isRamdisk ? app.forceADBRamdiskDir || '' : app.forceADBWorkTree || recentWorkTree;
   const res = app.forceADBResult;
+  const ramdiskOptions = [
+    ...(app.bootWorkDirs ?? [])
+      .filter((b) => b.ramdiskDir)
+      .map((b) => ({ label: `Boot · ${b.projectName} (ramdisk)`, path: b.ramdiskDir! })),
+    ...(app.vendorBootWorkDirs ?? []).map((vb) => ({
+      label: `Vendor_Boot · ${vb.projectName}`,
+      path: vb.workDir,
+    })),
+  ];
 
   return `
     <div class="md3-card">
@@ -2088,10 +2097,16 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
 
             ${
               !isRamdisk
-                ? `<label style="display:flex; align-items:center; gap:7px; font-size:13px; cursor:pointer;">
-                    <input type="checkbox" data-forceadb-bool="exportAsModule" ${app.forceADBExportModule ? 'checked' : ''} />
-                    <span><strong>无损导出为 Magisk / KernelSU / APatch 模块 ZIP</strong>（推荐：通过 system.prop 生效，不破坏分区完整性）</span>
-                  </label>`
+                ? `<div class="of-mode-cards" role="group" aria-label="写入模式">
+                    <button type="button" class="of-mode-card ${app.forceADBExportModule ? 'active' : ''}" data-forceadb-mode="module">
+                      <strong>无损模块 ZIP（推荐）</strong>
+                      <span>通过 system.prop 生效，不修改分区镜像</span>
+                    </button>
+                    <button type="button" class="of-mode-card ${!app.forceADBExportModule ? 'active' : ''}" data-forceadb-mode="worktree">
+                      <strong>直接改写分区 .prop</strong>
+                      <span>直接写入已解包工作树，请提前备份</span>
+                    </button>
+                  </div>`
                 : `<label style="display:flex; align-items:center; gap:7px; font-size:13px; cursor:pointer;">
                     <input type="checkbox" data-forceadb-bool="patchInitRc" ${app.forceADBPatchInitRc ? 'checked' : ''} />
                     <span>若存在 <code>init.rc</code>，同时追加 USB configfs 触发段（仅当单独改 prop.default 无效时启用）</span>
@@ -2102,8 +2117,15 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
               spec.needsCodename
                 ? `<label class="of-param-field">
                     <strong>统一机型代号（澎湃 2.0/2.2 必填）</strong>
-                    <input type="text" class="md3-input md3-mono" data-forceadb-field="codename"
-                      placeholder="例如：houji / shennong / vermeer" value="${esc(app.forceADBCodename)}" />
+                    <div class="of-super-controls">
+                      <input type="text" class="md3-input md3-mono" style="flex:1;" data-forceadb-field="codename"
+                        placeholder="例如：houji / shennong / vermeer" value="${esc(app.forceADBCodename)}" />
+                      ${
+                        app.devInfo?.deviceCode && app.devInfo.deviceCode !== '未读到'
+                          ? `<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="forceadb-use-dev-code">填入在线机型 ${esc(app.devInfo.deviceCode)}</button>`
+                          : ''
+                      }
+                    </div>
                   </label>`
                 : ''
             }
@@ -2119,10 +2141,25 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
                 : `<div style="display:flex; flex-direction:column; gap:6px;">
                     <strong style="font-size:12.5px;">${isRamdisk ? '已解包 Boot / Recovery Ramdisk 目录（含 prop.default）' : '已解包系统分区工作树目录'}</strong>
                     <div class="of-super-controls">
-                      ${!isRamdisk ? renderWorkTreeSelectHtml(app.partitionWorkTrees, effectiveDir, 'data-forceadb-wt-select', '选择已解包分区…', app.forceADBBusy) : ''}
+                      ${
+                        isRamdisk
+                          ? ramdiskOptions.length
+                            ? `<select class="md3-input" style="flex:1; min-width:180px;" data-forceadb-ramdisk-select>
+                                <option value="">选择已解包的 Ramdisk 目录…</option>
+                                ${ramdiskOptions.map((o) => `<option value="${esc(o.path)}" ${o.path === effectiveDir ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+                              </select>`
+                            : ''
+                          : renderWorkTreeSelectHtml(
+                              app.partitionWorkTrees,
+                              effectiveDir,
+                              'data-forceadb-wt-select',
+                              '选择已解包分区…',
+                              app.forceADBBusy,
+                            )
+                      }
                       <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="forceadb-pick-dir" ${app.forceADBBusy ? 'disabled' : ''}>手动选目录</button>
                     </div>
-                    <div class="of-setting-sub md3-mono of-prop-path">${esc(effectiveDir || '尚未选择目录')}</div>
+                    <div class="of-setting-sub md3-mono of-prop-path">${esc(effectiveDir || (isRamdisk ? '请先解包 boot / vendor_boot 后选择 ramdisk 子目录' : '尚未选择目录'))}</div>
                   </div>`
             }
 
@@ -2130,7 +2167,7 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
               <button type="button" class="md3-btn md3-btn-filled" data-action="forceadb-apply" ${app.forceADBBusy ? 'disabled' : ''}>
                 ${app.forceADBBusy ? '正在执行…' : !isRamdisk && app.forceADBExportModule ? '生成无损强开 ADB 模块 ZIP' : isRamdisk ? '写入 Ramdisk prop.default' : '写入分区 .prop 文件'}
               </button>
-              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-nav="device_log">前往 ADB 设备分层体检</button>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-zone="device_log">前往 ADB 设备分层体检</button>
             </div>
           </div>
         </div>
@@ -2155,8 +2192,8 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
                     )
                     .join('')}
                   ${
-                    spec.needsCodename && app.forceADBCodename.trim()
-                      ? `<tr><td><span class="of-diff-tag of-diff-tag-modified">统一</span></td><td class="md3-mono" style="font-size:11.5px;">ro.build.product / ro.product.*.device</td><td class="md3-mono">${esc(app.forceADBCodename.trim())}</td></tr>`
+                    spec.needsCodename
+                      ? `<tr><td><span class="of-diff-tag of-diff-tag-modified">统一</span></td><td class="md3-mono" style="font-size:11.5px;">ro.build.product / ro.product.*.device</td><td class="md3-mono" data-role="forceadb-codename-preview">${esc(app.forceADBCodename.trim() || '（待填写）')}</td></tr>`
                       : ''
                   }
                 </tbody>
@@ -2189,6 +2226,20 @@ export function renderForceADBCard(app: OmniForgeApp, recentWorkTree: string, ou
 }
 
 export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
+  root.querySelectorAll<HTMLButtonElement>('[data-forceadb-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.forceADBExportModule = btn.dataset.forceadbMode === 'module';
+      app.render();
+    });
+  });
+
+  root.querySelector('[data-action="forceadb-use-dev-code"]')?.addEventListener('click', () => {
+    const code = app.devInfo?.deviceCode || '';
+    if (!code || code === '未读到') return;
+    app.forceADBCodename = code;
+    app.render();
+  });
+
   root.querySelectorAll<HTMLSelectElement | HTMLInputElement>('[data-forceadb-field]').forEach((el) => {
     const handler = () => {
       const f = el.dataset.forceadbField;
@@ -2197,6 +2248,8 @@ export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
         app.render();
       } else if (f === 'codename') {
         app.forceADBCodename = el.value;
+        const pv = root.querySelector<HTMLElement>('[data-role="forceadb-codename-preview"]');
+        if (pv) pv.textContent = el.value.trim() || '（待填写）';
       } else if (f === 'moduleName') {
         app.forceADBModuleName = el.value;
       }
@@ -2218,14 +2271,21 @@ export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
     app.render();
   });
 
+  root.querySelector<HTMLSelectElement>('[data-forceadb-ramdisk-select]')?.addEventListener('change', (ev) => {
+    app.forceADBRamdiskDir = (ev.currentTarget as HTMLSelectElement).value;
+    app.render();
+  });
+
   root.querySelector('[data-action="forceadb-pick-dir"]')?.addEventListener('click', async () => {
+    const isRamdisk = app.forceADBPresetId === 'ramdisk_rescue';
     const picked = await Backend.pickDirectoryDialog(
-      app.forceADBPresetId === 'ramdisk_rescue' ? '选择已解包 Ramdisk 目录' : '选择已解包分区目录',
-      app.forceADBWorkTree || app.unpackOutputRoot || '',
+      isRamdisk ? '选择已解包 Ramdisk 目录' : '选择已解包分区目录',
+      (isRamdisk ? app.forceADBRamdiskDir : app.forceADBWorkTree) || app.unpackOutputRoot || '',
     );
     if (picked.error) return app.showError(picked.error);
     if (picked.data) {
-      app.forceADBWorkTree = picked.data;
+      if (isRamdisk) app.forceADBRamdiskDir = picked.data;
+      else app.forceADBWorkTree = picked.data;
       app.render();
     }
   });
@@ -2234,12 +2294,12 @@ export function bindForceADBEvents(app: OmniForgeApp, root: HTMLElement): void {
     if (app.forceADBBusy) return;
     const isRamdisk = app.forceADBPresetId === 'ramdisk_rescue';
     const exportMod = !isRamdisk && app.forceADBExportModule;
-    const workTree = app.forceADBWorkTree || app.getActiveEditWorkTree();
+    const workTree = isRamdisk ? app.forceADBRamdiskDir : app.forceADBWorkTree || app.getActiveEditWorkTree();
     if (!exportMod && !workTree) {
       app.showNotice(
         isRamdisk
-          ? '请先选择解包后的 Boot/Recovery Ramdisk 目录。'
-          : '请先选择目标已解包分区目录，或勾选无损导出模块 ZIP。',
+          ? '请先选择解包后的 Boot/Recovery Ramdisk 目录（含 prop.default）。'
+          : '请先选择目标已解包分区目录，或切换为「无损模块 ZIP」模式。',
       );
       return;
     }

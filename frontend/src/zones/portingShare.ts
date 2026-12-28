@@ -173,19 +173,23 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
   };
 
   root.querySelectorAll<HTMLInputElement>('[data-porting-rn-meta]').forEach((input) => {
-    input.addEventListener('change', () => {
+    const sync = () => {
       const field = input.dataset.portingRnMeta;
       const id = app.portingSelectedCardId;
       if (!field || !id) return;
       const val = input.value.trim();
-      app.mutateActivePortingBoard((b) => {
-        if (field === 'donorModel') b.donorModel = val;
-        if (field === 'targetModel') b.targetModel = val;
-        if (field === 'author') b.author = val;
-        const c = b.cards.find((x) => x.id === id);
-        if (c) c.config[field] = val;
-      });
-    });
+      const b = app.getActivePortingBoard();
+      if (!b) return;
+      if (field === 'donorModel') b.donorModel = val;
+      if (field === 'targetModel') b.targetModel = val;
+      if (field === 'author') b.author = val;
+      const c = b.cards.find((x) => x.id === id);
+      if (c) c.config = { ...c.config, [field]: val };
+      app.portingDirty = true;
+      app.schedulePortingAutoSave();
+    };
+    input.addEventListener('input', sync);
+    input.addEventListener('change', sync);
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-hw-idx]').forEach((btn) => {
@@ -231,15 +235,19 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
   });
 
   root.querySelectorAll<HTMLTextAreaElement>('[data-porting-rn-field]').forEach((ta) => {
-    ta.addEventListener('change', () => {
+    const sync = () => {
       const field = ta.dataset.portingRnField;
       const id = app.portingSelectedCardId;
       if (!field || !id) return;
-      app.mutateActivePortingBoard((b) => {
-        const c = b.cards.find((x) => x.id === id);
-        if (c) c.config[field] = ta.value;
-      });
-    });
+      const b = app.getActivePortingBoard();
+      const c = b?.cards.find((x) => x.id === id);
+      if (!c) return;
+      c.config = { ...c.config, [field]: ta.value };
+      app.portingDirty = true;
+      app.schedulePortingAutoSave();
+    };
+    ta.addEventListener('input', sync);
+    ta.addEventListener('change', sync);
   });
 
   root.querySelector('[data-porting-rn-generate]')?.addEventListener('click', async () => {

@@ -27,12 +27,14 @@ type SELinuxPolicyExtract struct {
 
 // PortingDiagnosticHint describes a matched high-frequency porting/bootloop pattern from logs.
 type PortingDiagnosticHint struct {
-	ID         string `json:"id"`
-	Severity   string `json:"severity"` // error | warn | info
-	Title      string `json:"title"`
-	Hits       int    `json:"hits"`
-	SampleLine string `json:"sampleLine"`
-	Suggestion string `json:"suggestion"`
+	ID            string `json:"id"`
+	Severity      string `json:"severity"` // error | warn | info
+	Title         string `json:"title"`
+	Hits          int    `json:"hits"`
+	SampleLineID  uint64 `json:"sampleLineId,omitempty"`
+	FilterKeyword string `json:"filterKeyword,omitempty"`
+	SampleLine    string `json:"sampleLine"`
+	Suggestion    string `json:"suggestion"`
 }
 
 var (
@@ -226,9 +228,21 @@ func DetectPortingDiagnostics(lines []ParsedLine) []PortingDiagnosticHint {
 		},
 	}
 
+	filterKeywords := map[string]string{
+		"fs_mgr_mount_shared_blocks": "fs_mgr",
+		"servicemanager_odm_dep":     "ServiceManager",
+		"vintf_hal_mismatch":         "vintf",
+		"audio_policy_conflict":      "audio_policy",
+		"bpf_kernel_mismatch":        "bpf_",
+		"appzygote_crash":            "appzygote",
+		"avb_size_or_verity":         "avb_slot_verify",
+		"selinux_avc_denials":        "avc: denied",
+	}
+
 	hits := make(map[string]int)
 	samples := make(map[string]string)
-	for _, l := range lines {
+	sampleIDs := make(map[string]uint64)
+	for i, l := range lines {
 		lowTag := strings.ToLower(l.Tag)
 		lowMsg := strings.ToLower(l.Message)
 		for _, r := range rules {
@@ -236,6 +250,7 @@ func DetectPortingDiagnostics(lines []ParsedLine) []PortingDiagnosticHint {
 				hits[r.id]++
 				if samples[r.id] == "" {
 					samples[r.id] = l.Raw
+					sampleIDs[r.id] = uint64(i + 1)
 				}
 			}
 		}
@@ -245,12 +260,14 @@ func DetectPortingDiagnostics(lines []ParsedLine) []PortingDiagnosticHint {
 	for _, r := range rules {
 		if hits[r.id] > 0 {
 			out = append(out, PortingDiagnosticHint{
-				ID:         r.id,
-				Severity:   r.severity,
-				Title:      r.title,
-				Hits:       hits[r.id],
-				SampleLine: samples[r.id],
-				Suggestion: r.suggestion,
+				ID:            r.id,
+				Severity:      r.severity,
+				Title:         r.title,
+				Hits:          hits[r.id],
+				SampleLineID:  sampleIDs[r.id],
+				FilterKeyword: filterKeywords[r.id],
+				SampleLine:    samples[r.id],
+				Suggestion:    r.suggestion,
 			})
 		}
 	}

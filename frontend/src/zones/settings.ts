@@ -183,7 +183,7 @@ export function renderSettingsZone(app: OmniForgeApp): string {
             Windows 系统强调色状态：${
               st.systemTheme.accentAvailable
                 ? `<strong>${esc(st.systemTheme.accentHex)}</strong>（${esc(st.systemTheme.accentSource)}）`
-                : '<strong>未读到</strong>（自动使用内置默认种子色 #3B68FF）'
+                : '<strong>未读到</strong>（自动使用内置默认暖橙种子色 #E87A24）'
             }
           </div>
         </div>

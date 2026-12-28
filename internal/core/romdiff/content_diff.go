@@ -94,6 +94,14 @@ func ClassifyCategory(relPath string, before, after *Entry) string {
 	case strings.HasSuffix(base, ".so") || strings.HasSuffix(base, ".ko") ||
 		strings.Contains(low, "/bin/") || strings.Contains(low, "/lib/") || strings.Contains(low, "/lib64/"):
 		return "native_lib"
+	case strings.HasSuffix(base, ".png") || strings.HasSuffix(base, ".jpg") ||
+		strings.HasSuffix(base, ".jpeg") || strings.HasSuffix(base, ".webp") ||
+		strings.HasSuffix(base, ".svg") || strings.HasSuffix(base, ".ogg") ||
+		strings.HasSuffix(base, ".mp3") || strings.HasSuffix(base, ".mp4") ||
+		strings.HasSuffix(base, ".wav") || strings.HasSuffix(base, ".ttf") ||
+		strings.HasSuffix(base, ".otf") || strings.HasSuffix(base, ".ttc") ||
+		base == "bootanimation.zip":
+		return "media_asset"
 	default:
 		return "other"
 	}

@@ -670,13 +670,13 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
                   ${analysis.portingDiagnostics
                     .map(
                       (d) => `
-                    <div class="of-diag-hint of-diag-hint-${esc(d.severity)}">
+                    <div class="of-diag-hint of-diag-hint-${esc(d.severity)} ${d.filterKeyword ? 'of-diag-hint-clickable' : ''}" data-dev-diag-kw="${esc(d.filterKeyword || '')}" title="${esc(d.sampleLine || '点击定位相关日志')}">
                       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                         <strong>${esc(d.title)}</strong>
-                        <span class="of-badge of-badge-global">命中 ${d.hits} 次</span>
+                        <span class="of-badge of-badge-global">命中 ${d.hits} 次${d.sampleLineId ? ` · 首见 #${d.sampleLineId}` : ''}</span>
                       </div>
                       <div style="font-size:12px; margin-top:3px;">${esc(d.suggestion)}</div>
-                      ${d.sampleLine ? `<div class="of-setting-sub md3-mono" style="font-size:11px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(d.sampleLine)}</div>` : ''}
+                      ${d.sampleLine ? `<div class="of-setting-sub md3-mono" style="font-size:11px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(d.sampleLine)}">${esc(d.sampleLine)}</div>` : ''}
                     </div>`,
                     )
                     .join('')}
@@ -715,6 +715,7 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
                 <span class="of-badge of-badge-scheme" style="margin-left:6px;">拦截 ${se.totalDenials} 条 → 合并去重 ${se.uniqueRules} 条 allow 规则</span>
               </div>
               <div class="of-super-controls">
+                <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-copy-selinux">一键复制</button>
                 <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-send-selinux-porting">发送到移植看板 SELinux 卡</button>
                 <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-export-selinux">导出 .te 策略文件</button>
               </div>
@@ -1107,6 +1108,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     if (!app.devSelectedSerial) return;
     app.deviceLogViewer.setEntries([]);
     app.devAnalysis = null;
+    app.devSELinuxExtract = null;
     const res = await Backend.startDeviceLogCapture(
       app.devBackend,
       app.devADBPath,
@@ -1132,6 +1134,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     if (!res.data?.sourceFile) return;
     app.deviceLogViewer.setEntries(res.data.entries ?? []);
     app.devAnalysis = res.data.analysis ?? null;
+    app.devSELinuxExtract = res.data.analysis?.selinuxExtract?.uniqueRules ? res.data.analysis.selinuxExtract : null;
     app.devLogStatus = res.data.status;
     app.showNotice(`已载入回放日志：${res.data.sourceFile}（${res.data.entries.length} 行）`);
     app.render();
@@ -1186,6 +1189,29 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     if (res.error) return app.showError(res.error);
     if (res.data) app.showNotice(`SELinux .te 策略已导出至：${res.data}`);
   });
+  root.querySelector('[data-action="dev-copy-selinux"]')?.addEventListener('click', async () => {
+    const se = app.devSELinuxExtract || app.devAnalysis?.selinuxExtract;
+    if (!se?.policyText) return;
+    try {
+      await navigator.clipboard.writeText(se.policyText);
+      app.showNotice(`已复制 ${se.uniqueRules} 条 SELinux allow 规则到剪贴板。`);
+    } catch {
+      app.showNotice('无法自动写入剪贴板，请在文本框中手动全选复制。');
+    }
+  });
+  root.querySelectorAll<HTMLElement>('[data-dev-diag-kw]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const kw = el.dataset.devDiagKw || '';
+      if (!kw) return;
+      const mount = root.querySelector<HTMLElement>('[data-role="devicelog-viewer-mount"]');
+      const searchInput = mount?.querySelector<HTMLInputElement>('input[type="search"], input[placeholder*="搜索"]');
+      if (searchInput) {
+        searchInput.value = kw;
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      mount?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
   root.querySelector('[data-action="dev-send-selinux-porting"]')?.addEventListener('click', async () => {
     const se = app.devSELinuxExtract || app.devAnalysis?.selinuxExtract;
     if (!se?.policyText) return;
@@ -1196,6 +1222,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
       app.switchZone('porting');
       return;
     }
+    const boardName = board.name;
     app.mutateActivePortingBoard((b) => {
       let seCard = b.cards.find((c) => c.type === 'modify_selinux');
       if (!seCard) {
@@ -1210,17 +1237,33 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
         };
         b.cards.push(seCard);
       }
-      const prev = String(seCard.config.inlineRules || '').trim();
+      const prev = String(seCard.config.inlineRules || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const next = se.policyText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const merged = Array.from(new Set([...prev, ...next]));
       seCard.config = {
         ...seCard.config,
-        inlineRules: prev ? `${prev}\n\n${se.policyText}` : se.policyText,
+        inlineRules: merged.join('\n'),
       };
       seCard.status = 'configured';
-      seCard.subtitle = `已导入 ${se.uniqueRules} 条 AVC allow 策略`;
+      seCard.subtitle = `已合并 ${se.uniqueRules} 条 AVC allow 策略`;
       app.portingSelectedCardId = seCard.id;
+      app.ideRightCollapsed = false;
+      try {
+        window.localStorage.setItem('of_ide_right_collapsed', '0');
+      } catch {
+        // ignore
+      }
     });
     app.switchZone('porting');
-    app.showNotice(`已将 ${se.uniqueRules} 条 SELinux 规则发送至移植看板「SELinux 处理」卡片。`);
+    app.showNotice(
+      `已将 ${se.uniqueRules} 条 SELinux 规则（已去重合并）发送至看板「${boardName}」的 SELinux 处理卡片。`,
+    );
   });
   root.querySelector('[data-action="dev-retranslate"]')?.addEventListener('click', async () => {
     await syncRetranslateCurrentLogs(app, false);
@@ -1347,6 +1390,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
   });
   root.querySelector('[data-action="dev-dict-reset"]')?.addEventListener('click', async () => {
     if (app.devDictBusy) return;
+    if (!window.confirm('确定恢复默认内置词典吗？你手动新增的自定义词条将被覆盖清除。')) return;
     app.devDictBusy = true;
     try {
       const res = await Backend.resetLogDictionary();

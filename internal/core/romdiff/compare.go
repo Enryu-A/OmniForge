@@ -2,6 +2,7 @@
 package romdiff
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -192,7 +193,10 @@ func (c Change) rank() int {
 func archive(ctx context.Context, src, scratch string, tick func(int)) (inventory, string, error) {
 	before, err := os.Lstat(src)
 	if err != nil || !before.Mode().IsRegular() {
-		return nil, "", apperr.Wrap(apperr.CodeInvalidPath, "请选择可读取的小米线刷包。", src, err)
+		return nil, "", apperr.Wrap(apperr.CodeInvalidPath, "请选择可读取的固件压缩包。", src, err)
+	}
+	if strings.HasSuffix(strings.ToLower(src), ".zip") {
+		return zipArchiveInventory(ctx, src, before, tick)
 	}
 	preview, members, err := fastboot.InspectInventory(ctx, src, scratch, tick)
 	if err != nil {
@@ -252,6 +256,77 @@ func archive(ctx context.Context, src, scratch string, tick func(int)) (inventor
 		entries[name] = entry
 	}
 	return entries, preview.SHA256, nil
+}
+
+func zipArchiveInventory(ctx context.Context, src string, before fs.FileInfo, tick func(int)) (inventory, string, error) {
+	zr, err := zip.OpenReader(src)
+	if err != nil {
+		return nil, "", apperr.Wrap(apperr.CodeCorruptedInput, "无法打开 ZIP 固件压缩包。", src, err)
+	}
+	defer zr.Close()
+	// Compute whole archive SHA-256
+	af, err := os.Open(src)
+	if err != nil {
+		return nil, "", apperr.Wrap(apperr.CodeInvalidPath, "无法读取 ZIP 文件。", src, err)
+	}
+	ah := sha256.New()
+	_, hashErr := io.Copy(ah, af)
+	_ = af.Close()
+	if hashErr != nil {
+		return nil, "", hashErr
+	}
+	archiveSHA := hex.EncodeToString(ah.Sum(nil))
+
+	entries := make(inventory, len(zr.File))
+	total := len(zr.File)
+	for i, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if len(entries) >= 250000 {
+			return nil, "", fmt.Errorf("超过 250000 个条目")
+		}
+		name := strings.TrimPrefix(path.Clean(filepath.ToSlash(f.Name)), "./")
+		name = strings.TrimPrefix(name, "/")
+		if name == "" || name == "." {
+			continue
+		}
+		entry := &Entry{Kind: "file", Bytes: int64(f.UncompressedSize64)}
+		if f.Mode()&os.ModeSymlink != 0 {
+			rc, rErr := f.Open()
+			if rErr == nil {
+				b, _ := io.ReadAll(io.LimitReader(rc, 4096))
+				_ = rc.Close()
+				entry.Kind = "symlink"
+				entry.Target = string(b)
+				entry.Bytes = int64(len(b))
+			}
+		} else if f.UncompressedSize64 <= 64<<20 {
+			rc, rErr := f.Open()
+			if rErr == nil {
+				h := sha256.New()
+				n, cpErr := io.Copy(h, rc)
+				_ = rc.Close()
+				if cpErr == nil {
+					entry.Bytes = n
+					entry.SHA256 = hex.EncodeToString(h.Sum(nil))
+				}
+			}
+		} else {
+			entry.SHA256 = fmt.Sprintf("crc32:%08x", f.CRC32)
+		}
+		entries[name] = entry
+		if tick != nil && total > 0 {
+			tick((i + 1) * 100 / total)
+		}
+	}
+	if err := unchanged(src, before); err != nil {
+		return nil, "", err
+	}
+	return entries, archiveSHA, nil
 }
 
 func unchanged(name string, initial fs.FileInfo) error {

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-28
+
+### Fixed
+- **IDE 四区骨架与死按钮修复**：
+  - 修复右栏检查器 `»` 折叠按钮、移植看板工具栏「运行全部」与右栏「校验配置」因 `querySelector` 单数绑定失效的问题；修复 SELinux 与强开 ADB 页 `data-nav="device_log"` 死链。
+  - 移除右栏检查器 `[data-open-path]` 重复绑定，解决点击「打开目录 / 打开产物」弹出两个资源管理器的问题。
+  - 修复移植看板折叠右栏后内嵌旧抽屉回流占领中区的问题；新建卡片及跨页发送 SELinux 规则时自动展开右栏；窄屏下关闭详情抽屉时同步收起浮层右栏。
+- **双包对比与强开 ADB 防误写修复**：
+  - 新增 `PickCompareArchive` 文件选择器与 `romdiff` `.zip` 归档清单扫描支持，打通 `.tgz / .tar.gz / .zip` 对比全流程；修正分类键名 `apk` 与 frontend 映射并补全 `media_asset` 分类。
+  - 对比 KPI 卡片支持点击一键筛选状态，精确差异面板支持「一键复制」并自动滚动至可视区；移除列表路径强制红色样式。
+  - 强开 ADB 拆分 `ramdisk_rescue` 目录与系统分区工作树目录，后端增加 Ramdisk 标志校验防止误写 `prop.default`；补全 Boot / Vendor_Boot ramdisk 下拉选择、模式双卡片、在线机型代号填入与属性实时预览；启动时预加载 `listForceADBPresets()`。
+  - 移植看板 `modify_force_adb` 对齐前后端默认值（默认 `coloros_15_16` + 无损模块导出），非模块写入前自动创建快照以支持回滚；修复 `modify_selinux` 同时配置补丁文件与内联规则时忽略内联规则的问题。
+- **防卡米回打包、ADB 日志与移植看板体验打磨**：
+  - 独立回打包页（`mod-repack`）补充工作树下拉切换器与「恢复原格式」预设按钮；切换分区工程时自动重置跨文件系统预设防止误转格式；回打包预设按钮显示激活态。
+  - 实时抓 logcat 时同步解锁「提取 SELinux 策略 (.te)」按钮；重抓或载入新回放日志时清理旧提取结果；SELinux 卡片补充「一键复制」、多看板去重合并与目标看板名提示；高频移植排错卡片支持点击带入日志搜索关键词；恢复默认词典与回滚快照增加二次确认。
+  - 移植看板表单（发布说明 10.1 新字段、SELinux `inlineRules` 等）改为 `input` 静默更新避免失焦重绘吞掉按钮点击；后端 `ops.go` 与 `porting_recipe.go` 补全 10.1 新字段非空校验；Prop 统一代号输入持久化并优化 0 命中提示；运行底栏显示卡片标题与进度 `[已完成/总数]`。
+- **桌面端使用习惯与浅色主题优化**：
+  - 1280×720（150% DPI）下工作区标签栏增加滚轮横滚与左右翻页箭头按钮；优化右栏与底栏控制台默认展开阈值，`.of-bento-split` 改用 Container Query 按中区宽度自适应折行。
+  - 完善 `render()` 滚动与折叠状态保持（左树、右检查器、看板横向滚动、标签栏与 `data-details-key`）；后台 `onPortingUpdated` 在打字跳过时置位补刷标记。
+  - 补全 `Ctrl+B`（左栏）、`Ctrl+J`（底栏）、`Ctrl+Alt+B`（右栏）与 `Esc` 快捷键；通知 Toast 移至右上角避免遮挡搜索栏与标签页；修正浅色模式 Surface 色阶、Logo 对比度与设置页默认暖橙种子色 `#E87A24` 文案。
+  - 左树预加载 `portingBoards`、兼容 `{ path, target }` 外部文件对象、修复 Fastboot 跨区双高亮、显示所属 `projectName` 并将空状态改为可点击入口；点击左树分区在编辑/回打包页内不再强制跳走。
+
 ## [1.8.0] - 2026-12-28
 
 ### Added
