@@ -142,7 +142,10 @@ export function renderReleaseNotesPanelHtml(_app: OmniForgeApp, board: PortingBo
       </div>
 
       <div style="margin-top:8px;">
-        <label class="of-setting-label">补充说明 / 致谢（可选）</label>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+          <label class="of-setting-label">补充说明 / 致谢（可选）</label>
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-rn-auto-audit>自动汇总看板改动与风险</button>
+        </div>
         <textarea class="md3-input" style="width:100%; height:52px; padding:8px; margin-top:4px; resize:vertical;"
           data-porting-rn-field="extraNotes" placeholder="鸣谢或补充提示…">${esc(extraNotes)}</textarea>
       </div>
@@ -190,6 +193,25 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
     };
     input.addEventListener('input', sync);
     input.addEventListener('change', sync);
+  });
+
+  root.querySelector('[data-porting-rn-auto-audit]')?.addEventListener('click', async () => {
+    const active = app.getActivePortingBoard();
+    const id = app.portingSelectedCardId;
+    if (!active || !id) return;
+    await app.saveActivePortingBoard(false);
+    const res = await Backend.buildBoardAutoReleaseAudit(active.id);
+    if (res.error) return app.showError(res.error);
+    if (res.data) {
+      app.mutateActivePortingBoard((b) => {
+        const c = b.cards.find((x) => x.id === id);
+        if (c) {
+          const prev = String(c.config?.extraNotes || '').trim();
+          c.config = { ...c.config, extraNotes: prev ? `${prev}\n\n${res.data}` : res.data };
+        }
+      });
+      app.showNotice('已将看板启用改动与发布前风险提醒自动写入「补充说明」');
+    }
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-hw-idx]').forEach((btn) => {

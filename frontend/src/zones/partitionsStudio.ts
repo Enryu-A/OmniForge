@@ -221,6 +221,7 @@ export function renderPartitionStudioCard(
         <div class="of-super-controls">
           <button type="button" class="md3-btn md3-btn-tonal" data-action="studio-quick-inspect" ${isBusy ? 'disabled' : ''}>极速识别</button>
           <button type="button" class="md3-btn md3-btn-tonal" data-action="studio-f2fs-pick" ${isBusy ? 'disabled' : ''}>提取 F2FS</button>
+          <button type="button" class="md3-btn md3-btn-outlined" data-action="studio-inspect-dtbo">体检 DTBO</button>
           <button type="button" class="md3-btn md3-btn-outlined" data-inspect-partition-avb="">检查 AVB</button>
           <button type="button" class="md3-btn md3-btn-filled" data-action="studio-unpack-multi" ${isBusy ? 'disabled' : ''}>选择镜像解包</button>
         </div>
@@ -342,6 +343,73 @@ export function renderPartitionStudioCard(
           </div>
         </div>
       `
+          : ''
+      }
+
+      ${
+        app.dtboInspect
+          ? `
+        <div class="md3-card-filled" style="padding:12px 14px; margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+            <div>
+              <strong>DTBO 镜像只读体检</strong>
+              <span class="of-badge ${app.dtboInspect.magicValid ? 'of-badge-scheme' : 'of-badge-project'}" style="margin-left:6px;">${app.dtboInspect.magicValid ? 'Magic 有效 (0xd7b7ab1e)' : 'Magic 无效'}</span>
+              <span class="of-badge of-badge-global">${app.dtboInspect.entryCount} 个叠加表 · ${formatBytes(app.dtboInspect.fileBytes)}</span>
+            </div>
+            <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="studio-clear-dtbo">关闭</button>
+          </div>
+          <div class="of-setting-sub of-prop-path">${esc(app.dtboInspect.summary)} · ${esc(app.dtboInspect.path)}</div>
+          ${
+            app.dtboInspect.entries?.length
+              ? `<div class="of-super-partitions" style="max-height:150px; margin-top:6px;">
+                  <table class="of-table">
+                    <thead><tr><th>#</th><th>DT ID</th><th>Rev</th><th>大小</th><th>偏移</th></tr></thead>
+                    <tbody>${app.dtboInspect.entries
+                      .slice(0, 32)
+                      .map(
+                        (e) =>
+                          `<tr><td>${e.index}</td><td class="md3-mono">0x${e.id.toString(16)}</td><td class="md3-mono">0x${e.rev.toString(16)}</td><td>${formatBytes(e.size)}</td><td class="md3-mono">0x${e.offset.toString(16)}</td></tr>`,
+                      )
+                      .join('')}</tbody>
+                  </table>
+                </div>`
+              : ''
+          }
+        </div>`
+          : ''
+      }
+
+      ${
+        app.externalDiffReport
+          ? `
+        <div class="md3-card-filled" style="padding:12px 14px; margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+            <div>
+              <strong>工作树外部改动体检 · ${esc(app.externalDiffReport.partition)}</strong>
+              <span class="of-badge of-badge-scheme" style="margin-left:6px;">新增 ${app.externalDiffReport.addedCount}</span>
+              <span class="of-badge of-badge-global">删除 ${app.externalDiffReport.removedCount}</span>
+              ${app.externalDiffReport.unlabeledCount > 0 ? `<span class="of-risk-pill of-risk-warn">缺标签 ${app.externalDiffReport.unlabeledCount}</span>` : ''}
+            </div>
+            <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="studio-clear-ext-diff">关闭</button>
+          </div>
+          <div class="of-setting-sub">${esc(app.externalDiffReport.summary)}</div>
+          ${
+            app.externalDiffReport.items?.length
+              ? `<div class="of-super-partitions" style="max-height:160px; margin-top:6px;">
+                  <table class="of-table">
+                    <thead><tr><th style="width:82px;">状态</th><th>相对路径</th><th>说明</th></tr></thead>
+                    <tbody>${app.externalDiffReport.items
+                      .slice(0, 60)
+                      .map(
+                        (it) =>
+                          `<tr><td><span class="of-diff-tag of-diff-tag-${it.status === 'removed' ? 'removed' : it.status === 'added' ? 'added' : 'modified'}">${esc(it.status)}</span></td><td class="md3-mono" style="font-size:11.5px;">${esc(it.relPath)}</td><td class="of-setting-sub">${esc(it.warning || (it.hasSelinux ? 'SELinux 已匹配' : '将按父目录自动补齐'))}</td></tr>`,
+                      )
+                      .join('')}</tbody>
+                  </table>
+                </div>`
+              : ''
+          }
+        </div>`
           : ''
       }
 
@@ -470,6 +538,7 @@ export function renderPartitionStudioCard(
                       <div class="of-super-controls">
                         <button type="button" class="md3-btn ${isSel ? 'md3-btn-filled' : 'md3-btn-tonal'} md3-btn-sm" data-studio-select-wt="${esc(w.workTree)}">${isSel ? '当前工程' : '选中'}</button>
                         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-studio-jump-repack="${esc(w.workTree)}">回打包</button>
+                        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-studio-ext-diff="${esc(w.workTree)}" title="扫描资源管理器手动增删的文件与缺失标签">改动体检</button>
                         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(w.workTree)}">文件</button>
                         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-studio-jump-edit="prop" data-wt="${esc(w.workTree)}">Prop</button>
                         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-studio-jump-edit="debloat" data-wt="${esc(w.workTree)}">精简</button>
@@ -649,8 +718,9 @@ export function renderPartitionStudioCard(
                 <div class="of-warn-banner" style="margin:6px 0 10px;">
                   <div><strong>跨文件系统转换提醒：${esc(activeFs.toUpperCase())} → ${esc(effectiveTargetFs.toUpperCase())}</strong></div>
                   <div>刷入转换后的分区镜像前，必须同步修改 <code>vendor_boot</code> 或 <code>vendor/etc/fstab.*</code> 中对应挂载点的文件系统类型（改为 <code>${esc(effectiveTargetFs)}</code>），否则开机将因挂载失败卡第一屏！</div>
-                  <div>
-                    <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="studio-jump-fstab">前往「Boot / Vendor_Boot → fstab 可视化修补」</button>
+                  <div class="of-super-controls">
+                    <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="studio-autofix-crossfs-fstab" data-crossfs-part="${esc(activePart)}" data-crossfs-target="${esc(effectiveTargetFs)}">一键联动修补 fstab (${esc(effectiveTargetFs)})</button>
+                    <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="studio-jump-fstab">手动前往 fstab 修补器</button>
                   </div>
                 </div>
               `
@@ -734,6 +804,7 @@ export function renderPartitionStudioCard(
               <div class="of-super-controls">
                 <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastExt4.outputDir)}">打开成品目录</button>
                 ${lastExt4.reportDir !== lastExt4.outputDir ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastExt4.reportDir)}">校验报告</button>` : ''}
+                <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-sim-super-img="${esc(lastExt4.imagePath)}" data-sim-super-part="${esc(lastExt4.partition)}">模拟放入 Super 空间</button>
                 <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-inspect-partition-avb="${esc(lastExt4.imagePath)}">检查成品 AVB</button>
               </div>
             </div>
@@ -761,8 +832,22 @@ export function renderPartitionStudioCard(
               <div class="of-super-controls">
                 <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastErofs.outputDir)}">打开成品目录</button>
                 ${lastErofs.reportDir !== lastErofs.outputDir ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastErofs.reportDir)}">校验报告</button>` : ''}
+                <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-sim-super-img="${esc(lastErofs.outcome.imagePath)}" data-sim-super-part="${esc(lastErofs.partition)}">模拟放入 Super 空间</button>
                 <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-inspect-partition-avb="${esc(lastErofs.outcome.imagePath)}">检查成品 AVB</button>
               </div>
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            app.superFitResult
+              ? `
+            <div class="${app.superFitResult.willOverflow ? 'of-warn-banner' : 'of-alert-info'}" style="margin-top:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <div>
+                <strong>Super 空间预演 · ${esc(app.superFitResult.partitionName)}</strong>：${esc(app.superFitResult.summary)}
+              </div>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="studio-clear-super-fit">关闭</button>
             </div>
           `
               : ''
@@ -1192,6 +1277,7 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
             ${selected.meta.hasAvbFooter ? `<span class="of-badge of-badge-global">原图含 AVB Footer</span>` : ''}
           </div>
           <div class="of-super-controls">
+            <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-inspect-boot-ko="${esc(selected.workDir)}" data-inspect-boot-banner="${esc(selected.meta.kernelBanner || '')}">体检 .ko 驱动 vermagic</button>
             <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(selected.workDir)}">打开工程目录</button>
             ${selected.ramdiskDir ? `<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-result-dir="${esc(selected.ramdiskDir)}">编辑 ramdisk 目录</button>` : ''}
           </div>
@@ -1199,6 +1285,32 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
         <div class="of-setting-sub" style="margin-bottom:8px;">
           内核版本：${esc(selected.meta.kernelBanner || '未读到')} · 原大小：${formatBytes(selected.meta.originalFileSize)} · 页大小：${selected.meta.pageSize} B
         </div>
+        ${
+          app.bootModulesReport && app.bootModulesReport.workDir === selected.workDir
+            ? `<div style="margin-bottom:8px; padding:8px 10px; border-radius:8px; background:var(--md-sys-color-surface-container-low); border:1px solid var(--of-border-subtle);">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                  <strong>.ko 内核驱动体检：${esc(app.bootModulesReport.summary)}</strong>
+                  <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="boot-ko-clear">关闭</button>
+                </div>
+                ${
+                  app.bootModulesReport.modules.length
+                    ? `<div class="of-super-partitions" style="max-height:150px; margin-top:6px;">
+                        <table class="of-table">
+                          <thead><tr><th>模块</th><th>vermagic</th><th>状态</th></tr></thead>
+                          <tbody>${app.bootModulesReport.modules
+                            .slice(0, 40)
+                            .map(
+                              (m) =>
+                                `<tr><td class="md3-mono" style="font-size:11.5px;">${esc(m.fileName)}</td><td class="md3-mono of-setting-sub" style="font-size:11px;">${esc(m.vermagic || '—')}</td><td>${m.vermagicMatches ? '<span class="of-risk-pill of-risk-low">匹配</span>' : `<span class="of-risk-pill of-risk-high">${esc(m.warning || '不匹配')}</span>`}</td></tr>`,
+                            )
+                            .join('')}</tbody>
+                        </table>
+                      </div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
         ${
           selected.meta.headerVersion >= 3
             ? `<div class="of-alert-info" style="margin:0 0 8px; font-size:11.5px;">
@@ -1343,10 +1455,37 @@ export function renderBootStudioCard(app: OmniForgeApp, tasks: TaskSnapshot[], o
             ${selectedVendor.fstabCount > 0 ? `<span class="of-badge of-badge-global">发现 ${selectedVendor.fstabCount} 个 fstab</span>` : ''}
           </div>
           <div class="of-super-controls">
+            <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-inspect-boot-ko="${esc(selectedVendor.workDir)}" data-inspect-boot-banner="">体检 .ko 驱动 vermagic</button>
             <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-vboot-to-fstab="${esc(selectedVendor.workDir)}">扫描并修补此目录 fstab</button>
             <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(selectedVendor.workDir)}">打开工程目录</button>
           </div>
         </div>
+        ${
+          app.bootModulesReport && app.bootModulesReport.workDir === selectedVendor.workDir
+            ? `<div style="margin-bottom:8px; padding:8px 10px; border-radius:8px; background:var(--md-sys-color-surface-container-low); border:1px solid var(--of-border-subtle);">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                  <strong>.ko 内核驱动体检：${esc(app.bootModulesReport.summary)}</strong>
+                  <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="boot-ko-clear">关闭</button>
+                </div>
+                ${
+                  app.bootModulesReport.modules.length
+                    ? `<div class="of-super-partitions" style="max-height:160px; margin-top:6px;">
+                        <table class="of-table">
+                          <thead><tr><th>模块</th><th>vermagic</th><th>状态</th></tr></thead>
+                          <tbody>${app.bootModulesReport.modules
+                            .slice(0, 40)
+                            .map(
+                              (m) =>
+                                `<tr><td class="md3-mono" style="font-size:11.5px;">${esc(m.fileName)}</td><td class="md3-mono of-setting-sub" style="font-size:11px;">${esc(m.vermagic || '—')}</td><td>${m.vermagicMatches ? '<span class="of-risk-pill of-risk-low">匹配</span>' : `<span class="of-risk-pill of-risk-high">${esc(m.warning || '不匹配')}</span>`}</td></tr>`,
+                            )
+                            .join('')}</tbody>
+                        </table>
+                      </div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
 
         <div class="of-param-grid">
           <label class="of-param-field" style="grid-column: 1 / -1;">
@@ -1939,7 +2078,92 @@ export function bindPartitionsStudioEvents(app: OmniForgeApp, root: HTMLElement)
     if (res.error) app.showError(res.error);
   });
 
-  // Boot / Init_boot Studio events
+  // Boot / Init_boot Studio events + v2.0.0 B1-B5 bindings
+  root.querySelector('[data-action="studio-inspect-dtbo"]')?.addEventListener('click', async () => {
+    const picked = await Backend.pickDTBOFile();
+    if (picked.error) return app.showError(picked.error);
+    if (!picked.data) return;
+    const res = await Backend.inspectDTBOImage(picked.data);
+    if (res.error) return app.showError(res.error);
+    app.dtboInspect = res.data ?? null;
+    app.render();
+  });
+  root.querySelector('[data-action="studio-clear-dtbo"]')?.addEventListener('click', () => {
+    app.dtboInspect = null;
+    app.render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-studio-ext-diff]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wt = btn.dataset.studioExtDiff!;
+      const res = await Backend.diffWorkTreeExternalChanges(wt);
+      if (res.error) return app.showError(res.error);
+      app.externalDiffReport = res.data ?? null;
+      if (res.data) app.showNotice(res.data.summary);
+      app.render();
+    });
+  });
+  root.querySelector('[data-action="studio-clear-ext-diff"]')?.addEventListener('click', () => {
+    app.externalDiffReport = null;
+    app.render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-sim-super-img]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const imgPath = btn.dataset.simSuperImg!;
+      const partName = btn.dataset.simSuperPart || 'system';
+      let superPath = app.superSource;
+      if (!superPath) {
+        const picked = await Backend.pickImageToolFile(false);
+        if (picked.ok && picked.data) superPath = picked.data;
+      }
+      const res = await Backend.simulateSuperFit(imgPath, partName, superPath || '');
+      if (res.error) return app.showError(res.error);
+      app.superFitResult = res.data ?? null;
+      if (res.data) app.showNotice(res.data.summary);
+      app.render();
+    });
+  });
+  root.querySelector('[data-action="studio-clear-super-fit"]')?.addEventListener('click', () => {
+    app.superFitResult = null;
+    app.render();
+  });
+  root.querySelector('[data-action="studio-autofix-crossfs-fstab"]')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    const part = btn.dataset.crossfsPart || '';
+    const targetFs = btn.dataset.crossfsTarget || 'ext4';
+    let dir = app.fstabRootDir || app.vendorBootWorkDirs?.[0]?.workDir || '';
+    if (!dir) {
+      const picked = await Backend.pickDirectoryDialog(
+        '选择包含 fstab.* 的已解包 vendor_boot 或 vendor 目录',
+        app.state?.settings.paths.projectsDir ?? '',
+      );
+      if (picked.error) return app.showError(picked.error);
+      dir = picked.data || '';
+    }
+    if (!dir) return;
+    const res = await Backend.autoFixCrossFSFstab(dir, part, targetFs, true);
+    if (res.error) return app.showError(res.error);
+    if (res.data) {
+      app.fstabRootDir = dir;
+      app.showNotice(res.data.summary);
+      app.render();
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-inspect-boot-ko]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const dir = btn.dataset.inspectBootKo!;
+      const banner = btn.dataset.inspectBootBanner || '';
+      const res = await Backend.inspectBootModules(dir, banner);
+      if (res.error) return app.showError(res.error);
+      app.bootModulesReport = res.data ?? null;
+      if (res.data) app.showNotice(res.data.summary);
+      app.render();
+    });
+  });
+  root.querySelector('[data-action="boot-ko-clear"]')?.addEventListener('click', () => {
+    app.bootModulesReport = null;
+    app.render();
+  });
+
   root.querySelector('[data-action="boot-studio-refresh"]')?.addEventListener('click', () => {
     void app.reloadBootWorkDirs(true);
   });

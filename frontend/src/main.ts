@@ -24,28 +24,39 @@ import type {
   AVBImageInspection,
   AVBSignResult,
   AVBSigningKey,
+  AVBSizeGuardResult,
   AVBTrustAnchor,
   AVBTrustAudit,
+  BatchAVBPartitionUpdate,
+  BootAnimBuildResult,
   BootImageInfo,
+  BootModulesReport,
   BootRepackExport,
   BootWorkDirSummary,
   BootstrapState,
   CloseRequestEvent,
+  CompareModuleExportResult,
   CompositeBatchExport,
   CompositeExport,
   CompositeReplaceExport,
   CompositeScan,
   DataCleanupSummary,
   DebloatChecklistExport,
+  DebloatDependencyReport,
   DebloatPreset,
+  DebugCleanReport,
   DeviceLogAnalysis,
   DeviceLogStatus,
   DevicePackageAuditReport,
   DiagnosticBundlePreview,
+  DropRecommendation,
   DroppedFileAnalysis,
+  DTBOInspection,
+  ELFDependencyReport,
   ErofsRepackResult,
   Ext4LayoutResult,
   Ext4RepackResult,
+  ExternalWorkTreeDiffReport,
   F2FSInfo,
   FastbootExport,
   FastbootImage,
@@ -66,6 +77,7 @@ import type {
   LogEntry,
   LogFilter,
   LogLevel,
+  ModuleTreePreview,
   PartitionWorkTreeSummary,
   PayloadInspection,
   PluginWorkspaceInfo,
@@ -75,10 +87,13 @@ import type {
   PortingColumnId,
   PortingRecipeDiffPreview,
   PortingRecipeExportResult,
+  PortingSnapshotManifest,
   PortingType,
+  PreFlashAuditReport,
   PropOverride,
   PublicError,
   QuickImageSummary,
+  RecentFileItem,
   ROMInfo,
   RecipeCompatibilityReport,
   RecipeEntry,
@@ -94,6 +109,7 @@ import type {
   SmartUnpackItem,
   SmartUnpackResult,
   StagedUpdate,
+  SuperFitSimulation,
   SuperRepackResult,
   TaskCheckpoint,
   TaskSnapshot,
@@ -101,6 +117,7 @@ import type {
   UpdateCheckResult,
   VendorBootInfo,
   VendorBootWorkDirSummary,
+  WirelessADBRecord,
   WorkTreeDiffSummary,
   WorkTreeResourceScan,
   WorkspaceStorageSummary,
@@ -296,7 +313,33 @@ export class OmniForgeApp {
   public ideConsoleOpen = true;
   public ideConsoleLevel: 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' = 'ALL';
   public ideTreeFilter = '';
+  public ideLeftWidth = 252;
+  public ideRightWidth = 310;
   private globalConsoleLogs: LogEntry[] = [];
+
+  // v2.0.0 Complementary Addons UI state
+  public readonly compareSelectedPaths = new Set<string>();
+  public compareExportResult: CompareModuleExportResult | null = null;
+  public dtboInspect: DTBOInspection | null = null;
+  public externalDiffReport: ExternalWorkTreeDiffReport | null = null;
+  public superFitResult: SuperFitSimulation | null = null;
+  public bootModulesReport: BootModulesReport | null = null;
+  public debloatDepsReport: DebloatDependencyReport | null = null;
+  public sysModTreePreview: ModuleTreePreview | null = null;
+  public bootAnimSources: string[] = [];
+  public bootAnimFPS = 30;
+  public bootAnimLoop = true;
+  public bootAnimResult: BootAnimBuildResult | null = null;
+  public debugCleanReport: DebugCleanReport | null = null;
+  public preFlashAuditReport: PreFlashAuditReport | null = null;
+  public avbSizeGuardResult: AVBSizeGuardResult | null = null;
+  public avbBatchQueue: BatchAVBPartitionUpdate[] = [];
+  public savedWirelessADB: WirelessADBRecord[] = [];
+  public portingSnapshotBarOpen = false;
+  public portingSnapshots: PortingSnapshotManifest[] = [];
+  public portingELFReport: ELFDependencyReport | null = null;
+  public droppedFileRecommendation: DropRecommendation | null = null;
+  public recentFiles: RecentFileItem[] = [];
   public portingUndoStack: string[] = [];
   public portingRedoStack: string[] = [];
   public portingPropGroupFilter = '';
@@ -950,6 +993,10 @@ export class OmniForgeApp {
       this.ideRightCollapsed = savedRight !== null ? savedRight === '1' : window.innerWidth < 1440;
       this.ideConsoleOpen = savedConsole !== null ? savedConsole === '1' : window.innerHeight >= 860;
       this.sdatBrotliPath = window.localStorage.getItem('of_sdat_brotli_path') || '';
+      const lw = Number(window.localStorage.getItem('of_ide_left_width') || '252');
+      const rw = Number(window.localStorage.getItem('of_ide_right_width') || '310');
+      if (Number.isFinite(lw) && lw >= 190 && lw <= 460) this.ideLeftWidth = lw;
+      if (Number.isFinite(rw) && rw >= 240 && rw <= 560) this.ideRightWidth = rw;
     } catch {
       // Ignore storage access restrictions
     }
@@ -1108,7 +1155,17 @@ export class OmniForgeApp {
         // Do not hijack file drops when the Porting Share/Import modal is open for recipe dropzone imports.
         if (this.portingShareModalOpen) return;
         this.droppedAnalysis = analysis;
+        this.droppedFileRecommendation = null;
         this.render();
+        void Backend.recommendForDroppedPath(analysis.path).then((rec) => {
+          if (rec.ok && rec.data && this.droppedAnalysis?.path === analysis.path) {
+            this.droppedFileRecommendation = rec.data;
+            this.render();
+          }
+        });
+        void Backend.recordRecentFile(analysis.isDir ? 'directory' : 'file', analysis.path).then((rf) => {
+          if (rf.ok && rf.data) this.recentFiles = rf.data;
+        });
       });
       Backend.onAppLogBatch((batch) => {
         this.appLogViewer.appendBatch(batch);
@@ -1431,6 +1488,16 @@ export class OmniForgeApp {
 
       // Phase 2 (non-blocking background hydration after first paint)
       void this.hydrateSecondaryState();
+      void Backend.listSavedWirelessADB()
+        .then((res) => {
+          if (res.ok && res.data) this.savedWirelessADB = res.data;
+        })
+        .catch(() => {});
+      void Backend.listRecentFiles()
+        .then((res) => {
+          if (res.ok && res.data) this.recentFiles = res.data;
+        })
+        .catch(() => {});
       void Backend.getStagedUpdate()
         .then((res) => {
           if (res.ok && res.data) {
@@ -2169,12 +2236,12 @@ export class OmniForgeApp {
       this.activeZone === 'projects' && this.projectTab !== 'overview' ? this.getActiveTool(this.projectTab) : '';
 
     appRoot.innerHTML = `
-      <div class="of-ide-shell ${this.sidebarCollapsed ? 'left-collapsed' : ''} ${this.ideRightCollapsed ? 'right-collapsed' : ''}">
+      <div class="of-ide-shell ${this.sidebarCollapsed ? 'left-collapsed' : ''} ${this.ideRightCollapsed ? 'right-collapsed' : ''}" style="--of-ide-left-w:${this.ideLeftWidth}px; --of-ide-right-w:${this.ideRightWidth}px;">
         ${renderIdeTopBarHtml(this)}
         ${renderIdeWorkspaceTabsHtml(this)}
 
         <div class="of-ide-body">
-          ${this.sidebarCollapsed ? '' : renderIdeLeftTreeHtml(this)}
+          ${this.sidebarCollapsed ? '' : `${renderIdeLeftTreeHtml(this)}<div class="of-ide-splitter-v" data-ide-splitter="left" title="拖拽调整项目树宽度"></div>`}
 
           <main class="of-main-area of-ide-center">
             ${
@@ -2204,7 +2271,7 @@ export class OmniForgeApp {
             ${renderIdeBottomConsoleHtml(this)}
           </main>
 
-          ${this.ideRightCollapsed ? '' : renderIdeRightInspectorHtml(this)}
+          ${this.ideRightCollapsed ? '' : `<div class="of-ide-splitter-v" data-ide-splitter="right" title="拖拽调整属性检查器宽度"></div>${renderIdeRightInspectorHtml(this)}`}
         </div>
 
         <footer class="of-task-bar" data-role="task-footer">
@@ -2351,15 +2418,51 @@ export class OmniForgeApp {
     }
   }
 
-  private getQuickSearchMatches() {
+  private getQuickSearchMatches(): { id: string; title: string; groupLabel: string }[] {
     const q = this.featureSearchQuery.trim().toLowerCase();
     if (!q) return [];
-    return FEATURE_DIRECTORY.filter(
-      (f) =>
+    const results: { id: string; title: string; groupLabel: string }[] = [];
+    // H2: Search unpacked partition worktrees, boot/vboot dirs, fastboot projects, porting cards
+    for (const w of this.partitionWorkTrees) {
+      if (`${w.partition} ${w.projectName} ${w.filesystem}`.toLowerCase().includes(q)) {
+        results.push({
+          id: `dyn:wt:${w.workTree}`,
+          title: `${w.partition} · ${w.projectName}`,
+          groupLabel: '已解包分区',
+        });
+      }
+    }
+    for (const b of this.bootWorkDirs) {
+      if (`boot ${b.projectName}`.toLowerCase().includes(q)) {
+        results.push({ id: `dyn:boot:${b.workDir}`, title: `boot · ${b.projectName}`, groupLabel: 'Boot 工程' });
+      }
+    }
+    for (const vb of this.vendorBootWorkDirs) {
+      if (`vendor_boot ${vb.projectName}`.toLowerCase().includes(q)) {
+        results.push({
+          id: `dyn:vboot:${vb.workDir}`,
+          title: `vendor_boot · ${vb.projectName}`,
+          groupLabel: 'Vendor_Boot',
+        });
+      }
+    }
+    for (const b of this.portingBoards) {
+      for (const c of b.cards) {
+        if (`${c.title} ${c.type} ${c.note || ''}`.toLowerCase().includes(q)) {
+          results.push({ id: `dyn:card:${b.id}:${c.id}`, title: `${c.title} (${b.name})`, groupLabel: '移植卡片' });
+        }
+      }
+    }
+    for (const f of FEATURE_DIRECTORY) {
+      if (
         f.title.toLowerCase().includes(q) ||
         f.groupLabel.toLowerCase().includes(q) ||
-        f.keywords.toLowerCase().includes(q),
-    ).slice(0, 8);
+        f.keywords.toLowerCase().includes(q)
+      ) {
+        results.push({ id: f.id, title: f.title, groupLabel: f.groupLabel });
+      }
+    }
+    return results.slice(0, 12);
   }
 
   private closeQuickSearchInPlace(): void {
@@ -2374,6 +2477,46 @@ export class OmniForgeApp {
   }
 
   public jumpToFeatureById(featureId: string): void {
+    if (featureId.startsWith('dyn:')) {
+      this.featureSearchQuery = '';
+      this.featureSearchActiveIdx = 0;
+      if (featureId.startsWith('dyn:wt:')) {
+        const wt = featureId.slice('dyn:wt:'.length);
+        this.setActiveEditWorkTree(wt);
+        this.activeZone = 'projects';
+        this.projectTab = 'edit';
+        this.activeToolByTab.edit = 'mod-prop';
+        this.render();
+        return;
+      }
+      if (featureId.startsWith('dyn:boot:')) {
+        this.selectedBootWorkDir = featureId.slice('dyn:boot:'.length);
+        this.activeZone = 'projects';
+        this.projectTab = 'partitions';
+        this.activeToolByTab.partitions = 'mod-boot-studio';
+        this.bootStudioSubTab = 'boot';
+        this.render();
+        return;
+      }
+      if (featureId.startsWith('dyn:vboot:')) {
+        this.selectedVendorBootWorkDir = featureId.slice('dyn:vboot:'.length);
+        this.activeZone = 'projects';
+        this.projectTab = 'partitions';
+        this.activeToolByTab.partitions = 'mod-boot-studio';
+        this.bootStudioSubTab = 'vendor_boot';
+        this.render();
+        return;
+      }
+      if (featureId.startsWith('dyn:card:')) {
+        const [, , boardId, cardId] = featureId.split(':');
+        this.portingActiveBoardId = boardId || this.portingActiveBoardId;
+        this.portingSelectedCardId = cardId || '';
+        this.ideRightCollapsed = false;
+        this.activeZone = 'porting';
+        this.render();
+        return;
+      }
+    }
     const target = FEATURE_DIRECTORY.find((f) => f.id === featureId);
     if (!target) return;
     this.featureSearchQuery = '';
@@ -3367,6 +3510,15 @@ export class OmniForgeApp {
           <div class="of-drop-meta">
             <div style="font-size:13px; font-weight:500;">${esc(analysis.summary)}</div>
             <div class="of-setting-sub md3-mono of-prop-path" style="font-size:11.5px;">${esc(analysis.path)}</div>
+            ${
+              this.droppedFileRecommendation?.reason
+                ? `<div class="of-alert-info" style="margin-top:8px; font-size:12px;">
+                    <strong>智能匹配建议：</strong>${esc(this.droppedFileRecommendation.reason)}
+                    ${this.droppedFileRecommendation.matchedSchemes?.length ? ` · 命中方案：<code>${esc(this.droppedFileRecommendation.matchedSchemes.join(', '))}</code>` : ''}
+                    ${this.droppedFileRecommendation.suggestedPlugin ? ` · 推荐插件：<code>${esc(this.droppedFileRecommendation.suggestedPlugin)}</code>` : ''}
+                  </div>`
+                : ''
+            }
           </div>
 
           <div class="of-drop-actions">
@@ -4335,8 +4487,20 @@ export class OmniForgeApp {
               <div class="of-super-controls" style="padding-top:6px; border-top:1px solid rgba(var(--md-sys-rgb-on-surface),0.08);">
                 <button type="button" class="md3-btn md3-btn-filled" data-action="sign-vbmeta"
                   ${this.avbSignSource && (mode === 'vbmeta' || this.avbSignPayload) && (!isUpdate || this.avbSignPartition) && (!chain || this.chainAnchor) && key && !busy ? '' : 'disabled'}>${busy ? '正在签名并回读校验…' : '签名并回读校验'}</button>
+                ${
+                  mode !== 'vbmeta' && this.avbSignSource && this.avbSignPayload
+                    ? `<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="avb-check-size-guard">校验原分区大小上限</button>`
+                    : ''
+                }
                 <span class="of-setting-sub of-prop-path" style="flex:1;">成品位置：${esc(outputRoot)}</span>
               </div>
+              ${
+                this.avbSizeGuardResult
+                  ? `<div class="${this.avbSizeGuardResult.oversized ? 'of-alert-error' : 'of-alert-info'}" style="font-size:12px;">
+                      ${esc(this.avbSizeGuardResult.summary)}
+                    </div>`
+                  : ''
+              }
             </div>
 
             ${
@@ -4453,6 +4617,72 @@ export class OmniForgeApp {
             }
           </div>
         </div>
+      </div>
+
+      <!-- D1: Pre-Flash Anti-Bootloop Health Audit -->
+      <div class="md3-card" style="margin-top:12px;">
+        <div class="md3-card-header">
+          <div>
+            <h2 class="md3-card-title">刷前防卡米红黄绿灯总预检</h2>
+            <p class="md3-card-desc">一键汇总检测 shared_blocks · EROFS 压缩兼容性 · Super 空间预算 · fstab 匹配 · 调试标志残留</p>
+          </div>
+          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="preflight-run-audit">立即运行全套防卡米体检</button>
+        </div>
+        ${
+          this.preFlashAuditReport
+            ? (() => {
+                const pf = this.preFlashAuditReport;
+                const badgeLbl =
+                  pf.overallStatus === 'red' ? '红灯拦截' : pf.overallStatus === 'yellow' ? '黄灯提醒' : '绿灯通过';
+                return `<div class="of-preflight-lights">
+                  <span class="of-pf-pill is-${pf.overallStatus}">${badgeLbl}</span>
+                  <span class="of-setting-sub">${esc(pf.summary)}（绿 ${pf.greenCount} · 黄 ${pf.yellowCount} · 红 ${pf.redCount}）</span>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:6px; margin-top:8px;">
+                  ${pf.items
+                    .map(
+                      (it) => `<div class="of-preflight-row is-${it.status}">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                          <strong>${esc(it.title)}</strong>
+                          <span class="of-badge of-badge-global">${esc(it.category)}</span>
+                        </div>
+                        <div class="of-setting-sub" style="margin-top:2px;">${esc(it.detail)}${it.suggestion ? ` · <strong>建议：</strong>${esc(it.suggestion)}` : ''}</div>
+                      </div>`,
+                    )
+                    .join('')}
+                </div>`;
+              })()
+            : '<p class="of-setting-sub" style="margin:0;">点击右上角按钮，自动结合当前活动工作树、最近打包镜像、Super 空间与 fstab 进行防卡米综合评估。</p>'
+        }
+      </div>
+
+      <!-- D3: Batch vbmeta Multi-Partition Chain Sign Queue -->
+      <div class="md3-card" style="margin-top:12px;">
+        <div class="md3-card-header">
+          <div>
+            <h2 class="md3-card-title">vbmeta 多分区批量链式重签队列</h2>
+            <p class="md3-card-desc">同时修改了 boot / vendor_boot / dtbo / system 等多个分区时，一次性依次更新描述符并重签 vbmeta</p>
+          </div>
+          <div class="of-super-controls">
+            <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="avb-batch-add">+ 添加替换分区</button>
+            <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="avb-batch-run" ${this.avbSignSource && this.avbSigningKey && this.avbBatchQueue.length > 0 ? '' : 'disabled'}>批量更新并重签 (${this.avbBatchQueue.length})</button>
+          </div>
+        </div>
+        ${
+          this.avbBatchQueue.length
+            ? `<div class="of-super-partitions" style="max-height:170px; margin:0;">
+                <table class="of-table">
+                  <thead><tr><th style="width:140px;">分区名</th><th>替换镜像路径</th><th style="width:68px;">操作</th></tr></thead>
+                  <tbody>${this.avbBatchQueue
+                    .map(
+                      (q, idx) =>
+                        `<tr><td><input type="text" class="md3-input md3-mono" style="height:28px; width:125px;" data-avb-batch-part="${idx}" value="${esc(q.partition)}" /></td><td class="md3-mono of-prop-path" style="font-size:11.5px;">${esc(q.replacementPath)}</td><td><button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-avb-batch-rm="${idx}">移除</button></td></tr>`,
+                    )
+                    .join('')}</tbody>
+                </table>
+              </div>`
+            : '<p class="of-setting-sub" style="margin:0;">上方先选好「原 vbmeta」与「RSA 私钥」，再点击「+ 添加替换分区」加入待批量更新的分区镜像。</p>'
+        }
       </div>`;
   }
 
@@ -5710,6 +5940,81 @@ export class OmniForgeApp {
     bindPortingEvents(this, root);
     bindSchemesEvents(this, root);
     bindSettingsEvents(this, root);
+
+    // D1/D2/D3: Pre-Flash Health Audit, AVB Partition Size Guard, Batch vbmeta Chain Sign
+    root.querySelector('[data-action="preflight-run-audit"]')?.addEventListener('click', async () => {
+      const wt = this.getActiveEditWorkTree() || '';
+      const board = this.getActivePortingBoard();
+      const recentImgs: string[] = [];
+      for (const t of this.state?.tasks ?? []) {
+        if (t.status !== 'succeeded' || !t.resultData) continue;
+        if (t.kind === 'ext4_repack' || t.kind === 'ext4_layout') {
+          const p = (t.resultData as Ext4RepackResult).imagePath;
+          if (p) recentImgs.push(p);
+        } else if (t.kind === 'erofs_repack') {
+          const p = (t.resultData as ErofsRepackResult).outcome?.imagePath;
+          if (p) recentImgs.push(p);
+        }
+        if (recentImgs.length >= 6) break;
+      }
+      const res = await Backend.runPreFlashHealthAudit({
+        workTreeDir: wt || undefined,
+        imagePaths: recentImgs.length ? recentImgs : undefined,
+        superBudgetBytes: board?.superBudgetBytes || undefined,
+        superUsedBytes: board?.superUsedBytes || undefined,
+        fstabDir: this.fstabRootDir || this.vendorBootWorkDirs[0]?.workDir || undefined,
+        targetFs: this.repackTargetFS !== 'keep' ? this.repackTargetFS : undefined,
+        erofsCompressor: this.erofsCompressor || undefined,
+      });
+      if (res.error) return this.showError(res.error);
+      this.preFlashAuditReport = res.data ?? null;
+      if (res.data) this.showNotice(res.data.summary);
+      this.render();
+    });
+    root.querySelector('[data-action="avb-check-size-guard"]')?.addEventListener('click', async () => {
+      if (!this.avbSignSource || !this.avbSignPayload) return;
+      const res = await Backend.checkAVBPartitionSizeGuard(this.avbSignSource, this.avbSignPayload);
+      if (res.error) return this.showError(res.error);
+      this.avbSizeGuardResult = res.data ?? null;
+      if (res.data) this.showNotice(res.data.summary);
+      this.render();
+    });
+    root.querySelector('[data-action="avb-batch-add"]')?.addEventListener('click', async () => {
+      const picked = await Backend.pickImageToolFile(false);
+      if (picked.error) return this.showError(picked.error);
+      if (!picked.data) return;
+      const base = (picked.data.split(/[\\/]/).pop() || 'boot.img').replace(/\.(img|raw|bin)$/i, '');
+      this.avbBatchQueue.push({ partition: base, replacementPath: picked.data });
+      this.render();
+    });
+    root.querySelectorAll<HTMLInputElement>('[data-avb-batch-part]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const idx = Number(inp.dataset.avbBatchPart);
+        if (this.avbBatchQueue[idx]) this.avbBatchQueue[idx].partition = inp.value.trim();
+      });
+    });
+    root.querySelectorAll<HTMLButtonElement>('[data-avb-batch-rm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.avbBatchRm);
+        if (idx >= 0 && idx < this.avbBatchQueue.length) {
+          this.avbBatchQueue.splice(idx, 1);
+          this.render();
+        }
+      });
+    });
+    root.querySelector('[data-action="avb-batch-run"]')?.addEventListener('click', async () => {
+      if (!this.avbSignSource || !this.avbSigningKey || !this.avbBatchQueue.length) return;
+      const outRoot = this.unpackOutputRoot || this.state?.settings.paths.projectsDir || '';
+      const res = await Backend.runBatchAVBChainSign(
+        this.avbSignSource,
+        this.avbBatchQueue,
+        this.avbSigningKey.path,
+        this.avbSigningKey.sha256,
+        outRoot,
+      );
+      if (res.error) return this.showError(res.error);
+      this.showNotice(`已提交 vbmeta 多分区批量链式重签任务（${this.avbBatchQueue.length} 个分区）`);
+    });
 
     root.querySelector('[data-action="cancel-diag-export"]')?.addEventListener('click', () => {
       if (this.diagExporting) return;

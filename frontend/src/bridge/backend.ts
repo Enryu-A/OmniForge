@@ -5,17 +5,27 @@ import type {
   ADBDeviceSummary,
   ApiResponse,
   AVBSigningKey,
+  AVBSizeGuardResult,
   AVBTrustAnchor,
   AVBTrustAudit,
+  BatchAVBPartitionUpdate,
+  BootAnimBuildRequest,
+  BootAnimBuildResult,
   BootImageInfo,
+  BootModulesReport,
   BootRepackDirRequest,
   BootWorkDirSummary,
   BootstrapState,
   CloseRequestEvent,
+  CompareModuleExportResult,
+  ComparePortingRuleBundle,
+  CrossFSFstabFixResult,
   DataCleanupResult,
   DataCleanupSummary,
   DebloatChecklistExport,
+  DebloatDependencyReport,
   DebloatPreset,
+  DebugCleanReport,
   DeviceLogAnalysis,
   DeviceLogExportResult,
   DeviceLogReplayResult,
@@ -25,12 +35,16 @@ import type {
   DiagnosticBundlePreview,
   DiskSpaceInfo,
   DownloadUpdateRequest,
+  DropRecommendation,
   DroppedFileAnalysis,
+  DTBOInspection,
   EffectiveConfig,
+  ELFDependencyReport,
   ErofsRepackOptions,
   ErofsRepackRequest,
   Ext4RepackOptions,
   Ext4RepackRequest,
+  ExternalWorkTreeDiffReport,
   F2FSInfo,
   FastbootReplacement,
   FastbootProject,
@@ -54,6 +68,7 @@ import type {
   LogFilter,
   MigrationExportResult,
   MigrationImportResult,
+  ModuleTreePreview,
   OdexStripResult,
   PartitionWorkTreeSummary,
   PayloadInspection,
@@ -70,9 +85,13 @@ import type {
   PortingSnapshotManifest,
   PortingValidationIssue,
   PortingVintfDiffReport,
+  PreFlashAuditReport,
+  PreFlashAuditRequest,
   PropEdit,
+  PropQuickPreset,
   PropSnapshot,
   QuickImageSummary,
+  RecentFileItem,
   ROMInfo,
   RecipeCaptureRequest,
   RecipeCaptureResult,
@@ -92,6 +111,7 @@ import type {
   SELinuxPolicyExtract,
   SemanticReplaceResult,
   StagedUpdate,
+  SuperFitSimulation,
   SuperReplacementItem,
   SystemThemeInfo,
   TaskCheckpoint,
@@ -102,8 +122,10 @@ import type {
   VendorBootInfo,
   VendorBootRepackOptions,
   VendorBootWorkDirSummary,
+  WirelessADBRecord,
   WorkTreeDiffSummary,
   WorkTreeResourceScan,
+  WorkspaceArchiveResult,
   WorkspaceStorageSummary,
 } from '../types/models';
 
@@ -549,6 +571,83 @@ interface WailsServiceBinding {
   SetLogLevelQuick(level: string): Promise<ApiResponse<string>>;
   PreviewDiagnosticBundle(filter: LogFilter): Promise<ApiResponse<DiagnosticBundlePreview>>;
   ExportDiagnosticBundleDialog(filter: LogFilter): Promise<ApiResponse<string>>;
+
+  // v2.0.0 Complementary Addon Bindings
+  ExportCompareDiffToModule(
+    mode: string,
+    left: string,
+    right: string,
+    selectedPaths: string[],
+    outputDir: string,
+    moduleName: string,
+  ): Promise<ApiResponse<CompareModuleExportResult>>;
+  BuildComparePortingRules(
+    mode: string,
+    left: string,
+    right: string,
+    selectedPaths: string[],
+  ): Promise<ApiResponse<ComparePortingRuleBundle>>;
+  RunWorkTreeSlimAndRepack(workTree: string, relPaths: string[]): Promise<ApiResponse<string>>;
+  ExportPayloadManifestDialog(inputPath: string): Promise<ApiResponse<string>>;
+  SimulateSuperFit(
+    repackedImgPath: string,
+    partitionName: string,
+    superPath: string,
+  ): Promise<ApiResponse<SuperFitSimulation>>;
+  AutoFixCrossFSFstab(
+    fstabRootDir: string,
+    partitionName: string,
+    targetFS: string,
+    apply: boolean,
+  ): Promise<ApiResponse<CrossFSFstabFixResult>>;
+  DiffWorkTreeExternalChanges(workTree: string): Promise<ApiResponse<ExternalWorkTreeDiffReport>>;
+  InspectBootModules(workDir: string, kernelBanner: string): Promise<ApiResponse<BootModulesReport>>;
+  PickDTBOFile(): Promise<ApiResponse<string>>;
+  InspectDTBOImage(imagePath: string): Promise<ApiResponse<DTBOInspection>>;
+  CheckDebloatDependencies(workTree: string, selectedRelPaths: string[]): Promise<ApiResponse<DebloatDependencyReport>>;
+  ListPropQuickPresets(): Promise<ApiResponse<PropQuickPreset[]>>;
+  PickBootAnimSources(): Promise<ApiResponse<string[]>>;
+  BuildBootAnimationZIP(req: BootAnimBuildRequest): Promise<ApiResponse<BootAnimBuildResult>>;
+  PreviewUniversalModuleTree(req: UniversalModuleRequest): Promise<ApiResponse<ModuleTreePreview>>;
+  ScanWorkTreeDebugFlags(workTree: string): Promise<ApiResponse<DebugCleanReport>>;
+  CleanWorkTreeDebugFlags(workTree: string): Promise<ApiResponse<DebugCleanReport>>;
+  RunPreFlashHealthAudit(req: PreFlashAuditRequest): Promise<ApiResponse<PreFlashAuditReport>>;
+  CheckAVBPartitionSizeGuard(
+    originalImgPath: string,
+    replacementImgPath: string,
+  ): Promise<ApiResponse<AVBSizeGuardResult>>;
+  RunBatchAVBChainSign(
+    vbmetaPath: string,
+    updates: BatchAVBPartitionUpdate[],
+    keyPath: string,
+    keySHA256: string,
+    outputRoot: string,
+  ): Promise<ApiResponse<string>>;
+  ExportRedactedHelpBundleDialog(info: ADBDeviceInfo | null): Promise<ApiResponse<string>>;
+  PullDeviceConfigForDiff(
+    backend: string,
+    adbPath: string,
+    serverAddr: string,
+    serial: string,
+    remotePath: string,
+  ): Promise<ApiResponse<string>>;
+  ListSavedWirelessADB(): Promise<ApiResponse<WirelessADBRecord[]>>;
+  SaveWirelessADB(addr: string, label: string): Promise<ApiResponse<WirelessADBRecord[]>>;
+  DeleteWirelessADB(addr: string): Promise<ApiResponse<WirelessADBRecord[]>>;
+  CheckPortingELFDependencies(
+    targetRoot: string,
+    donorRoot: string,
+    specificRelPaths: string[],
+  ): Promise<ApiResponse<ELFDependencyReport>>;
+  CancelPortingRun(boardID: string): Promise<ApiResponse<boolean>>;
+  BuildBoardAutoReleaseAudit(boardID: string): Promise<ApiResponse<string>>;
+  ClonePortingBoard(boardID: string, newName: string): Promise<ApiResponse<PortingBoard>>;
+  RecommendForDroppedPath(targetPath: string): Promise<ApiResponse<DropRecommendation>>;
+  PickMultipleSchemeInputs(): Promise<ApiResponse<string[]>>;
+  RunSchemeBatchFolders(schemeID: string, inputPaths: string[], outputRoot: string): Promise<ApiResponse<string>>;
+  ArchiveWorkspaceWorkTrees(targetPaths: string[]): Promise<ApiResponse<WorkspaceArchiveResult>>;
+  ListRecentFiles(): Promise<ApiResponse<RecentFileItem[]>>;
+  RecordRecentFile(kind: string, filePath: string): Promise<ApiResponse<RecentFileItem[]>>;
   UnpackFastbootSelection(
     previewId: string,
     members: string[],
@@ -1115,6 +1214,65 @@ export const Backend = {
     autoUnpack: boolean,
     outputRoot: string,
   ) => getService().RunSdatZipBatch(zipPath, partitions, brotliToolPath, autoUnpack, outputRoot),
+
+  // v2.0.0 Complementary Addon Methods
+  exportCompareDiffToModule: (
+    mode: string,
+    left: string,
+    right: string,
+    selectedPaths: string[],
+    outputDir: string,
+    moduleName: string,
+  ) => getService().ExportCompareDiffToModule(mode, left, right, selectedPaths, outputDir, moduleName),
+  buildComparePortingRules: (mode: string, left: string, right: string, selectedPaths: string[]) =>
+    getService().BuildComparePortingRules(mode, left, right, selectedPaths),
+  runWorkTreeSlimAndRepack: (workTree: string, relPaths: string[]) =>
+    getService().RunWorkTreeSlimAndRepack(workTree, relPaths),
+  exportPayloadManifestDialog: (inputPath: string) => getService().ExportPayloadManifestDialog(inputPath),
+  simulateSuperFit: (repackedImgPath: string, partitionName: string, superPath: string) =>
+    getService().SimulateSuperFit(repackedImgPath, partitionName, superPath),
+  autoFixCrossFSFstab: (fstabRootDir: string, partitionName: string, targetFS: string, apply: boolean) =>
+    getService().AutoFixCrossFSFstab(fstabRootDir, partitionName, targetFS, apply),
+  diffWorkTreeExternalChanges: (workTree: string) => getService().DiffWorkTreeExternalChanges(workTree),
+  inspectBootModules: (workDir: string, kernelBanner: string) => getService().InspectBootModules(workDir, kernelBanner),
+  pickDTBOFile: () => getService().PickDTBOFile(),
+  inspectDTBOImage: (imagePath: string) => getService().InspectDTBOImage(imagePath),
+  checkDebloatDependencies: (workTree: string, selectedRelPaths: string[]) =>
+    getService().CheckDebloatDependencies(workTree, selectedRelPaths),
+  listPropQuickPresets: () => getService().ListPropQuickPresets(),
+  pickBootAnimSources: () => getService().PickBootAnimSources(),
+  buildBootAnimationZIP: (req: BootAnimBuildRequest) => getService().BuildBootAnimationZIP(req),
+  previewUniversalModuleTree: (req: UniversalModuleRequest) => getService().PreviewUniversalModuleTree(req),
+  scanWorkTreeDebugFlags: (workTree: string) => getService().ScanWorkTreeDebugFlags(workTree),
+  cleanWorkTreeDebugFlags: (workTree: string) => getService().CleanWorkTreeDebugFlags(workTree),
+  runPreFlashHealthAudit: (req: PreFlashAuditRequest) => getService().RunPreFlashHealthAudit(req),
+  checkAVBPartitionSizeGuard: (originalImgPath: string, replacementImgPath: string) =>
+    getService().CheckAVBPartitionSizeGuard(originalImgPath, replacementImgPath),
+  runBatchAVBChainSign: (
+    vbmetaPath: string,
+    updates: BatchAVBPartitionUpdate[],
+    keyPath: string,
+    keySHA256: string,
+    outputRoot: string,
+  ) => getService().RunBatchAVBChainSign(vbmetaPath, updates, keyPath, keySHA256, outputRoot),
+  exportRedactedHelpBundleDialog: (info: ADBDeviceInfo | null) => getService().ExportRedactedHelpBundleDialog(info),
+  pullDeviceConfigForDiff: (backend: string, adbPath: string, serverAddr: string, serial: string, remotePath: string) =>
+    getService().PullDeviceConfigForDiff(backend, adbPath, serverAddr, serial, remotePath),
+  listSavedWirelessADB: () => getService().ListSavedWirelessADB(),
+  saveWirelessADB: (addr: string, label: string) => getService().SaveWirelessADB(addr, label),
+  deleteWirelessADB: (addr: string) => getService().DeleteWirelessADB(addr),
+  checkPortingELFDependencies: (targetRoot: string, donorRoot: string, specificRelPaths: string[]) =>
+    getService().CheckPortingELFDependencies(targetRoot, donorRoot, specificRelPaths),
+  cancelPortingRun: (boardID: string) => getService().CancelPortingRun(boardID),
+  buildBoardAutoReleaseAudit: (boardID: string) => getService().BuildBoardAutoReleaseAudit(boardID),
+  clonePortingBoard: (boardID: string, newName: string) => getService().ClonePortingBoard(boardID, newName),
+  recommendForDroppedPath: (targetPath: string) => getService().RecommendForDroppedPath(targetPath),
+  pickMultipleSchemeInputs: () => getService().PickMultipleSchemeInputs(),
+  runSchemeBatchFolders: (schemeID: string, inputPaths: string[], outputRoot: string) =>
+    getService().RunSchemeBatchFolders(schemeID, inputPaths, outputRoot),
+  archiveWorkspaceWorkTrees: (targetPaths: string[]) => getService().ArchiveWorkspaceWorkTrees(targetPaths),
+  listRecentFiles: () => getService().ListRecentFiles(),
+  recordRecentFile: (kind: string, filePath: string) => getService().RecordRecentFile(kind, filePath),
 
   onFileDropped(cb: (data: DroppedFileAnalysis) => void): () => void {
     if (!window.runtime?.EventsOn) return () => {};

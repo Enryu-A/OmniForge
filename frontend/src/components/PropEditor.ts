@@ -4,6 +4,7 @@ import type {
   ApiResponse,
   PartitionWorkTreeSummary,
   PropEdit,
+  PropQuickPreset,
   PropRow,
   PropSnapshot,
   RecipePropEditRule,
@@ -92,6 +93,8 @@ export class PropEditor {
   private linkPage = 0;
   private customPresets: PropPresetTemplate[] = loadCustomPropPresets();
   private presetLabelDraft = '';
+  private quickSuites: PropQuickPreset[] = [];
+  private quickSuitesLoaded = false;
 
   public resetCustomPresets(): void {
     this.customPresets = [];
@@ -250,6 +253,15 @@ export class PropEditor {
     }
 
     this.render();
+    if (!this.quickSuitesLoaded) {
+      this.quickSuitesLoaded = true;
+      void Backend.listPropQuickPresets?.().then((res) => {
+        if (res.ok && res.data?.length) {
+          this.quickSuites = res.data;
+          this.render();
+        }
+      });
+    }
     if (this.workTree && this.discoveredForTree !== this.workTree) {
       void this.discoverPropFiles(true);
     }
@@ -458,6 +470,24 @@ export class PropEditor {
                   )
                   .join('')}
               </div>
+              ${
+                this.quickSuites.length
+                  ? `<div style="margin-top:10px; padding-top:8px; border-top:1px solid rgba(var(--md-sys-rgb-on-surface),0.08);">
+                      <div style="font-weight:700; font-size:12.5px; margin-bottom:6px;">一键安全组合预设</div>
+                      <div style="display:flex; flex-direction:column; gap:6px;">
+                        ${this.quickSuites
+                          .map(
+                            (s) =>
+                              `<button type="button" class="of-preset-btn" data-prop-quick-suite="${esc(s.id)}" title="${esc(s.description)}" ${disabled}>
+                                <span style="font-weight:600; font-size:12px;">${esc(s.name)} <span class="of-badge of-badge-global" style="font-size:10px;">${esc(s.category)}</span></span>
+                                <span class="of-setting-sub" style="font-size:11px;">${esc(s.description)}</span>
+                              </button>`,
+                          )
+                          .join('')}
+                      </div>
+                    </div>`
+                  : ''
+              }
             </div>
 
             <div class="md3-card-filled">
@@ -773,6 +803,31 @@ export class PropEditor {
     edit?.addEventListener('submit', (event) => {
       event.preventDefault();
       void this.save(false);
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-prop-quick-suite]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const suite = this.quickSuites.find((s) => s.id === btn.dataset.propQuickSuite);
+        if (!suite || !this.snapshot) return;
+        void this.perform(async () => {
+          let snap = this.snapshot!;
+          let applied = 0;
+          for (const [k, v] of Object.entries(suite.props)) {
+            const existing = snap.properties.find((r) => r.key === k);
+            snap = this.unwrap(
+              await Backend.editProp(this.workTree, snap.path, snap.sha256, {
+                line: existing?.line ?? 0,
+                key: k,
+                value: v,
+                delete: false,
+              }),
+            );
+            applied++;
+          }
+          this.load(snap);
+          this.notice = `已一键套用安全预设「${suite.name}」（写入 ${applied} 项属性，已记录可撤销历史）。`;
+        });
+      });
     });
   }
 

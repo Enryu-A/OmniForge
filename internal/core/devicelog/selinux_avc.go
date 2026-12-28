@@ -15,6 +15,8 @@ type SELinuxAllowRule struct {
 	Permissions   []string `json:"permissions"`
 	HitCount      int      `json:"hitCount"`
 	RuleText      string   `json:"ruleText"`
+	RiskLevel     string   `json:"riskLevel,omitempty"` // low | medium | high
+	RiskNote      string   `json:"riskNote,omitempty"`
 }
 
 // SELinuxPolicyExtract holds all extracted allow rules and a ready-to-save .te policy snippet.
@@ -131,12 +133,14 @@ func ExtractSELinuxPolicy(lines []ParsedLine) SELinuxPolicyExtract {
 		sb.WriteByte('\n')
 	}
 
-	return SELinuxPolicyExtract{
+	res := SELinuxPolicyExtract{
 		TotalDenials: total,
 		UniqueRules:  len(rules),
 		Rules:        rules,
 		PolicyText:   sb.String(),
 	}
+	AnnotateSELinuxRisk(&res)
+	return res
 }
 
 // DetectPortingDiagnostics scans log lines for high-frequency ROM porting / bootloop root causes.

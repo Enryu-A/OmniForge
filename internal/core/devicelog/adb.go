@@ -385,6 +385,25 @@ func valOrUnread(v string) string {
 	return v
 }
 
+var safeRemoteFilePathRe = regexp.MustCompile(`^/[a-zA-Z0-9._/-]+$`)
+
+// ReadDeviceFileReadOnly executes a strictly read-only `cat` for a safe device config path (E3).
+func (c *Client) ReadDeviceFileReadOnly(ctx context.Context, serial, remotePath string) (string, error) {
+	serial = strings.TrimSpace(serial)
+	remotePath = strings.TrimSpace(remotePath)
+	if serial == "" {
+		return "", apperr.New(apperr.CodeInvalidPath, "请先选择在线 ADB 设备序列号。", "")
+	}
+	if !safeRemoteFilePathRe.MatchString(remotePath) || strings.Contains(remotePath, "..") {
+		return "", apperr.New(apperr.CodeInvalidPath, "无效或包含危险字符的设备端文件路径（仅允许绝对路径如 /system/build.prop）。", remotePath)
+	}
+	out, err := c.readOnlyShell(ctx, serial, "cat "+remotePath)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeFileNotFound, "无法通过 ADB 只读读取该设备文件（可能无权限或路径不存在）。", remotePath, err)
+	}
+	return out, nil
+}
+
 // ReadDeviceInfo reads comprehensive strictly read-only system properties, hardware/storage/battery/network
 // telemetry, mounted partition filesystems, and dmesg accessibility from serial.
 func (c *Client) ReadDeviceInfo(ctx context.Context, serial string) (*DeviceInfo, error) {

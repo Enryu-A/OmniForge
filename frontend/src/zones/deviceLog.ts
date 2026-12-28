@@ -576,7 +576,36 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
         <input type="text" class="md3-input md3-mono" style="width:110px;" data-dev-field="wirelessCode" placeholder="配对码(选填)" value="${esc(app.devWirelessCode)}" />
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-pair" ${app.devWirelessAddr && app.devWirelessCode ? '' : 'disabled'}>无线配对</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-connect" ${app.devWirelessAddr ? '' : 'disabled'}>无线连接</button>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-wireless-save" ${app.devWirelessAddr ? '' : 'disabled'} title="保存到常用无线 ADB 历史">收藏地址</button>
       </div>
+
+      ${
+        (app.savedWirelessADB ?? []).length
+          ? `<div class="of-super-controls" style="margin-top:6px;">
+              <span class="of-setting-sub" style="font-size:11.5px;">常用无线设备：</span>
+              ${(app.savedWirelessADB ?? [])
+                .map(
+                  (w) =>
+                    `<span class="of-chip" style="gap:6px;">
+                      <button type="button" style="border:none;background:transparent;color:inherit;cursor:pointer;padding:0;font-size:11.5px;" data-dev-wireless-pick="${esc(w.addr)}">${esc(w.label ? `${w.label} (${w.addr})` : w.addr)}</button>
+                      <button type="button" style="border:none;background:transparent;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-dev-wireless-del="${esc(w.addr)}" title="删除">×</button>
+                    </span>`,
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      ${
+        app.devSelectedSerial
+          ? `<div class="of-super-controls" style="margin-top:6px;">
+              <span class="of-setting-sub" style="font-size:11.5px;">只读拉取实机配置送去双包对比：</span>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm md3-mono" data-dev-pull-compare="/system/build.prop">build.prop</button>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm md3-mono" data-dev-pull-compare="/vendor/build.prop">vendor/build.prop</button>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm md3-mono" data-dev-pull-compare="/vendor/etc/vintf/manifest.xml">vintf/manifest.xml</button>
+            </div>`
+          : ''
+      }
 
       ${info ? renderDeviceOverviewPanel(app, info) : `<p class="of-setting-sub" style="margin-top:8px;">连接设备后点击「刷新设备」或「读取设备全景概览」。</p>`}
 
@@ -617,6 +646,7 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-retranslate" ${st.totalLines > 0 ? '' : 'disabled'}>重译当前日志</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-export-raw" ${st.totalLines > 0 || st.sourceFile ? '' : 'disabled'}>导出原始日志</button>
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-export-translated" ${st.totalLines > 0 || st.sourceFile ? '' : 'disabled'}>导出中文翻译版</button>
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="dev-export-help-bundle" ${st.totalLines > 0 || st.sourceFile ? '' : 'disabled'} title="自动脱敏序列号/IMEI/MAC/IP/用户名，导出单页求助报告">导出脱敏求助报告 (.md)</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="dev-open-dir">打开日志目录</button>
       </div>
 
@@ -637,6 +667,26 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
             <span>圈出开机异常段落：${analysis.bootFailureSegments.length} 段</span>
           </div>
           ${analysis.bootMilestones.length ? `<p class="of-setting-sub">开机里程碑：${esc(analysis.bootMilestones.join(' → '))}</p>` : ''}
+          ${
+            analysis.bootTimeline?.length
+              ? (() => {
+                  const maxMs = Math.max(1, ...analysis.bootTimeline.map((s) => s.offsetMs));
+                  return `<div class="of-boot-waterfall">
+                    <div style="font-size:12px; font-weight:600; margin-bottom:6px;">开机阶段耗时瀑布流</div>
+                    ${analysis.bootTimeline
+                      .map((s) => {
+                        const pct = Math.max(4, Math.min(100, (s.offsetMs / maxMs) * 100));
+                        return `<div class="of-boot-wf-row">
+                          <span class="of-boot-wf-stage">${esc(s.stageName)}</span>
+                          <div class="of-boot-wf-track"><div class="of-boot-wf-bar" style="width:${pct.toFixed(1)}%;"></div></div>
+                          <span class="md3-mono of-boot-wf-time">+${s.offsetMs}ms (Δ${s.deltaMs}ms)</span>
+                        </div>`;
+                      })
+                      .join('')}
+                  </div>`;
+                })()
+              : ''
+          }
           ${
             analysis.crashes.length
               ? `
@@ -720,7 +770,29 @@ export function renderDeviceLogZone(app: OmniForgeApp): string {
                 <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="dev-export-selinux">导出 .te 策略文件</button>
               </div>
             </div>
-            <textarea class="md3-input md3-mono" style="width:100%; height:130px; padding:8px; margin-top:8px; font-size:11.5px;" readonly>${esc(se.policyText)}</textarea>
+            ${
+              se.rules?.length
+                ? `<div class="of-super-partitions" style="max-height:140px; margin-top:8px;">
+                    <table class="of-table">
+                      <thead><tr><th style="width:70px;">风险</th><th>规则摘要</th><th>安全提示</th></tr></thead>
+                      <tbody>${se.rules
+                        .slice(0, 40)
+                        .map((r) => {
+                          const cls =
+                            r.riskLevel === 'high'
+                              ? 'of-risk-high'
+                              : r.riskLevel === 'medium'
+                                ? 'of-risk-warn'
+                                : 'of-risk-low';
+                          const lbl = r.riskLevel === 'high' ? '高危' : r.riskLevel === 'medium' ? '中风险' : '低风险';
+                          return `<tr><td><span class="of-risk-pill ${cls}">${lbl}</span></td><td class="md3-mono" style="font-size:11px;">${esc(r.ruleText)}</td><td class="of-setting-sub" style="font-size:11.5px;">${esc(r.riskNote || '')}</td></tr>`;
+                        })
+                        .join('')}</tbody>
+                    </table>
+                  </div>`
+                : ''
+            }
+            <textarea class="md3-input md3-mono" style="width:100%; height:110px; padding:8px; margin-top:8px; font-size:11.5px;" readonly>${esc(se.policyText)}</textarea>
           </div>`;
       })()}
     </div>
@@ -1318,6 +1390,67 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
       app.showNotice(
         `翻译版日志已导出：${res.data.outputPath}（命中 ${res.data.matchedLines}/${res.data.totalLines} 行）`,
       );
+  });
+  // E1: Redacted help bundle export
+  root.querySelector('[data-action="dev-export-help-bundle"]')?.addEventListener('click', async () => {
+    const res = await Backend.exportRedactedHelpBundleDialog(app.devInfo ?? null);
+    if (res.error) return app.showError(res.error);
+    if (res.data) app.showNotice(`脱敏求助报告已导出：${res.data}`);
+  });
+  // E4: Wireless ADB history save / pick / delete
+  root.querySelector('[data-action="dev-wireless-save"]')?.addEventListener('click', async () => {
+    const addr = app.devWirelessAddr.trim();
+    if (!addr) return;
+    const label = app.devInfo?.model && app.devInfo.model !== '未读到' ? app.devInfo.model : '';
+    const res = await Backend.saveWirelessADB(addr, label);
+    if (res.error) return app.showError(res.error);
+    app.savedWirelessADB = res.data ?? [];
+    app.showNotice(`已收藏无线 ADB 地址：${addr}`);
+    app.render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-dev-wireless-pick]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const addr = btn.dataset.devWirelessPick!;
+      app.devWirelessAddr = addr;
+      const res = await Backend.connectADBWireless(app.devBackend, app.devADBPath, app.devServerAddr, addr);
+      if (res.error) return app.showError(res.error);
+      app.showNotice(`已尝试重连无线设备：${addr}`);
+      const list = await Backend.listADBDevices(app.devBackend, app.devADBPath, app.devServerAddr);
+      if (list.ok && list.data) app.devDevices = list.data;
+      app.render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-dev-wireless-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const addr = btn.dataset.devWirelessDel!;
+      const res = await Backend.deleteWirelessADB(addr);
+      if (res.ok && res.data) {
+        app.savedWirelessADB = res.data;
+        app.render();
+      }
+    });
+  });
+  // E3: Pull read-only device config straight into Deep Compare
+  root.querySelectorAll<HTMLButtonElement>('[data-dev-pull-compare]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const remotePath = btn.dataset.devPullCompare!;
+      const res = await Backend.pullDeviceConfigForDiff(
+        app.devBackend,
+        app.devADBPath,
+        app.devServerAddr,
+        app.devSelectedSerial,
+        remotePath,
+      );
+      if (res.error) return app.showError(res.error);
+      if (res.data) {
+        app.compareMode = 'directory';
+        app.comparePaths = [res.data, app.studioWorkTree || app.partitionWorkTrees[0]?.workTree || ''];
+        app.activeZone = 'projects';
+        app.projectTab = 'packages';
+        app.showNotice(`已只读拉取实机 ${remotePath} 并载入深度对比基准侧！`);
+        app.render();
+      }
+    });
   });
   root.querySelector('[data-action="dev-open-dir"]')?.addEventListener('click', async () => {
     const res = await Backend.openDeviceLogDirectory();

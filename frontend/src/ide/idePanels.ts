@@ -888,4 +888,112 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
       app.jumpToFeatureById('data-cleanup');
     });
   });
+
+  // H1: Draggable splitters for Left Tree & Right Inspector (persisted in localStorage)
+  root.querySelectorAll<HTMLElement>('[data-ide-splitter]').forEach((handle) => {
+    handle.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      const side = handle.dataset.ideSplitter;
+      const shell = root.querySelector<HTMLElement>('.of-ide-shell');
+      if (!shell) return;
+      const startX = ev.clientX;
+      const startW = side === 'left' ? app.ideLeftWidth : app.ideRightWidth;
+      handle.classList.add('is-dragging');
+      document.body.style.cursor = 'col-resize';
+      const onMove = (moveEv: MouseEvent) => {
+        const delta = moveEv.clientX - startX;
+        if (side === 'left') {
+          const nextW = Math.max(190, Math.min(460, startW + delta));
+          app.ideLeftWidth = nextW;
+          shell.style.setProperty('--of-ide-left-w', `${nextW}px`);
+        } else {
+          const nextW = Math.max(240, Math.min(560, startW - delta));
+          app.ideRightWidth = nextW;
+          shell.style.setProperty('--of-ide-right-w', `${nextW}px`);
+        }
+      };
+      const onUp = () => {
+        handle.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        try {
+          window.localStorage.setItem('of_ide_left_width', String(Math.round(app.ideLeftWidth)));
+          window.localStorage.setItem('of_ide_right_width', String(Math.round(app.ideRightWidth)));
+        } catch {
+          // ignore
+        }
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // H1: Right-click context menu on Left Tree partition worktree items
+  const closeCtxMenu = () => {
+    document.querySelectorAll('.of-tree-ctx-menu').forEach((m) => m.remove());
+  };
+  root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-wt]').forEach((btn) => {
+    btn.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      closeCtxMenu();
+      const wt = btn.dataset.ideTreeWt;
+      if (!wt) return;
+      const menu = document.createElement('div');
+      menu.className = 'of-tree-ctx-menu';
+      menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 200)}px`;
+      menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 210)}px`;
+      menu.innerHTML = `
+        <button type="button" data-ctx="prop">打开 Prop 编辑器</button>
+        <button type="button" data-ctx="repack">前往自定义回打包</button>
+        <button type="button" data-ctx="extdiff">扫描外部改动与标签</button>
+        <button type="button" data-ctx="debloat">预装应用精简</button>
+        <button type="button" data-ctx="open">在资源管理器打开</button>
+      `;
+      menu.addEventListener('click', async (cev) => {
+        const action = (cev.target as HTMLElement).closest<HTMLButtonElement>('[data-ctx]')?.dataset.ctx;
+        closeCtxMenu();
+        if (!action) return;
+        app.setActiveEditWorkTree(wt);
+        if (action === 'prop') {
+          app.activeZone = 'projects';
+          app.projectTab = 'edit';
+          app.activeToolByTab.edit = 'mod-prop';
+          app.render();
+        } else if (action === 'repack') {
+          app.studioWorkTree = wt;
+          app.activeZone = 'projects';
+          app.projectTab = 'partitions';
+          app.activeToolByTab.partitions = 'mod-repack';
+          app.render();
+        } else if (action === 'debloat') {
+          app.debloatWorkTree = wt;
+          app.activeZone = 'projects';
+          app.projectTab = 'edit';
+          app.activeToolByTab.edit = 'mod-debloat';
+          app.render();
+        } else if (action === 'extdiff') {
+          const res = await Backend.diffWorkTreeExternalChanges(wt);
+          if (res.error) return app.showError(res.error);
+          app.externalDiffReport = res.data ?? null;
+          app.activeZone = 'projects';
+          app.projectTab = 'partitions';
+          app.activeToolByTab.partitions = 'mod-unpack';
+          if (res.data) app.showNotice(res.data.summary);
+          app.render();
+        } else if (action === 'open') {
+          const res = await Backend.openExistingDirectory(wt);
+          if (res.error) app.showError(res.error);
+        }
+      });
+      document.body.appendChild(menu);
+      const dismiss = (mev: MouseEvent) => {
+        if (!menu.contains(mev.target as Node)) {
+          closeCtxMenu();
+          window.removeEventListener('mousedown', dismiss);
+        }
+      };
+      window.addEventListener('mousedown', dismiss);
+    });
+  });
 }

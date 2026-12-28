@@ -1798,6 +1798,16 @@ export interface SELinuxAllowRule {
   permissions: string[];
   hitCount: number;
   ruleText: string;
+  riskLevel?: 'low' | 'medium' | 'high' | string;
+  riskNote?: string;
+}
+
+export interface BootTimelineStage {
+  stageName: string;
+  timestamp: string;
+  offsetMs: number;
+  deltaMs: number;
+  lineId: number;
 }
 
 export interface SELinuxPolicyExtract {
@@ -1867,6 +1877,7 @@ export interface DeviceLogAnalysis {
   bootFailureSegments: DeviceBootFailureSegment[];
   portingDiagnostics?: PortingDiagnosticHint[];
   selinuxExtract?: SELinuxPolicyExtract;
+  bootTimeline?: BootTimelineStage[];
 }
 
 export interface DeviceLogReplayResult {
@@ -2548,4 +2559,283 @@ export interface PortingRecipeDiffPreview {
   orderChanged: boolean;
   pathsToReselect: string[];
   warnings: string[];
+}
+
+// ===== v2.0.0 Complementary Addon DTOs =====
+
+export interface CompareModuleExportResult {
+  zipPath: string;
+  outputDir: string;
+  zipBytes: number;
+  zipSha256: string;
+  overlayFiles: number;
+  propCount: number;
+  skippedPaths?: string[];
+  summary: string;
+}
+
+export interface ComparePortingRuleExportItem {
+  op: 'copy_from_donor' | 'delete_file' | string;
+  targetRel: string;
+}
+
+export interface ComparePortingPropRuleItem {
+  key: string;
+  value: string;
+  status: string;
+  sourceFile: string;
+}
+
+export interface ComparePortingRuleBundle {
+  fileRules: ComparePortingRuleExportItem[];
+  propRules: ComparePortingPropRuleItem[];
+  summary: string;
+}
+
+export interface SuperFitSimulation {
+  partitionName: string;
+  originalBytes: number;
+  repackedBytes: number;
+  deltaBytes: number;
+  superTotalBytes: number;
+  superUsedAfter: number;
+  superFreeAfter: number;
+  willOverflow: boolean;
+  recommendErofs: boolean;
+  summary: string;
+}
+
+export interface CrossFSFstabFixResult {
+  fstabRootDir: string;
+  matchedFiles: string[];
+  changedLines: number;
+  applied: boolean;
+  summary: string;
+}
+
+export interface ExternalWorkTreeChange {
+  relPath: string;
+  status: 'added' | 'removed' | 'missing_context' | string;
+  sizeBytes: number;
+  hasFsConfig: boolean;
+  hasSelinux: boolean;
+  warning?: string;
+}
+
+export interface ExternalWorkTreeDiffReport {
+  workTree: string;
+  partition: string;
+  totalScanned: number;
+  addedCount: number;
+  removedCount: number;
+  unlabeledCount: number;
+  items: ExternalWorkTreeChange[];
+  summary: string;
+}
+
+export interface KernelModuleInfo {
+  relPath: string;
+  fileName: string;
+  sizeBytes: number;
+  vermagic?: string;
+  license?: string;
+  depends?: string;
+  vermagicMatches: boolean;
+  warning?: string;
+}
+
+export interface BootModulesReport {
+  workDir: string;
+  kernelBanner?: string;
+  moduleCount: number;
+  mismatchCount: number;
+  modules: KernelModuleInfo[];
+  summary: string;
+}
+
+export interface DTBOEntrySummary {
+  index: number;
+  id: number;
+  rev: number;
+  size: number;
+  offset: number;
+}
+
+export interface DTBOInspection {
+  path: string;
+  fileBytes: number;
+  magicValid: boolean;
+  headerVersion: number;
+  pageSize: number;
+  entryCount: number;
+  entries: DTBOEntrySummary[];
+  summary: string;
+}
+
+export interface DebloatDependencyConflict {
+  targetRelPath: string;
+  targetPackage: string;
+  severity: 'high' | 'warn' | string;
+  referencedBy: string[];
+  reason: string;
+}
+
+export interface DebloatDependencyReport {
+  checkedCount: number;
+  conflictCount: number;
+  conflicts: DebloatDependencyConflict[];
+  summary: string;
+}
+
+export interface PropQuickPreset {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  props: Record<string, string>;
+}
+
+export interface BootAnimBuildRequest {
+  sourcePaths: string[];
+  width?: number;
+  height?: number;
+  fps: number;
+  loopForever: boolean;
+  outputDir?: string;
+  fileName?: string;
+}
+
+export interface BootAnimBuildResult {
+  zipPath: string;
+  outputDir: string;
+  zipBytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  frameCount: number;
+  summary: string;
+}
+
+export interface ModuleTreePreview {
+  moduleId: string;
+  zipEntries: string[];
+  warnings?: string[];
+  summary: string;
+}
+
+export interface DebugFlagFinding {
+  filePath: string;
+  key: string;
+  value: string;
+  action: string;
+  reason: string;
+}
+
+export interface DebugCleanReport {
+  workTree: string;
+  applied: boolean;
+  findings: DebugFlagFinding[];
+  modifiedFiles?: string[];
+  summary: string;
+}
+
+export interface PreFlashCheckItem {
+  id: string;
+  category: string;
+  status: 'green' | 'yellow' | 'red';
+  title: string;
+  detail: string;
+  suggestion?: string;
+}
+
+export interface PreFlashAuditRequest {
+  workTreeDir?: string;
+  imagePaths?: string[];
+  superBudgetBytes?: number;
+  superUsedBytes?: number;
+  fstabDir?: string;
+  targetFs?: string;
+  erofsCompressor?: string;
+}
+
+export interface PreFlashAuditReport {
+  overallStatus: 'green' | 'yellow' | 'red';
+  greenCount: number;
+  yellowCount: number;
+  redCount: number;
+  items: PreFlashCheckItem[];
+  summary: string;
+}
+
+export interface AVBSizeGuardResult {
+  originalBytes: number;
+  replacementBytes: number;
+  deltaBytes: number;
+  oversized: boolean;
+  summary: string;
+}
+
+export interface BatchAVBPartitionUpdate {
+  partition: string;
+  replacementPath: string;
+}
+
+export interface WirelessADBRecord {
+  addr: string;
+  label: string;
+  lastUsed: string;
+}
+
+export interface ELFDependencyEntry {
+  binaryRelPath: string;
+  arch: string;
+  neededCount: number;
+  missingLibs: string[];
+  donorFound?: string[];
+}
+
+export interface ELFDependencyReport {
+  targetRoot: string;
+  donorRoot?: string;
+  scannedBinaries: number;
+  missingTotal: number;
+  uniqueMissing: string[];
+  entries: ELFDependencyEntry[];
+  summary: string;
+}
+
+export interface DropRecommendation {
+  path: string;
+  matchedSchemes: string[];
+  suggestedPlugin?: string;
+  reason: string;
+}
+
+export interface SchemeBatchItemResult {
+  inputPath: string;
+  status: 'succeeded' | 'failed';
+  message: string;
+  elapsedMs: number;
+}
+
+export interface SchemeBatchReport {
+  schemeId: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  items: SchemeBatchItemResult[];
+  reportPath: string;
+}
+
+export interface WorkspaceArchiveResult {
+  archivedCount: number;
+  freedBytes: number;
+  summary: string;
+}
+
+export interface RecentFileItem {
+  kind: string;
+  path: string;
+  name: string;
+  lastUsed: string;
 }

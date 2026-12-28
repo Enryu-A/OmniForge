@@ -278,10 +278,25 @@ export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): stri
             </button>
           </div>
       ${result.leftSha256 ? `<p class="of-setting-sub of-prop-path">整包 SHA-256<br>基准　${esc(result.leftSha256)}<br>对照　${esc(result.rightSha256 ?? '')}</p>` : ''}
-      <div class="of-super-controls" style="margin-bottom:10px;">
-        <button class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(result.reportDir)}">打开对比报告目录</button>
-        <span class="of-setting-sub">已生成 JSON / Markdown（含 Prop 变更明细） · 点击任意条目「查看精确差异」可读逐行 Diff</span>
+      <div class="of-super-controls" style="margin-bottom:10px; justify-content:space-between;">
+        <div class="of-super-controls">
+          <button class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(result.reportDir)}">打开对比报告目录</button>
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="compare-select-visible">勾选当前筛选 (${filteredChanges.length})</button>
+          ${(app.compareSelectedPaths?.size ?? 0) > 0 ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="compare-select-clear">清空勾选 (${app.compareSelectedPaths?.size ?? 0})</button>` : ''}
+        </div>
+        <div class="of-super-controls">
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="compare-export-module" ${(app.compareSelectedPaths?.size ?? 0) > 0 ? '' : 'disabled'}>导出勾选为无损模块 ZIP (${app.compareSelectedPaths?.size ?? 0})</button>
+          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="compare-to-porting" ${(app.compareSelectedPaths?.size ?? 0) > 0 ? '' : 'disabled'}>转为移植看板补丁规则</button>
+        </div>
       </div>
+      ${
+        app.compareExportResult
+          ? `<div class="of-alert-info" style="margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <span><strong>${esc(app.compareExportResult.summary)}</strong> · <code>${esc(app.compareExportResult.zipPath)}</code></span>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(app.compareExportResult.outputDir)}">打开模块目录</button>
+            </div>`
+          : ''
+      }
 
       ${
         result.propSummaries?.length
@@ -423,6 +438,7 @@ export function renderComparison(app: OmniForgeApp, tasks: TaskSnapshot[]): stri
                 (row) => `
         <details class="of-prop-path of-compare-item">
           <summary>
+            <input type="checkbox" data-compare-select-path="${esc(row.path)}" ${app.compareSelectedPaths?.has(row.path) ? 'checked' : ''} style="margin-right:4px;" />
             <span class="of-diff-tag of-diff-tag-${row.status}">${labels[row.status]}</span>
             <span class="of-badge of-badge-global" style="font-size:10.5px;">${esc(compareCategoryLabel(row.category))}</span>
             <strong class="md3-mono" style="font-size:12px;">${esc(row.path)}</strong>
@@ -828,6 +844,7 @@ export function renderPayloadCard(app: OmniForgeApp, tasks: TaskSnapshot[], outp
               <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="payload-select-core">勾选核心可改分区</button>
               <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="payload-select-all">全选分区</button>
               <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="payload-select-none">全不选</button>
+              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="payload-export-manifest">导出 SHA-256 校验清单 (.md)</button>
               <input type="text" class="md3-input md3-mono" style="flex:1; min-width:min(100%, 200px); max-width:100%;" data-payload-field="xzTool" placeholder="可选：外部原生 xz.exe 路径（留空默认纯 Go XZ 解码）" value="${esc(app.payloadXZToolPath)}" />
               <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="payload-pick-xz">浏览 xz.exe</button>
               ${app.payloadXZToolPath ? '<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="payload-clear-xz">清空</button>' : ''}
@@ -1211,8 +1228,27 @@ export function renderWorkspaceStorageCard(app: OmniForgeApp): string {
     <div class="md3-card">
       <div class="md3-card-header">
         <h2 class="md3-card-title">工程空间管理</h2>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="refresh-workspace-storage">刷新</button>
+        <div class="of-super-controls">
+          ${storage?.items?.length ? '<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="ws-archive-all" title="清理各工程中间解包 work/ 目录，保留成品与上下文">一键归档瘦身</button>' : ''}
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="refresh-workspace-storage">刷新</button>
+        </div>
       </div>
+      ${
+        app.recentFiles?.length
+          ? `<div class="md3-card-filled" style="padding:8px 12px; margin-bottom:10px;">
+              <div style="font-size:12px; font-weight:600; margin-bottom:6px;">最近处理过的固件包 / 镜像</div>
+              <div class="of-super-controls">
+                ${app.recentFiles
+                  .slice(0, 6)
+                  .map(
+                    (rf) =>
+                      `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm md3-mono" data-recent-open-path="${esc(rf.path)}" title="${esc(rf.path)} (${esc(rf.lastUsed)})">${esc(rf.name)}</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
       ${
         storage
           ? `
@@ -1238,6 +1274,7 @@ export function renderWorkspaceStorageCard(app: OmniForgeApp): string {
                   <td>${item.fileCount}</td>
                   <td><div class="of-super-controls">
                     <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(item.path)}">打开目录</button>
+                    <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-ws-archive="${esc(item.path)}" title="仅删中间解包 work/，保留成品与上下文">归档</button>
                     ${
                       app.deletingWorkspacePath === item.path
                         ? `<button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-ws-delete-confirm="${esc(item.path)}">确认删除（释放 ${formatBytes(item.sizeBytes)}）</button>
@@ -1469,6 +1506,79 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     if (app.payloadMode === 'remote') app.payloadRemoteSelectedParts.clear();
     else app.payloadSelectedParts.clear();
     app.render();
+  });
+  // A4: Export Payload SHA-256 & incremental manifest
+  root.querySelector('[data-action="payload-export-manifest"]')?.addEventListener('click', async () => {
+    if (!app.payloadInputPath) return;
+    const res = await Backend.exportPayloadManifestDialog(app.payloadInputPath);
+    if (res.error) return app.showError(res.error);
+    if (res.data) app.showNotice(`已导出 Payload 分区 SHA-256 与增量预检清单：${res.data}`);
+  });
+  // A1: Deep Compare selection -> Module ZIP / Porting Rules
+  root.querySelectorAll<HTMLInputElement>('[data-compare-select-path]').forEach((cb) => {
+    cb.addEventListener('click', (ev) => ev.stopPropagation());
+    cb.addEventListener('change', () => {
+      const p = cb.dataset.compareSelectPath!;
+      if (cb.checked) app.compareSelectedPaths.add(p);
+      else app.compareSelectedPaths.delete(p);
+      app.render();
+    });
+  });
+  root.querySelector('[data-action="compare-select-visible"]')?.addEventListener('click', () => {
+    root.querySelectorAll<HTMLInputElement>('[data-compare-select-path]').forEach((cb) => {
+      if (cb.dataset.compareSelectPath) app.compareSelectedPaths.add(cb.dataset.compareSelectPath);
+    });
+    app.render();
+  });
+  root.querySelector('[data-action="compare-select-clear"]')?.addEventListener('click', () => {
+    app.compareSelectedPaths.clear();
+    app.render();
+  });
+  root.querySelector('[data-action="compare-export-module"]')?.addEventListener('click', async () => {
+    const paths = Array.from(app.compareSelectedPaths);
+    if (!paths.length) return;
+    const outDir = app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '';
+    const res = await Backend.exportCompareDiffToModule(
+      app.compareMode,
+      app.comparePaths[0],
+      app.comparePaths[1],
+      paths,
+      outDir,
+      'OmniForge_Diff_Patch',
+    );
+    if (res.error) return app.showError(res.error);
+    if (res.data) {
+      app.compareExportResult = res.data;
+      app.showNotice(res.data.summary);
+      app.render();
+    }
+  });
+  root.querySelector('[data-action="compare-to-porting"]')?.addEventListener('click', async () => {
+    const paths = Array.from(app.compareSelectedPaths);
+    if (!paths.length) return;
+    const res = await Backend.buildComparePortingRules(
+      app.compareMode,
+      app.comparePaths[0],
+      app.comparePaths[1],
+      paths,
+    );
+    if (res.error) return app.showError(res.error);
+    if (res.data) {
+      const board = app.portingBoards.find((b) => b.id === app.portingActiveBoardId) ?? app.portingBoards[0];
+      if (!board) {
+        app.showNotice(`${res.data.summary}（请先在移植看板新建一个看板以导入）`);
+        return;
+      }
+      const patchCard = board.cards.find((c) => c.type === 'modify_file_patch');
+      if (patchCard && res.data.fileRules.length) {
+        const existing = Array.isArray(patchCard.config.rules) ? (patchCard.config.rules as unknown[]) : [];
+        patchCard.config.rules = [...existing, ...res.data.fileRules];
+      }
+      await Backend.savePortingBoard(board);
+      app.showNotice(`${res.data.summary}，已注入当前移植看板「${board.name}」`);
+      app.activeZone = 'porting';
+      app.render();
+    }
   });
   root.querySelectorAll<HTMLInputElement>('[data-payload-part]').forEach((cb) => {
     cb.addEventListener('change', () => {
@@ -1875,9 +1985,44 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     if (res.error) app.showError(res.error);
   });
 
-  // Workspace storage & ROM quick lookup actions (Batch 57)
+  // Workspace storage & ROM quick lookup actions (Batch 57 + H3/H4)
   root.querySelector('[data-action="refresh-workspace-storage"]')?.addEventListener('click', () => {
     void app.refreshWorkspaceStorage(true);
+  });
+  root.querySelector('[data-action="ws-archive-all"]')?.addEventListener('click', async () => {
+    const targets = (app.workspaceStorage?.items ?? []).map((it) => it.path);
+    if (!targets.length) return;
+    const res = await Backend.archiveWorkspaceWorkTrees(targets);
+    if (res.error) return app.showError(res.error);
+    if (res.data) {
+      app.showNotice(res.data.summary);
+      void app.refreshWorkspaceStorage(true);
+      void app.reloadPartitionWorkTrees(false);
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-ws-archive]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const target = btn.dataset.wsArchive!;
+      const res = await Backend.archiveWorkspaceWorkTrees([target]);
+      if (res.error) return app.showError(res.error);
+      if (res.data) {
+        app.showNotice(res.data.summary);
+        void app.refreshWorkspaceStorage(true);
+        void app.reloadPartitionWorkTrees(false);
+      }
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-recent-open-path]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const p = btn.dataset.recentOpenPath!;
+      const res = await Backend.inspectDroppedPath(p);
+      if (res.ok && res.data) {
+        app.droppedAnalysis = res.data;
+        const rec = await Backend.recommendForDroppedPath(p);
+        app.droppedFileRecommendation = rec.ok ? (rec.data ?? null) : null;
+        app.render();
+      }
+    });
   });
   root.querySelectorAll<HTMLButtonElement>('[data-ws-delete]').forEach((btn) => {
     btn.addEventListener('click', () => {

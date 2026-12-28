@@ -251,7 +251,18 @@ export function renderSchemesZone(app: OmniForgeApp): string {
           <input type="text" class="md3-input" style="width:min(100%, 180px); max-width:100%;" data-schemerun-field="partitions" placeholder="分区过滤(逗号分隔,可选)" value="${esc(app.schemeRunPartitions)}" />
           <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="scheme-run-pipeline"
             ${app.state!.tasks.some((t) => t.kind === 'scheme_run' && (t.status === 'queued' || t.status === 'running')) ? 'disabled' : ''}>执行当前方案管线</button>
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="scheme-batch-run"
+            ${!app.selectedSchemeId ? 'disabled' : ''} title="选择多份固件包/镜像，依次执行并生成批量执行对照表">批量选择多份固件执行</button>
         </div>
+        ${(() => {
+          const lastBatch = app.state!.tasks.find((t) => t.kind === 'scheme_batch' && t.status === 'succeeded')
+            ?.resultData as { total?: number; succeeded?: number; failed?: number; reportPath?: string } | undefined;
+          if (!lastBatch) return '';
+          return `<div class="of-alert-info" style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <span>最近批量方案执行：共 ${lastBatch.total ?? 0} 份 · 成功提交 ${lastBatch.succeeded ?? 0} · 失败 ${lastBatch.failed ?? 0}</span>
+            ${lastBatch.reportPath ? `<button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-result-dir="${esc(lastBatch.reportPath.replace(/[\\/][^\\/]+$/, ''))}">打开批量对照报告</button>` : ''}
+          </div>`;
+        })()}
         <p class="of-setting-sub of-prop-path" style="margin-top:6px;">输入文件　${esc(app.schemeRunInputPath || '未选择（纯外部命令方案可留空）')}</p>
         ${(() => {
           const lastSchemeRun = app.state!.tasks.find((t) => t.kind === 'scheme_run' && t.status === 'succeeded')
@@ -895,6 +906,17 @@ export function bindSchemesEvents(app: OmniForgeApp, root: HTMLElement): void {
       outputRoot: app.unpackOutputRoot || undefined,
     });
     if (res.error) app.showError(res.error);
+  });
+  // G2: Multi-firmware batch scheme runner
+  root.querySelector('[data-action="scheme-batch-run"]')?.addEventListener('click', async () => {
+    if (!app.selectedSchemeId) return;
+    const picked = await Backend.pickMultipleSchemeInputs();
+    if (picked.error) return app.showError(picked.error);
+    if (!picked.data?.length) return;
+    const outRoot = app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '';
+    const res = await Backend.runSchemeBatchFolders(app.selectedSchemeId, picked.data, outRoot);
+    if (res.error) return app.showError(res.error);
+    app.showNotice(`已提交多固件批量方案执行任务（${picked.data.length} 份固件）`);
   });
 
   // Schemes 3-tier priority project temporary override toggle

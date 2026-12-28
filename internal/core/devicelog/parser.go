@@ -53,6 +53,7 @@ type LogAnalysis struct {
 	BootFailureSegments []BootFailureSegment    `json:"bootFailureSegments"`
 	PortingDiagnostics  []PortingDiagnosticHint `json:"portingDiagnostics,omitempty"`
 	SELinuxExtract      *SELinuxPolicyExtract   `json:"selinuxExtract,omitempty"`
+	BootTimeline        []BootTimelineStage     `json:"bootTimeline,omitempty"`
 }
 
 // Standard Android `logcat -v threadtime`:
@@ -262,6 +263,7 @@ func AnalyzeLines(lines []ParsedLine) LogAnalysis {
 	}
 	out.CrashCount = len(out.Crashes)
 	out.PortingDiagnostics = DetectPortingDiagnostics(lines)
+	out.BootTimeline = AnalyzeBootTimeline(lines)
 	if sel := ExtractSELinuxPolicy(lines); sel.UniqueRules > 0 {
 		out.SELinuxExtract = &sel
 	}
