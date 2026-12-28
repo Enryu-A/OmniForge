@@ -294,46 +294,76 @@ export function renderPortingCardInspectorHtml(app: OmniForgeApp): string {
   return renderCardDrawerHtml(app, active, selectedCard);
 }
 
+function cardCategoryTag(cardType: string): string {
+  switch (cardType) {
+    case 'input_donor':
+      return '供体';
+    case 'input_base':
+      return '底包';
+    case 'input_gsi':
+      return 'GSI';
+    case 'input_project':
+      return '工程';
+    case 'input_external':
+      return '外部';
+    case 'decision_partitions':
+      return '分区';
+    case 'decision_props':
+      return 'Prop';
+    case 'decision_features':
+      return '特性';
+    case 'modify_file_patch':
+      return '补丁';
+    case 'modify_fstab':
+      return 'fstab';
+    case 'modify_vintf':
+      return 'VINTF';
+    case 'modify_selinux':
+      return 'SELinux';
+    case 'modify_force_adb':
+      return 'ADB';
+    case 'modify_debloat':
+      return '精简';
+    case 'modify_root':
+      return 'Root';
+    case 'modify_script':
+      return '脚本';
+    case 'output_super':
+      return 'Super';
+    case 'output_avb':
+      return 'AVB';
+    case 'output_release_notes':
+      return '说明';
+    default:
+      return cardType.startsWith('output_') ? '导出' : '步骤';
+  }
+}
+
 export function renderPortingZone(app: OmniForgeApp, externalInspector = false): string {
   const boards = app.portingBoards;
   const active = app.getActivePortingBoard();
   const catalog = app.portingCatalog;
   const selectedCard = active?.cards.find((c) => c.id === app.portingSelectedCardId) ?? null;
 
-  const tabsHtml = `
-    <div class="of-kanban-tabs" role="tablist" aria-label="移植看板标签页">
-      ${boards
-        .map(
-          (b) => `
-        <button type="button" role="tab" aria-selected="${b.id === active?.id ? 'true' : 'false'}"
-          class="of-kanban-tab ${b.id === active?.id ? 'active' : ''}" data-porting-select-board="${esc(b.id)}">
-          <span class="of-kanban-tab-title">${esc(b.name)}</span>
-          <span class="of-kanban-tab-count">${b.cards.length}</span>
-        </button>`,
-        )
-        .join('')}
-      <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-action="toggle-template-picker">+ 新建模板看板</button>
-      <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="open-import-modal">导入配方</button>
-    </div>
-    ${
-      app.portingTemplatePickerOpen
-        ? `<div class="of-kanban-template-bar md3-card-filled">
-            <span class="of-setting-label">选择初始模板（载入后与自建看板完全相同，可任意增删拖动）：</span>
-            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
-              <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-porting-new-template="same_brand">同品牌跨机型模板</button>
-              <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-new-template="cross_brand">跨品牌官改模板</button>
-              <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-new-template="gsi">GSI 通刷模板</button>
-              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-new-template="blank">空白看板</button>
-              <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="toggle-template-picker">收起</button>
-            </div>
-          </div>`
-        : ''
-    }`;
+  const portTypeLabel = (pt?: string) => PORT_TYPE_OPTIONS.find((x) => x.id === pt)?.label || '自定义';
+
+  const templatePickerHtml = app.portingTemplatePickerOpen
+    ? `<div class="of-kanban-template-bar md3-card-filled">
+        <span class="of-setting-label">选择初始模板（载入后与自建看板完全相同，可任意增删拖动）：</span>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
+          <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-porting-new-template="same_brand">同品牌跨机型模板</button>
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-new-template="cross_brand">跨品牌官改模板</button>
+          <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-new-template="gsi">GSI 通刷模板</button>
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-new-template="blank">空白看板</button>
+          <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="toggle-template-picker">收起</button>
+        </div>
+      </div>`
+    : '';
 
   if (!active) {
     return `
       <div class="of-kanban-shell">
-        ${tabsHtml}
+        ${templatePickerHtml}
         <div class="md3-card" style="text-align:center; padding:36px 24px;">
           <h2 class="md3-card-title" style="margin-bottom:8px;">可视化移植看板</h2>
           <p class="md3-card-desc" style="max-width:580px; margin:0 auto 18px;">
@@ -364,9 +394,40 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
   const combos = loadPortingCombos();
   const recentLogs = app.getPortingRecentLogs();
 
+  const headerTitleHtml = `
+    <div class="of-kanban-top-heading">
+      <div class="of-kanban-title-group">
+        <h2 class="of-kanban-pane-title">可视化移植看板</h2>
+        <select class="md3-input of-kanban-board-select" data-porting-board-dropdown aria-label="切换看板">
+          ${boards.map((b) => `<option value="${esc(b.id)}" ${b.id === active.id ? 'selected' : ''}>${esc(b.name)} (${b.cards.length})</option>`).join('')}
+        </select>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm of-kanban-chip-btn" data-porting-action="toggle-template-picker" title="新建模板看板">+ 新建</button>
+      </div>
+    </div>`;
+
   const toolbarHtml = `
-    <div class="of-kanban-toolbar md3-card">
+    <div class="of-kanban-toolbar-clean">
       <div class="of-kanban-toolbar-left">
+        <span class="of-kanban-type-pill">${esc(portTypeLabel(active.portType))}</span>
+        <span class="of-setting-sub md3-mono" title="配方版本号">v${active.version || 1}</span>
+        ${app.portingDirty ? '<span class="of-kanban-dirty-dot" title="有未保存改动">● 未保存</span>' : ''}
+      </div>
+      <div class="of-kanban-toolbar-right">
+        <button type="button" class="of-kanban-act-btn" data-porting-action="validate-board">配置检查</button>
+        <button type="button" class="of-kanban-act-btn" data-porting-action="open-share-modal">分享配方</button>
+        ${
+          active.runState?.failedCardId
+            ? `<button type="button" class="of-kanban-act-btn is-danger" data-porting-resume-from="${esc(active.runState.failedCardId)}" ${active.runState?.running ? 'disabled' : ''}>从失败卡继续</button>`
+            : ''
+        }
+        <button type="button" class="of-kanban-run-cta" data-porting-action="run-all" ${enabledCount === 0 || active.runState?.running ? 'disabled' : ''}>
+          ${active.runState?.running ? '执行中…' : `▶ 运行全部 (${enabledCount})`}
+        </button>
+      </div>
+    </div>
+    <details class="of-kanban-more-details" data-details-key="porting-more-bar">
+      <summary class="of-kanban-more-summary">更多操作（重命名 · 搜索 · 撤销/重做 · 组合收藏 · 导入 · 删除看板）</summary>
+      <div class="of-kanban-more-panel">
         <input type="text" class="md3-input of-kanban-name-input" data-porting-role="board-name"
           value="${esc(active.name)}" aria-label="看板名称" placeholder="输入看板名称…" />
         <div class="md3-segmented" role="group" aria-label="移植类型">
@@ -382,28 +443,20 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
             value="${esc(app.portingCardSearch)}" aria-label="搜索看板卡片" placeholder="搜索卡片 / 备注…" />
           ${searchQuery ? `<span class="of-badge of-badge-global">${matchCount}/${active.cards.length}</span>` : ''}
         </div>
-      </div>
-      <div class="of-kanban-toolbar-right">
-        <span class="of-badge of-badge-global" title="配方版本号">v${active.version || 1}</span>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="open-import-modal">导入配方</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="toggle-combos">组合收藏</button>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="undo" ${app.portingUndoStack.length === 0 ? 'disabled' : ''} title="撤销上一步看板改动">撤销</button>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="redo" ${app.portingRedoStack.length === 0 ? 'disabled' : ''} title="重做改动">重做</button>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="validate-board">配置检查</button>
-        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-action="open-share-modal">分享 / 配方</button>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="undo" ${app.portingUndoStack.length === 0 ? 'disabled' : ''}>撤销</button>
+        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-porting-action="redo" ${app.portingRedoStack.length === 0 ? 'disabled' : ''}>重做</button>
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-action="save-board" ${app.portingSaving ? 'disabled' : ''}>
           ${app.portingSaving ? '保存中…' : app.portingDirty ? '保存看板 *' : '已保存'}
         </button>
-        ${
-          active.runState?.failedCardId
-            ? `<button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-resume-from="${esc(active.runState.failedCardId)}" ${active.runState?.running ? 'disabled' : ''}>从失败卡继续</button>`
-            : ''
-        }
-        <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-porting-action="run-all" ${enabledCount === 0 || active.runState?.running ? 'disabled' : ''}>${active.runState?.running ? '执行中…' : `运行全部 (${enabledCount})`}</button>
-        <button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-action="delete-board" title="删除当前看板">
-          ${app.portingConfirmDeleteId === active.id ? '再次点击确认删除' : '删除看板'}
+        <button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-action="delete-board">
+          ${app.portingConfirmDeleteId === active.id ? '确认删除' : '删除看板'}
         </button>
       </div>
-    </div>`;
+    </details>`;
+
+  const tabsHtml = `${headerTitleHtml}${templatePickerHtml}`;
 
   const columnsHtml = PORTING_COLUMNS.map((col) => {
     const colCards = active.cards.filter((c) => c.column === col.id);
@@ -480,7 +533,8 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
                   <article class="of-kanban-card ${isSelected ? 'selected' : ''} ${!card.enabled ? 'is-disabled' : ''} ${isDimmed ? 'is-search-dimmed' : ''}"
                     draggable="${isRunning ? 'false' : 'true'}"
                     data-porting-card="${esc(card.id)}"
-                    data-porting-card-col="${col.id}">
+                    data-porting-card-col="${col.id}"
+                    title="${esc(defaultCardSubtitle(card, catalog))}">
                     <div class="of-kanban-card-top">
                       <span class="of-kanban-drag-handle" title="${isRunning ? '运行中不可拖动' : '按住拖动排序或跨列移动'}" aria-hidden="true">⋮⋮</span>
                       <button type="button" class="of-kanban-card-title-btn" data-porting-select-card="${esc(card.id)}">
@@ -492,16 +546,19 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
                         <span class="md3-switch-thumb"></span>
                       </label>
                     </div>
-                    <div class="of-kanban-card-body" data-porting-select-card="${esc(card.id)}">
-                      <p class="of-kanban-card-sub">${esc(defaultCardSubtitle(card, catalog))}</p>
-                      ${card.note ? `<p class="of-kanban-card-note">备注：${esc(card.note)}</p>` : ''}
-                    </div>
+                    ${
+                      isRunning
+                        ? `<div class="of-kanban-card-prog"><div class="of-kanban-card-prog-fill"></div></div>`
+                        : ''
+                    }
                     <div class="of-kanban-card-foot">
-                      <span class="of-kanban-chip ${meta.cls}">${esc(meta.label)}</span>
+                      <div class="of-kanban-card-badges">
+                        <span class="of-kanban-cat-pill">${esc(cardCategoryTag(card.type))}</span>
+                        <span class="of-kanban-chip ${meta.cls}">${esc(meta.label)}</span>
+                      </div>
                       <div class="of-kanban-card-actions">
-                        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm of-kanban-mini-btn" data-porting-run-card="${esc(card.id)}" ${isRunning || active.runState?.running ? 'disabled' : ''} title="单独执行此卡片">跑</button>
-                        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm of-kanban-mini-btn" data-porting-select-card="${esc(card.id)}">详情</button>
-                        <button type="button" class="md3-btn md3-btn-danger md3-btn-sm of-kanban-mini-btn" data-porting-delete-card="${esc(card.id)}" ${isRunning ? 'disabled' : ''}>删</button>
+                        <button type="button" class="of-kanban-hover-btn" data-porting-run-card="${esc(card.id)}" ${isRunning || active.runState?.running ? 'disabled' : ''} title="单独执行此卡片">▶</button>
+                        <button type="button" class="of-kanban-hover-btn is-del" data-porting-delete-card="${esc(card.id)}" ${isRunning ? 'disabled' : ''} title="删除此卡片">×</button>
                       </div>
                     </div>
                   </article>`;
@@ -514,42 +571,40 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
 
   const drawerHtml = !externalInspector && selectedCard ? renderCardDrawerHtml(app, active, selectedCard) : '';
 
-  const bottomBarHtml = `
-    <div class="of-kanban-bottom-bar md3-card-filled">
-      <div class="of-kanban-super-meter">
-        <span class="of-setting-sub">Super 空间占用：</span>
-        <div class="md3-progress-track" style="width:180px;">
-          <div class="md3-progress-fill ${superOver ? 'of-kanban-over' : ''}" style="width:${superRatio.toFixed(1)}%;"></div>
-        </div>
-        <span class="md3-mono" style="font-size:12px; ${superOver ? 'color:var(--of-danger); font-weight:700;' : ''}">
-          ${superBudget > 0 ? `${formatBytes(superUsed)} / ${formatBytes(superBudget)}${superOver ? '（超限）' : ''}` : '尚未导入分区数据'}
-        </span>
-      </div>
-      <div class="of-kanban-bottom-right">
-        <span class="of-setting-sub">
-          ${(() => {
-            if (active.runState?.running) {
-              const curCard = active.cards.find((c) => c.id === active.runState?.currentCardId);
-              const label = curCard?.title || active.runState.currentCardId || '执行中';
-              const prog = active.runState.totalEnabled
-                ? ` [${active.runState.completedCount}/${active.runState.totalEnabled}]`
-                : '';
-              return `正在执行${prog}：${esc(label)}`;
+  const bottomBarHtml =
+    superBudget > 0 || active.runState?.running || active.runState?.failedCardId
+      ? `<div class="of-kanban-bottom-bar">
+          <div class="of-kanban-super-meter">
+            <span class="of-setting-sub">Super：</span>
+            <div class="md3-progress-track" style="width:140px;">
+              <div class="md3-progress-fill ${superOver ? 'of-kanban-over' : ''}" style="width:${superRatio.toFixed(1)}%;"></div>
+            </div>
+            <span class="md3-mono" style="font-size:11.5px; ${superOver ? 'color:var(--of-danger); font-weight:700;' : ''}">
+              ${superBudget > 0 ? `${formatBytes(superUsed)} / ${formatBytes(superBudget)}${superOver ? ' 超限' : ''}` : '待导入'}
+            </span>
+          </div>
+          <div class="of-kanban-bottom-right">
+            <span class="of-setting-sub">
+              ${(() => {
+                if (active.runState?.running) {
+                  const curCard = active.cards.find((c) => c.id === active.runState?.currentCardId);
+                  const label = curCard?.title || active.runState.currentCardId || '执行中';
+                  const prog = active.runState.totalEnabled
+                    ? ` [${active.runState.completedCount}/${active.runState.totalEnabled}]`
+                    : '';
+                  return `正在执行${prog}：${esc(label)}`;
+                }
+                return `${active.cards.length} 卡 · ${enabledCount} 启用`;
+              })()}
+            </span>
+            ${
+              active.runState?.failedCardId
+                ? `<button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-focus-card="${esc(active.runState.failedCardId)}">定位失败卡</button>`
+                : ''
             }
-            return `共 ${active.cards.length} 张卡 · ${enabledCount} 张启用`;
-          })()}
-        </span>
-        ${
-          active.runState?.failedCardId
-            ? `<button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-focus-card="${esc(active.runState.failedCardId)}">定位失败卡</button>`
-            : ''
-        }
-        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-action="toggle-log-drawer">
-          ${app.portingLogDrawerOpen ? '收起运行日志' : `运行日志面板 (${recentLogs.length})`}
-        </button>
-        <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="goto-applogs">完整日志</button>
-      </div>
-    </div>`;
+          </div>
+        </div>`
+      : '';
 
   const comboBarHtml = app.portingComboMenuOpen
     ? `<div class="of-kanban-template-bar md3-card-filled">
@@ -751,6 +806,16 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
       app.portingComboMenuOpen = !app.portingComboMenuOpen;
       app.render();
     });
+  });
+
+  root.querySelector<HTMLSelectElement>('[data-porting-board-dropdown]')?.addEventListener('change', (ev) => {
+    const id = (ev.currentTarget as HTMLSelectElement).value;
+    if (!id) return;
+    app.portingActiveBoardId = id;
+    app.portingSelectedCardId = '';
+    app.portingAddPickerCol = null;
+    app.portingConfirmDeleteId = '';
+    app.render();
   });
 
   root.querySelector('[data-porting-combo-save]')?.addEventListener('click', () => {

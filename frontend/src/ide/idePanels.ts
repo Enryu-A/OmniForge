@@ -20,9 +20,12 @@ export const IDE_WORKSPACE_TABS: IdeWorkspaceTabDef[] = [
   { id: 'partitions', label: '分区 / Super', zone: 'projects', projectTab: 'partitions', icon: NAV_ICONS.layers },
   { id: 'edit', label: '改包 / 注入', zone: 'projects', projectTab: 'edit', icon: NAV_ICONS.wrench },
   { id: 'verify', label: 'AVB 签名', zone: 'projects', projectTab: 'verify', icon: NAV_ICONS.shield },
-  { id: 'plugins', label: '厂商插件', zone: 'projects', projectTab: 'plugins', icon: NAV_ICONS.puzzle },
   { id: 'device_log', label: 'ADB 日志', zone: 'device_log', icon: NAV_ICONS.terminal },
-  { id: 'schemes', label: '自动化', zone: 'schemes', icon: NAV_ICONS.pipeline },
+];
+
+export const IDE_UTILITY_TABS: IdeWorkspaceTabDef[] = [
+  { id: 'plugins', label: '厂商插件', zone: 'projects', projectTab: 'plugins', icon: NAV_ICONS.puzzle },
+  { id: 'schemes', label: '自动化管线', zone: 'schemes', icon: NAV_ICONS.pipeline },
   { id: 'app_logs', label: '运行日志', zone: 'app_logs', icon: NAV_ICONS.docLog },
   { id: 'settings', label: '设置', zone: 'settings', icon: NAV_ICONS.sliders },
 ];
@@ -80,10 +83,14 @@ export function renderIdeTopBarHtml(app: OmniForgeApp): string {
       <div class="of-ide-top-left">
         <div class="of-brand-row" title="OmniForge v${esc(st.appVersion || '0.0.0-dev')}">
           <span class="of-brand-mark">OF</span>
-          <span class="of-brand-name">OmniForge</span>
-          <span class="of-ide-ver-chip md3-mono">v${esc(st.appVersion || '0.0.0-dev')}</span>
+          <div class="of-ide-brand-stack">
+            <div class="of-ide-brand-line">
+              <span class="of-brand-name">OmniForge</span>
+              <span class="of-ide-ver-chip md3-mono">v${esc(st.appVersion || '0.0.0-dev')}</span>
+            </div>
+            <span class="of-ide-breadcrumb" title="${esc(breadcrumb)}">${esc(breadcrumb)}</span>
+          </div>
         </div>
-        <span class="of-ide-breadcrumb" title="${esc(breadcrumb)}">${esc(breadcrumb)}</span>
       </div>
 
       <div class="of-ide-top-center">
@@ -153,7 +160,6 @@ export function renderIdeWorkspaceTabsHtml(app: OmniForgeApp): string {
 
   return `
     <nav class="of-ide-tabbar" role="tablist" aria-label="工作区标签页">
-      <button type="button" class="of-ide-tab-scroll-btn" data-action="ide-tabs-scroll-left" title="向左滚动标签页" aria-label="向左滚动">‹</button>
       <div class="of-ide-tabs-scroll">
         ${IDE_WORKSPACE_TABS.map((tab) => {
           const active = isTabActive(app, tab);
@@ -165,13 +171,24 @@ export function renderIdeWorkspaceTabsHtml(app: OmniForgeApp): string {
           return `
             <button type="button" role="tab" aria-selected="${active ? 'true' : 'false'}"
               class="of-ide-tab ${active ? 'active' : ''}" ${attr}>
-              <span class="of-ide-tab-icon">${tab.icon}</span>
               <span>${esc(tab.label)}</span>
               ${showDot ? '<span class="of-nav-dot" aria-hidden="true"></span>' : ''}
             </button>`;
         }).join('')}
       </div>
-      <button type="button" class="of-ide-tab-scroll-btn" data-action="ide-tabs-scroll-right" title="向右滚动标签页" aria-label="向右滚动">›</button>
+      <div class="of-ide-tab-utilities" role="group" aria-label="辅助入口">
+        ${IDE_UTILITY_TABS.map((tab) => {
+          const active = isTabActive(app, tab);
+          const attr =
+            tab.zone === 'projects' && tab.projectTab
+              ? `data-sidebar-project-tab="${esc(tab.projectTab)}"`
+              : `data-zone="${esc(tab.zone)}"`;
+          return `
+            <button type="button" class="of-icon-btn of-icon-btn-sm ${active ? 'is-active' : ''}" ${attr} title="${esc(tab.label)}" aria-label="${esc(tab.label)}">
+              ${tab.icon}
+            </button>`;
+        }).join('')}
+      </div>
     </nav>
   `;
 }
@@ -650,10 +667,9 @@ export function renderIdeBottomConsoleHtml(app: OmniForgeApp): string {
           </div>
         </div>
         <div class="of-ide-console-right">
-          ${errCount > 0 ? `<span class="of-ide-stat-err md3-mono">${errCount} 错误</span>` : ''}
-          ${warnCount > 0 ? `<span class="of-ide-stat-warn md3-mono">${warnCount} 警告</span>` : ''}
-          <button type="button" class="of-ide-link-btn" data-action="ide-console-clear">清空视图</button>
-          <button type="button" class="of-ide-link-btn" data-action="goto-applogs">完整日志页</button>
+          <span class="of-ide-stat-ok md3-mono" title="日志统计">${errCount} 错误 · ${warnCount} 警告</span>
+          <button type="button" class="of-icon-btn of-icon-btn-xs" data-action="ide-console-clear" title="清空视图" aria-label="清空视图">×</button>
+          <button type="button" class="of-icon-btn of-icon-btn-xs" data-action="goto-applogs" title="打开完整日志页" aria-label="完整日志页">⤢</button>
         </div>
       </div>
 

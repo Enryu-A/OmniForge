@@ -4326,3 +4326,408 @@ mark.md3-log-mark {
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
 }
+
+/* ===== Concept A: Crisp High-Density Warm-Orange Dark IDE Layout (v1.9.0) ===== */
+.of-ide-topbar {
+  min-height: 44px;
+  padding: 5px 14px;
+  gap: 14px;
+  background: #141210;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+[data-theme='light'] .of-ide-topbar {
+  background: var(--md-sys-color-surface-container-lowest);
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+}
+
+.of-ide-brand-stack {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+  min-width: 0;
+}
+.of-ide-brand-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.of-ide-breadcrumb {
+  border-left: none;
+  padding-left: 0;
+  font-size: 11px;
+  max-width: 240px;
+  opacity: 0.78;
+}
+
+.of-ide-tabbar {
+  justify-content: space-between;
+  padding: 0 12px;
+  min-height: 36px;
+  background: #181512;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+[data-theme='light'] .of-ide-tabbar {
+  background: var(--md-sys-color-surface-container-low);
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+}
+.of-ide-tabbar .of-ide-tab {
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 9px 13px 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+  background: transparent;
+}
+.of-ide-tabbar .of-ide-tab:hover {
+  color: var(--md-sys-color-on-surface);
+  background: rgba(var(--md-sys-rgb-on-surface), 0.04);
+}
+.of-ide-tabbar .of-ide-tab.active {
+  color: var(--md-sys-color-primary);
+  background: transparent;
+  border-bottom-color: var(--md-sys-color-primary);
+  font-weight: 600;
+}
+.of-ide-tab-utilities {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-left: 8px;
+  border-left: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+}
+.of-icon-btn-sm {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+/* Left Tree Crisp Orange Active Indicator */
+.of-ide-left {
+  width: 224px;
+  min-width: 204px;
+  max-width: 256px;
+}
+.of-ide-tree-item {
+  border-left: 2px solid transparent;
+  border-radius: 0 8px 8px 0;
+  padding: 6px 8px 6px 9px;
+}
+.of-ide-tree-item.active {
+  background: rgba(var(--md-sys-rgb-primary), 0.14);
+  border-left-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-surface);
+}
+.of-active-wt-card {
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: rgba(var(--md-sys-rgb-on-surface), 0.03);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.07);
+}
+
+/* Right Inspector Crisp Proportions */
+.of-ide-right {
+  width: 286px;
+  min-width: 260px;
+}
+.of-ide-right.is-wide {
+  width: 332px;
+  min-width: 290px;
+}
+.of-ide-kv {
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.05);
+  font-size: 12px;
+}
+.of-ide-kv:last-child {
+  border-bottom: none;
+}
+
+/* Clean Sub-tool Pill Bar */
+.of-ide-subbar {
+  padding: 6px 16px;
+  min-height: 38px;
+  border-bottom: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.07);
+  overflow-x: auto;
+}
+.of-ide-subbar .of-tool-pills {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.of-ide-subbar .of-tool-pill {
+  padding: 4px 12px;
+  min-height: 26px;
+  font-size: 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* Concept A Clean Porting Kanban */
+.of-kanban-shell {
+  gap: 10px;
+}
+.of-kanban-top-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+}
+.of-kanban-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.of-kanban-pane-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.of-kanban-board-select {
+  height: 28px;
+  font-size: 12px;
+  padding: 0 8px;
+  max-width: 220px;
+  border-radius: 8px;
+}
+.of-kanban-chip-btn {
+  min-height: 26px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.of-kanban-toolbar-clean {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+}
+.of-kanban-type-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  background: rgba(var(--md-sys-rgb-on-surface), 0.06);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.1);
+}
+.of-kanban-dirty-dot {
+  font-size: 11px;
+  color: var(--of-warn);
+  font-weight: 600;
+}
+.of-kanban-act-btn {
+  appearance: none;
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.12);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  border-radius: 8px;
+  padding: 4px 11px;
+  height: 28px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.of-kanban-act-btn:hover {
+  background: rgba(var(--md-sys-rgb-on-surface), 0.07);
+  color: var(--md-sys-color-on-surface);
+}
+.of-kanban-act-btn.is-danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: var(--of-danger);
+}
+.of-kanban-run-cta {
+  appearance: none;
+  border: 1.5px solid var(--md-sys-color-primary);
+  background: rgba(var(--md-sys-rgb-primary), 0.16);
+  color: var(--md-sys-color-primary);
+  border-radius: 8px;
+  padding: 4px 14px;
+  height: 28px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.of-kanban-run-cta:hover:not(:disabled) {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+.of-kanban-run-cta:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.of-kanban-more-details {
+  font-size: 12px;
+}
+.of-kanban-more-summary {
+  cursor: pointer;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 11.5px;
+  padding: 2px 4px;
+  user-select: none;
+}
+.of-kanban-more-summary:hover {
+  color: var(--md-sys-color-on-surface);
+}
+.of-kanban-more-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+}
+
+/* Crisp Concept A 4-Column Cards */
+.of-kanban-columns {
+  grid-template-columns: repeat(4, minmax(172px, 1fr));
+  min-width: 720px;
+  gap: 10px;
+}
+.of-kanban-col {
+  border-radius: 12px;
+  padding: 10px;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+  max-height: calc(100vh - 285px);
+  min-height: 220px;
+}
+.of-kanban-col-head {
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.06);
+}
+.of-kanban-col-hint {
+  display: none;
+}
+.of-kanban-card {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.1);
+  gap: 8px;
+}
+.of-kanban-card:hover {
+  border-color: rgba(var(--md-sys-rgb-primary), 0.45);
+}
+.of-kanban-card.selected {
+  border: 1.5px solid var(--md-sys-color-primary);
+  background: rgba(var(--md-sys-rgb-primary), 0.08);
+  box-shadow: 0 0 0 1px rgba(var(--md-sys-rgb-primary), 0.22);
+}
+.of-kanban-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.of-kanban-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.of-kanban-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+  background: rgba(var(--md-sys-rgb-on-surface), 0.07);
+}
+.of-kanban-hover-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0.45;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.of-kanban-card:hover .of-kanban-hover-btn,
+.of-kanban-card.selected .of-kanban-hover-btn {
+  opacity: 1;
+}
+.of-kanban-hover-btn:hover:not(:disabled) {
+  background: rgba(var(--md-sys-rgb-primary), 0.16);
+  color: var(--md-sys-color-primary);
+}
+.of-kanban-hover-btn.is-del:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.18);
+  color: var(--of-danger);
+}
+.of-kanban-card-prog {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(var(--md-sys-rgb-on-surface), 0.1);
+  overflow: hidden;
+}
+.of-kanban-card-prog-fill {
+  height: 100%;
+  width: 65%;
+  background: var(--md-sys-color-primary);
+  border-radius: 999px;
+}
+
+.of-kanban-bottom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+}
+
+/* Slimmer Console & Status Strip */
+.of-ide-console-bar {
+  min-height: 30px;
+  padding: 4px 12px;
+}
+.of-ide-mini-chip.active {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  border-color: var(--md-sys-color-primary);
+}
+.of-ide-stat-ok {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.of-task-bar {
+  min-height: 26px;
+  padding: 3px 14px;
+  font-size: 11px;
+  border-top: 1px solid rgba(var(--md-sys-rgb-on-surface), 0.08);
+  background: #141210;
+}
+[data-theme='light'] .of-task-bar {
+  background: var(--md-sys-color-surface-container-low);
+}

@@ -2171,15 +2171,14 @@ export class OmniForgeApp {
     appRoot.innerHTML = `
       <div class="of-ide-shell ${this.sidebarCollapsed ? 'left-collapsed' : ''} ${this.ideRightCollapsed ? 'right-collapsed' : ''}">
         ${renderIdeTopBarHtml(this)}
+        ${renderIdeWorkspaceTabsHtml(this)}
 
         <div class="of-ide-body">
           ${this.sidebarCollapsed ? '' : renderIdeLeftTreeHtml(this)}
 
           <main class="of-main-area of-ide-center">
-            ${renderIdeWorkspaceTabsHtml(this)}
-
             ${
-              sectionTools
+              sectionTools && sectionTools.length > 1
                 ? `<div class="of-ide-subbar">
                     <div class="of-tool-pills" role="tablist" aria-label="${esc(title)}子工具">
                       ${sectionTools
