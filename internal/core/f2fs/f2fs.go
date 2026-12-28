@@ -869,8 +869,11 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 		progress(5, "正在解析 F2FS 超级块、检查点与 NAT 表")
 	}
 
-	var walkDir func(ino uint32, relDir string) error
-	walkDir = func(ino uint32, relDir string) error {
+	var walkDir func(ino uint32, relDir string, depth int) error
+	walkDir = func(ino uint32, relDir string, depth int) error {
+		if depth > 64 {
+			return apperr.New(apperr.CodeCorruptedInput, "F2FS 目录嵌套深度超过安全上限（64 层）。", relDir)
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -915,7 +918,7 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建 F2FS 解包目录失败。", targetPath, err)
 				}
 				res.DirsExtracted++
-				if err := walkDir(ch.ino, childRel); err != nil {
+				if err := walkDir(ch.ino, childRel, depth+1); err != nil {
 					return err
 				}
 
@@ -959,7 +962,7 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 		return nil
 	}
 
-	if err := walkDir(fs.sb.rootIno, ""); err != nil {
+	if err := walkDir(fs.sb.rootIno, "", 0); err != nil {
 		return F2FSExtractResult{}, err
 	}
 

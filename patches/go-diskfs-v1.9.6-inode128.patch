@@ -1,0 +1,118 @@
+diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go
+--- a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go
++++ b/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go
+@@ -225,12 +225,16 @@ func (i *inode) equal(a *inode) bool {
+ 
+ // inodeFromBytes create an inode struct from bytes
+ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+-	// safely make sure it is the min size
+-	if len(b) < int(minInodeSize) {
+-		return nil, fmt.Errorf("inode data too short: %d bytes, must be min %d bytes", len(b), minInodeSize)
++	// Accept both classic 128-byte ext2/ext4 inodes (e.g. Android persist.img) and >=160-byte ext4 inodes.
++	if len(b) < int(ext2InodeSize) {
++		return nil, fmt.Errorf("inode data too short: %d bytes, must be min %d bytes", len(b), ext2InodeSize)
+ 	}
+ 	// only work with the amount of data that is the size of the inode, even if more was passed in
++	if int(sb.inodeSize) > len(b) {
++		return nil, fmt.Errorf("inode data too short: %d bytes, superblock expects %d bytes", len(b), sb.inodeSize)
++	}
+ 	b = b[:sb.inodeSize]
++	hasExt4Extra := len(b) >= int(minInodeSize)
+ 
+ 	// block count, reserved block count and free blocks depends on whether the fs is 64-bit or not
+ 	owner := make([]byte, 4)
+@@ -247,7 +251,9 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+ 	copy(fileSize[0:4], b[0x4:0x8])
+ 	copy(fileSize[4:8], b[0x6c:0x70])
+ 	copy(version[0:4], b[0x24:0x28])
+-	copy(version[4:8], b[0x98:0x9c])
++	if hasExt4Extra {
++		copy(version[4:8], b[0x98:0x9c])
++	}
+ 
+ 	// i_generation (nfs file version)
+ 	iGeneration := binary.LittleEndian.Uint32(b[0x64:0x68])
+@@ -255,26 +261,18 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+ 	fileACLHi := uint32(binary.LittleEndian.Uint16(b[0x76:0x78]))
+ 	extendedAttributeBlock := (uint64(fileACLHi) << 32) | uint64(fileACLLo)
+ 
+-	// get the times
+-	// the structure normally is 0:4 (32 bits) is seconds since the epoch
+-	// The docs say:
+-	// If the inode structure size sb->s_inode_size is larger than 128 bytes and the i_inode_extra field is large
+-	// enough to encompass the respective i_[cma]time_extra field, the ctime, atime, and mtime inode fields are widened
+-	// to 64 bits. Within this "extra" 32-bit field, the lower two bits are used to extend the 32-bit seconds field to
+-	// be 34 bit wide; the upper 30 bits are used to provide nanosecond timestamp accuracy.
+-	//
+-	// Thus, the full 64-bit timestamp value is constructed as follows:
+-	//  original 32 bits (0:4) are seconds. Add (to the left) 2 more bits from the 32
+-	//  the remaining 30 bites are nanoseconds
+ 	accessTimeSeconds := int32(binary.LittleEndian.Uint32(b[0x8:0xc]))
+ 	changeTimeSeconds := int32(binary.LittleEndian.Uint32(b[0xc:0x10]))
+ 	modifyTimeSeconds := int32(binary.LittleEndian.Uint32(b[0x10:0x14]))
+-	createTimeSeconds := int32(binary.LittleEndian.Uint32(b[0x90:0x94]))
+-
+-	accessTimeExtra := binary.LittleEndian.Uint32(b[0x8c:0x90])
+-	changeTimeExtra := binary.LittleEndian.Uint32(b[0x84:0x88])
+-	modifyTimeExtra := binary.LittleEndian.Uint32(b[0x88:0x8c])
+-	createTimeExtra := binary.LittleEndian.Uint32(b[0x94:0x98])
++	var createTimeSeconds int32
++	var accessTimeExtra, changeTimeExtra, modifyTimeExtra, createTimeExtra uint32
++	if hasExt4Extra {
++		createTimeSeconds = int32(binary.LittleEndian.Uint32(b[0x90:0x94]))
++		accessTimeExtra = binary.LittleEndian.Uint32(b[0x8c:0x90])
++		changeTimeExtra = binary.LittleEndian.Uint32(b[0x84:0x88])
++		modifyTimeExtra = binary.LittleEndian.Uint32(b[0x88:0x8c])
++		createTimeExtra = binary.LittleEndian.Uint32(b[0x94:0x98])
++	}
+ 
+ 	decodeTimestamp := func(seconds int32, extra uint32) (int64, int64) {
+ 		// The formula derived from the kernel documentation table is:
+@@ -347,6 +345,12 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+ 		}
+ 	}
+ 
++	var onDiskInodeSize uint16 = ext2InodeSize
++	var projectID uint32
++	if hasExt4Extra {
++		onDiskInodeSize = binary.LittleEndian.Uint16(b[0x80:0x82]) + minInodeSize
++		projectID = binary.LittleEndian.Uint32(b[0x9c:0x100])
++	}
+ 	i := inode{
+ 		number:                 number,
+ 		permissionsGroup:       parseGroupPermissions(mode),
+@@ -362,26 +366,28 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+ 		flags:                  &flags,
+ 		nfsFileVersion:         iGeneration,
+ 		version:                binary.LittleEndian.Uint64(version),
+-		inodeSize:              binary.LittleEndian.Uint16(b[0x80:0x82]) + minInodeSize,
++		inodeSize:              onDiskInodeSize,
+ 		deletionTime:           binary.LittleEndian.Uint32(b[0x14:0x18]),
+ 		accessTime:             time.Unix(atimeSec, atimeNano),
+ 		changeTime:             time.Unix(ctimeSec, ctimeNano),
+ 		modifyTime:             time.Unix(mtimeSec, mtimeNano),
+ 		createTime:             time.Unix(crtimeSec, crtimeNano),
+ 		extendedAttributeBlock: extendedAttributeBlock,
+-		project:                binary.LittleEndian.Uint32(b[0x9c:0x100]),
++		project:                projectID,
+ 		extents:                allExtents,
+ 		blockPointers:          blockPointers,
+ 		linkTarget:             linkTarget,
+ 	}
+ 	// Linux does not maintain inode checksums when metadata_csum is disabled.
+ 	if sb.features.metadataChecksums {
+-		checksum := uint32(binary.LittleEndian.Uint16(b[0x7c:0x7e])) | uint32(binary.LittleEndian.Uint16(b[0x82:0x84]))<<16
+-		// Zero out checksum fields before calculating the checksum.
++		checksum := uint32(binary.LittleEndian.Uint16(b[0x7c:0x7e]))
+ 		b[0x7c] = 0
+ 		b[0x7d] = 0
+-		b[0x82] = 0
+-		b[0x83] = 0
++		if len(b) >= 0x84 {
++			checksum |= uint32(binary.LittleEndian.Uint16(b[0x82:0x84])) << 16
++			b[0x82] = 0
++			b[0x83] = 0
++		}
+ 		actualChecksum := inodeChecksum(b, sb.checksumSeed, number, i.nfsFileVersion)
+ 		if actualChecksum != checksum {
+ 			return nil, fmt.Errorf("checksum mismatch, on-disk %x vs calculated %x", checksum, actualChecksum)

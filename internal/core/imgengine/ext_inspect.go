@@ -275,29 +275,49 @@ func extractKernelReleaseToken(banner string) string {
 	return ""
 }
 
-// kernelReleasesCompatible checks whether a .ko vermagic release matches a boot kernel release,
-// comparing both X.Y.Z base version and GKI androidXX generation if present.
+// kernelReleasesCompatible checks whether a .ko vermagic release matches a boot kernel release.
+// For Android GKI kernels (e.g. 6.6.57-android15-8 vs 6.6.118-android15-8), Google guarantees
+// KMI ABI compatibility within the same <major>.<minor>-android<ver>-<kmi-gen>, so patch level
+// differences are valid and must NOT trigger false-positive mismatches.
 func kernelReleasesCompatible(modRel, kernelRel string) bool {
 	if strings.EqualFold(modRel, kernelRel) {
 		return true
 	}
 	modBase, modRest, _ := strings.Cut(modRel, "-")
 	kerBase, kerRest, _ := strings.Cut(kernelRel, "-")
-	if modBase != kerBase {
-		return false
+	modGKI := extractAndroidKMITag(modRest)
+	kerGKI := extractAndroidKMITag(kerRest)
+	if modGKI != "" && kerGKI != "" {
+		// Require matching major.minor AND matching androidXX[-KMI] generation.
+		return majorMinorOf(modBase) == majorMinorOf(kerBase) && strings.EqualFold(modGKI, kerGKI)
 	}
-	// If both carry an androidNN GKI tag (e.g. android13 vs android14), require them to match!
-	modGKI := extractAndroidGKITag(modRest)
-	kerGKI := extractAndroidGKITag(kerRest)
-	if modGKI != "" && kerGKI != "" && !strings.EqualFold(modGKI, kerGKI) {
+	if modGKI == "" && kerGKI != "" {
+		// Some out-of-tree vendor .ko modules omit the -androidXX-N suffix (e.g. 6.6.57-4k-g...).
+		// Accept matching major.minor when no conflicting GKI generation tag is present.
+		return majorMinorOf(modBase) == majorMinorOf(kerBase)
+	}
+	if modBase != kerBase {
 		return false
 	}
 	return true
 }
 
-func extractAndroidGKITag(s string) string {
-	for _, tok := range strings.Split(strings.ToLower(s), "-") {
+func majorMinorOf(ver string) string {
+	parts := strings.Split(ver, ".")
+	if len(parts) >= 2 {
+		return parts[0] + "." + parts[1]
+	}
+	return ver
+}
+
+func extractAndroidKMITag(s string) string {
+	toks := strings.Split(strings.ToLower(s), "-")
+	for i, tok := range toks {
 		if strings.HasPrefix(tok, "android") && len(tok) > len("android") {
+			// Include trailing numeric KMI generation if present (e.g. android15-8).
+			if i+1 < len(toks) && len(toks[i+1]) > 0 && toks[i+1][0] >= '0' && toks[i+1][0] <= '9' {
+				return tok + "-" + toks[i+1]
+			}
 			return tok
 		}
 	}

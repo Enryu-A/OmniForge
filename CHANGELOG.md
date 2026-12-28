@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-28
+
+### Fixed
+- **真实固件（Xiaomi 15 · HyperOS OS3.0.307.0 / Android 16）实测缺陷修复**：
+  - **支持 128 字节 inode ext4 镜像解包（`persist.img`）**：更新 vendored `go-diskfs` `inodeFromBytes` 并新增补丁 [go-diskfs-v1.9.6-inode128.patch](patches/go-diskfs-v1.9.6-inode128.patch)，支持读取 classic 128B inode（`persist.img` 完整解出 32 文件 / 13 目录）。
+  - **规避 Windows `MAX_PATH` 导致长中文路径 EROFS 解包失败（`system_dlkm_a.img`）**：路径超过 80 字符时自动改用同盘短暂存目录 `<盘符>:\of-etmp\e*` 解压再原子移回，`system_dlkm_a.img` 在深层中文工程路径下完整解出 213 文件 / 71 目录。
+  - **修正 `.ko` `vermagic` 的 Android GKI KMI 兼容规则**：同一 `<major>.<minor>-androidXX-N` 代际允许 patch 号差异（如 `6.6.57-android15-8` 与 `6.6.118-android15-8`），并兼容省略 GKI 后缀的同 `major.minor` 驱动模块；消除官方 `vendor_dlkm_a`（392 个）与 `vendor_boot`（429 个）全部误报。
+  - **修正刷前预检 `preflight` 对双格式 `fstab.qcom` 的红灯误报**：按挂载点聚合并仅检查 `logical` / 系统只读分区，不再把高通/小米同时声明 `ext4` + `erofs` 双行的官方 `fstab.qcom` 或 `/persist`、`/dsp`、`/rescue` 等物理可写分区误判为红灯阻断。
+- **审计任务单中低优先级加固项**：
+  - `scheme_runner`：断点续做校验目录非空（#32）。
+  - `f2fs`：递归深度上限 64 层（#34）。
+  - `erofs_safehost`：递归深度上限 64 层与累计 128 GiB 复制上限（#39）。
+  - `service.go`：`projectLocks` 超 256 项时自动回收空闲锁（#49）。
+  - `devicelog/adb.go`：TCP shell 只读输出超过 2 MiB 明确报错防静默截断（#56）。
+  - `erofslab`：拦截输出镜像位于源工作树内与特殊管道/设备文件（#58）。
+  - `deviceLog.ts`：实时抓取中禁止混入离线日志回放，强开 ADB 诊断补齐 `targetSerial` 守卫（#46）。
+
 ## [2.0.2] - 2026-12-28
 
 ### Fixed

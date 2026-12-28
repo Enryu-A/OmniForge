@@ -427,10 +427,25 @@ func (e *Engine) unpackErofs(
 		return UnpackResult{}, err
 	}
 
-	// Empirical finding: extract.erofs on Cygwin handles Chinese + space parent directories cleanly
-	// when invoked with WorkDir=stagingParent, relative -o stagingName, and LC_ALL=C.UTF-8.
+	// Empirical findings on Cygwin extract.erofs.exe:
+	// 1. Chinese + spaces work cleanly with relative -i/-o and LC_ALL=C.UTF-8.
+	// 2. When LongPathsEnabled=0 on Windows, deep project paths (>80 chars) plus nested
+	//    kernel module trees exceed MAX_PATH (260 chars), causing silent partial failure.
+	//    Stage extraction in a short temp directory when the target path is long.
 	stagingParent := filepath.Dir(workDir)
-	stagingFull, err := os.MkdirTemp(stagingParent, ".erofs-*")
+	if len(stagingParent) > 80 {
+		if vol := filepath.VolumeName(stagingParent); vol != "" {
+			shortRoot := vol + string(filepath.Separator) + "of-etmp"
+			if mkErr := os.MkdirAll(shortRoot, 0o755); mkErr == nil {
+				stagingParent = shortRoot
+			} else if tmpDir := os.TempDir(); len(tmpDir) < len(stagingParent) {
+				stagingParent = tmpDir
+			}
+		} else if tmpDir := os.TempDir(); len(tmpDir) < len(stagingParent) {
+			stagingParent = tmpDir
+		}
+	}
+	stagingFull, err := os.MkdirTemp(stagingParent, "e*")
 	if err != nil {
 		return UnpackResult{}, err
 	}

@@ -174,11 +174,34 @@ func RunAudit(req AuditRequest) AuditReport {
 			avbEnabledCount := 0
 			for _, ff := range files {
 				avbEnabledCount += ff.AVBCount
-				if otherFS != "" {
-					for _, e := range ff.Entries {
-						if strings.EqualFold(e.FsType, otherFS) {
-							mismatchCount++
-						}
+				if otherFS == "" {
+					continue
+				}
+				// Aggregate by mountpoint and check logical/system partitions (skip physical
+				// writable partitions like /mnt/vendor/persist, /vendor/dsp, /mnt/rescue, vm-*).
+				hasTarget := make(map[string]bool)
+				hasOther := make(map[string]bool)
+				for _, e := range ff.Entries {
+					mp := strings.ToLower(strings.TrimSpace(e.MountPoint))
+					if mp == "" {
+						continue
+					}
+					isLogical := strings.Contains(strings.ToLower(e.FsMgrFlags), "logical")
+					isSysMount := mp == "/" || mp == "/system" || mp == "/system_ext" || mp == "/product" ||
+						mp == "/vendor" || mp == "/odm" || mp == "/mi_ext" || mp == "/mnt/vendor/mi_ext" ||
+						mp == "/vendor_dlkm" || mp == "/system_dlkm" || mp == "/odm_dlkm"
+					if !isLogical && !isSysMount {
+						continue
+					}
+					if strings.EqualFold(e.FsType, targetFS) {
+						hasTarget[mp] = true
+					} else if strings.EqualFold(e.FsType, otherFS) {
+						hasOther[mp] = true
+					}
+				}
+				for mp := range hasOther {
+					if !hasTarget[mp] {
+						mismatchCount++
 					}
 				}
 			}
@@ -187,7 +210,7 @@ func RunAudit(req AuditRequest) AuditReport {
 					ID:         "fstab_fs_mismatch",
 					Category:   "fstab 挂载对齐",
 					Status:     "red",
-					Title:      fmt.Sprintf("fstab 中仍有 %d 条 %s 挂载项，与目标格式 %s 不一致！", mismatchCount, otherFS, targetFS),
+					Title:      fmt.Sprintf("fstab 中有 %d 个挂载点仅含 %s（缺少 %s 挂载项）！", mismatchCount, otherFS, targetFS),
 					Detail:     "跨文件系统回打包后若 fstab 未同步修改，设备将在挂载分区阶段直接卡第一屏。",
 					Suggestion: "请点击回打包卡片中的「一键联动修补 fstab」或前往 fstab 修补器同步更新。",
 				})

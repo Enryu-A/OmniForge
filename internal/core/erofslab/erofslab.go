@@ -160,9 +160,15 @@ func (l *Lab) Repack(ctx context.Context, req RepackRequest) (RepackOutcome, err
 	if err != nil {
 		return RepackOutcome{}, err
 	}
+	if relOut, rErr := filepath.Rel(workDir, outImg); rErr == nil && filepath.IsLocal(relOut) {
+		return RepackOutcome{}, apperr.New(apperr.CodeInvalidPath, "回打包输出镜像不能放在源工作树目录内部（会递归包含自身）。", outImg)
+	}
 	if err := filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if m := d.Type(); m&(os.ModeNamedPipe|os.ModeDevice|os.ModeCharDevice|os.ModeSocket) != 0 {
+			return apperr.New(apperr.CodeUnsupportedFormat, "工作树包含不支持的特殊设备或管道文件，已中止回打包。", p)
 		}
 		rel, err := filepath.Rel(workDir, p)
 		if err != nil {

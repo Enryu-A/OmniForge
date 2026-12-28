@@ -1201,6 +1201,10 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     app.render();
   });
   root.querySelector('[data-action="dev-load-replay"]')?.addEventListener('click', async () => {
+    if (app.devLogStatus.capturing) {
+      app.showNotice('请先停止实时抓取，再载入离线日志回放（避免实时流与回放数据混合）。');
+      return;
+    }
     const res = await Backend.loadDeviceLogFileDialog();
     if (res.error) return app.showError(res.error);
     if (!res.data?.sourceFile) return;
@@ -1221,16 +1225,13 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     app.render();
   });
   root.querySelector('[data-action="dev-forceadb-diagnose"]')?.addEventListener('click', async () => {
-    if (!app.devSelectedSerial || app.devForceADBDiagBusy) return;
+    const targetSerial = app.devSelectedSerial;
+    if (!targetSerial || app.devForceADBDiagBusy) return;
     app.devForceADBDiagBusy = true;
     app.render();
     try {
-      const res = await Backend.diagnoseDeviceForceADB(
-        app.devBackend,
-        app.devADBPath,
-        app.devServerAddr,
-        app.devSelectedSerial,
-      );
+      const res = await Backend.diagnoseDeviceForceADB(app.devBackend, app.devADBPath, app.devServerAddr, targetSerial);
+      if (app.devSelectedSerial !== targetSerial) return;
       if (res.error) return app.showError(res.error);
       app.devForceADBDiag = res.data ?? null;
       app.showNotice(res.data?.summary || '强开 ADB 分层体检完成');

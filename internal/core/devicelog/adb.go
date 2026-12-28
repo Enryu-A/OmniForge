@@ -243,9 +243,13 @@ func (c *Client) tcpShellReadOnly(ctx context.Context, serial, shellCmd string) 
 	if err := sendADBCmd(conn, "shell:"+shellCmd); err != nil {
 		return "", err
 	}
-	data, err := io.ReadAll(io.LimitReader(conn, 2<<20))
+	const maxShellBytes = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(conn, maxShellBytes+1))
 	if err != nil {
 		return "", apperr.Wrap(apperr.CodeLogStreamBroken, "读取设备只读输出失败。", shellCmd, err)
+	}
+	if len(data) > maxShellBytes {
+		return "", apperr.New(apperr.CodeLogStreamBroken, "设备只读输出超过 2 MiB 安全上限，已中止以免静默截断。", shellCmd)
 	}
 	return string(data), nil
 }

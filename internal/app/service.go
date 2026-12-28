@@ -415,6 +415,14 @@ func (s *Service) lockProjectContext(ctx context.Context, workTree string) (func
 	}
 	mu, ok := s.projectLocks[key]
 	if !ok {
+		if len(s.projectLocks) > 256 {
+			for k, m := range s.projectLocks {
+				if m.TryLock() {
+					m.Unlock()
+					delete(s.projectLocks, k)
+				}
+			}
+		}
 		mu = &sync.Mutex{}
 		s.projectLocks[key] = mu
 	}

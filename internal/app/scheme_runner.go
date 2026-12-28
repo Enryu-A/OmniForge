@@ -2039,7 +2039,8 @@ func schemeArtifactIntact(path string, expectedSize int64, expectedSHA string) b
 		return false
 	}
 	if fi.IsDir() {
-		return true
+		entries, rErr := os.ReadDir(filepath.Clean(path))
+		return rErr == nil && len(entries) > 0
 	}
 	if expectedSize > 0 && fi.Size() != expectedSize {
 		return false

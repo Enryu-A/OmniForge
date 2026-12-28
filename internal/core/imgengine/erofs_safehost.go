@@ -149,9 +149,15 @@ func (e *Engine) unpackErofsSafeHost(
 
 	copyBuf := make([]byte, 256*1024)
 	var fileCount, dirCount, linkCount int
+	var totalCopied int64
+	const maxErofsCopyBytes int64 = 128 * 1024 * 1024 * 1024
+	const maxErofsDepth = 64
 
-	var walk func(erofsDir string) error
-	walk = func(erofsDir string) error {
+	var walk func(erofsDir string, depth int) error
+	walk = func(erofsDir string, depth int) error {
+		if depth > maxErofsDepth {
+			return apperr.New(apperr.CodeCorruptedInput, "EROFS 目录嵌套深度超过安全上限（64 层）。", erofsDir)
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -192,7 +198,7 @@ func (e *Engine) unpackErofsSafeHost(
 				if err := os.MkdirAll(hostDest, 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地子目录失败。", hostDest, err)
 				}
-				if err := walk(childPath); err != nil {
+				if err := walk(childPath, depth+1); err != nil {
 					return err
 				}
 				continue
@@ -233,9 +239,14 @@ func (e *Engine) unpackErofsSafeHost(
 				_ = srcF.Close()
 				return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地输出文件失败。", hostDest, err)
 			}
-			_, cpErr := io.CopyBuffer(dstF, srcF, copyBuf)
+			nCopied, cpErr := io.CopyBuffer(dstF, io.LimitReader(srcF, maxErofsCopyBytes-totalCopied+1), copyBuf)
 			closeErr := dstF.Close()
 			_ = srcF.Close()
+			totalCopied += nCopied
+			if totalCopied > maxErofsCopyBytes {
+				_ = os.Remove(hostDest)
+				return apperr.New(apperr.CodeCorruptedInput, "EROFS 解压累计体积超过安全上限（128 GiB）。", relPosix)
+			}
 			if cpErr != nil {
 				return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("流式写出 EROFS 文件失败：%s", relPosix), relPosix, cpErr)
 			}
@@ -246,7 +257,7 @@ func (e *Engine) unpackErofsSafeHost(
 		return nil
 	}
 
-	if err := walk("."); err != nil {
+	if err := walk(".", 0); err != nil {
 		return UnpackResult{}, err
 	}
 
