@@ -255,12 +255,18 @@ export class PropEditor {
     this.render();
     if (!this.quickSuitesLoaded) {
       this.quickSuitesLoaded = true;
-      void Backend.listPropQuickPresets?.().then((res) => {
-        if (res.ok && res.data?.length) {
-          this.quickSuites = res.data;
-          this.render();
-        }
-      });
+      void Backend.listPropQuickPresets?.()
+        .then((res) => {
+          if (res?.ok && res.data?.length) {
+            this.quickSuites = res.data;
+            this.render();
+          } else {
+            this.quickSuitesLoaded = false;
+          }
+        })
+        .catch(() => {
+          this.quickSuitesLoaded = false;
+        });
     }
     if (this.workTree && this.discoveredForTree !== this.workTree) {
       void this.discoverPropFiles(true);
@@ -587,8 +593,11 @@ export class PropEditor {
         'click',
         () =>
           void this.perform(async () => {
+            const tree = this.workTree;
             const rel = btn.dataset.propQuick!;
-            this.load(this.unwrap(await Backend.readProp(this.workTree, rel)), true);
+            const data = this.unwrap(await Backend.readProp(tree, rel));
+            if (this.workTree !== tree) return;
+            this.load(data, true);
           }),
       );
     });
@@ -597,7 +606,10 @@ export class PropEditor {
       const rel = (ev.currentTarget as HTMLSelectElement).value;
       if (!rel) return;
       void this.perform(async () => {
-        this.load(this.unwrap(await Backend.readProp(this.workTree, rel)), true);
+        const tree = this.workTree;
+        const data = this.unwrap(await Backend.readProp(tree, rel));
+        if (this.workTree !== tree) return;
+        this.load(data, true);
       });
     });
 
@@ -618,26 +630,35 @@ export class PropEditor {
             if (this.latestWorkTree) this.workTree = this.latestWorkTree;
             else if (!(await this.chooseDirectory())) return;
           }
-          const file = this.unwrap(await Backend.pickPropFile(this.workTree), '');
-          if (file) this.load(this.unwrap(await Backend.readProp(this.workTree, file)), true);
+          const tree = this.workTree;
+          const file = this.unwrap(await Backend.pickPropFile(tree), '');
+          if (file && this.workTree === tree) {
+            const data = this.unwrap(await Backend.readProp(tree, file));
+            if (this.workTree === tree) this.load(data, true);
+          }
         }),
     );
     on(
       'reload',
       () =>
         void this.perform(async () => {
-          if (this.snapshot) this.load(this.unwrap(await Backend.readProp(this.workTree, this.snapshot.path)));
+          const tree = this.workTree;
+          const snap = this.snapshot;
+          if (!snap || !tree) return;
+          const data = this.unwrap(await Backend.readProp(tree, snap.path));
+          if (this.workTree === tree) this.load(data);
         }),
     );
     on(
       'preserve-layout',
       () =>
         void this.perform(async () => {
+          const tree = this.workTree;
           const data = this.snapshot;
-          if (!data) return;
+          if (!data || !tree) return;
           const source = this.unwrap(await Backend.pickImageToolFile(false), '');
-          if (!source) return;
-          this.unwrap(await Backend.exportExt4Layout(this.workTree, data.path, data.sha256, source));
+          if (!source || this.workTree !== tree) return;
+          this.unwrap(await Backend.exportExt4Layout(tree, data.path, data.sha256, source));
           this.notice = '已提交保留布局导出。完成后可在「分区与镜像 → 回打包」区查看成品。';
         }),
     );
@@ -678,10 +699,11 @@ export class PropEditor {
       'restore',
       () =>
         void this.perform(async () => {
-          if (!this.snapshot) return;
-          const data = this.unwrap(
-            await Backend.restoreProp(this.workTree, this.snapshot.path, this.snapshot.sha256, this.revision),
-          );
+          const tree = this.workTree;
+          const snap = this.snapshot;
+          if (!snap || !tree) return;
+          const data = this.unwrap(await Backend.restoreProp(tree, snap.path, snap.sha256, this.revision));
+          if (this.workTree !== tree) return;
           this.load(data);
           this.notice = '已恢复所选版本。';
         }),
@@ -690,8 +712,11 @@ export class PropEditor {
       'export',
       () =>
         void this.perform(async () => {
-          if (!this.snapshot) return;
-          const dest = this.unwrap(await Backend.exportPropHistory(this.workTree, this.snapshot.path), '');
+          const tree = this.workTree;
+          const snap = this.snapshot;
+          if (!snap || !tree) return;
+          const dest = this.unwrap(await Backend.exportPropHistory(tree, snap.path), '');
+          if (this.workTree !== tree) return;
           if (dest) this.notice = `修改记录已导出到 ${dest}`;
         }),
     );
@@ -808,15 +833,20 @@ export class PropEditor {
     root.querySelectorAll<HTMLButtonElement>('[data-prop-quick-suite]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const suite = this.quickSuites.find((s) => s.id === btn.dataset.propQuickSuite);
-        if (!suite || !this.snapshot) return;
+        const startTree = this.workTree;
+        const startSnap = this.snapshot;
+        if (!suite || !startSnap || !startTree) return;
         void this.perform(async () => {
-          let snap = this.snapshot!;
+          let snap = startSnap;
           let applied = 0;
           try {
             for (const [k, v] of Object.entries(suite.props)) {
+              if (this.workTree !== startTree) {
+                throw new Error('已切换分区目录，已中止剩余预设项写入。');
+              }
               const existing = snap.properties.find((r) => r.key === k);
               snap = this.unwrap(
-                await Backend.editProp(this.workTree, snap.path, snap.sha256, {
+                await Backend.editProp(startTree, snap.path, snap.sha256, {
                   line: existing?.line ?? 0,
                   key: k,
                   value: v,
@@ -826,9 +856,11 @@ export class PropEditor {
               applied++;
             }
           } finally {
-            if (applied > 0) this.load(snap);
+            if (applied > 0 && this.workTree === startTree) this.load(snap);
           }
-          this.notice = `已一键套用安全预设「${suite.name}」（逐项写入 ${applied} 项属性，均已记录可逐步撤销历史）。`;
+          if (this.workTree === startTree) {
+            this.notice = `已一键套用安全预设「${suite.name}」（逐项写入 ${applied} 项属性，均已记录可逐步撤销历史）。`;
+          }
         });
       });
     });
@@ -851,11 +883,13 @@ export class PropEditor {
 
   private async save(remove: boolean): Promise<void> {
     const before = this.snapshot;
+    const startTree = this.workTree;
     if (!before) return;
     const edit = { ...this.draft, delete: remove };
     if (remove) edit.value = '';
     await this.perform(async () => {
-      const data = this.unwrap(await Backend.editProp(this.workTree, before.path, before.sha256, edit));
+      const data = this.unwrap(await Backend.editProp(startTree, before.path, before.sha256, edit));
+      if (this.workTree !== startTree) return;
       this.load(data);
       if (data.sha256 !== before.sha256) {
         this.saved = { ...edit, line: edit.line || data.properties.find((row) => row.key === edit.key)?.line || 0 };

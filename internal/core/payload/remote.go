@@ -236,6 +236,12 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 			fmt.Sprintf("range=%d-%d", start, end),
 		)
 	}
+	if cr := strings.TrimSpace(resp.Header.Get("Content-Range")); cr != "" {
+		wantPrefix := fmt.Sprintf("bytes %d-%d/", start, end)
+		if !strings.HasPrefix(strings.ToLower(cr), wantPrefix) {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "远程服务器返回的 Content-Range 与请求区间不符，已中止提取以防镜像损坏。", fmt.Sprintf("want=%s got=%s", wantPrefix, cr))
+		}
+	}
 	buf := make([]byte, wantLen)
 	n, rErr := io.ReadFull(resp.Body, buf)
 	r.reqCount.Add(1)

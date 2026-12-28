@@ -289,19 +289,32 @@ func UnpackArchive(
 		outSHA := sha256.New()
 		mw := io.MultiWriter(outFile, outSHA)
 		var outBytes int64
+		const maxOdinMemberBytes int64 = 64 * 1024 * 1024 * 1024 // 64 GiB per member
 		if shouldDecomp {
 			n, lzHdr, dErr := DecompressLZ4Frame(mw, tr)
-			_ = outFile.Close()
+			closeErr := outFile.Close()
 			if dErr != nil {
 				_ = os.Remove(destPath)
 				return OdinUnpackResult{}, dErr
+			}
+			if closeErr != nil {
+				_ = os.Remove(destPath)
+				return OdinUnpackResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "写入解压成员文件失败。", destPath, closeErr)
+			}
+			if n > maxOdinMemberBytes {
+				_ = os.Remove(destPath)
+				return OdinUnpackResult{}, apperr.New(apperr.CodeCorruptedInput, "LZ4 解压成员超过安全上限（64 GiB）。", hdr.Name)
 			}
 			outBytes = n
 			meta.LZ4Header = &lzHdr
 			meta.Decompressed = true
 		} else {
-			n, cErr := io.Copy(mw, tr)
+			n, cErr := io.Copy(mw, io.LimitReader(tr, maxOdinMemberBytes+1))
 			closeErr := outFile.Close()
+			if n > maxOdinMemberBytes {
+				_ = os.Remove(destPath)
+				return OdinUnpackResult{}, apperr.New(apperr.CodeCorruptedInput, "三星归档成员超过安全上限（64 GiB）。", hdr.Name)
+			}
 			if cErr != nil || closeErr != nil {
 				_ = os.Remove(destPath)
 				if cErr != nil {

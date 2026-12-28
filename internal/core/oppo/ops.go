@@ -248,6 +248,10 @@ func UnpackOPS(ctx context.Context, inputPath, outDir string, opts KeyOptions, p
 	}
 
 	seenRel := make(map[string]bool, len(doc.Entries))
+	type byteSpan struct{ start, end int64 }
+	var seenSpans []byteSpan
+	var totalBytes int64
+	const maxExtractBytes int64 = 128 * 1024 * 1024 * 1024
 	for i := range doc.Entries {
 		e := &doc.Entries[i]
 		if progress != nil {
@@ -262,7 +266,23 @@ func UnpackOPS(ctx context.Context, inputPath, outDir string, opts KeyOptions, p
 		if e.Offset < 0 || e.FileSize < 0 || e.Offset > footer.XMLOffset || e.FileSize > footer.XMLOffset-e.Offset {
 			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OPS 成员 %s 偏移越界。", e.RelativePath), "")
 		}
+		if e.FileSize > 0 {
+			sp := byteSpan{start: e.Offset, end: e.Offset + e.FileSize}
+			for _, prev := range seenSpans {
+				if sp.start < prev.end && prev.start < sp.end {
+					return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OPS 成员 %s 与其他条目区间重叠。", e.RelativePath), e.RelativePath)
+				}
+			}
+			seenSpans = append(seenSpans, sp)
+		}
+		if totalBytes > maxExtractBytes-e.FileSize {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "OPS 解压总大小超过安全上限（128 GiB）。", e.RelativePath)
+		}
+		totalBytes += e.FileSize
 		dest := filepath.Join(imagesDir, filepath.FromSlash(e.RelativePath))
+		if fi, lErr := os.Lstat(dest); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return nil, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", dest)
+		}
 		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, 0, nil, nil, dest)
 		if sErr != nil {
 			return nil, sErr

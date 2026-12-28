@@ -307,8 +307,8 @@ export class OmniForgeApp {
   public portingConfirmDeleteId = '';
   public portingDirty = false;
   public portingSaving = false;
-  private portingSavePromise: Promise<void> | null = null;
-  private portingMutationSeq = 0;
+  public portingSavePromise: Promise<void> | null = null;
+  public portingMutationSeq = 0;
   public ideRightCollapsed = false;
   public ideConsoleOpen = true;
   public ideConsoleLevel: 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' = 'ALL';
@@ -1188,7 +1188,22 @@ export class OmniForgeApp {
       });
       Backend.onPortingUpdated((updatedBoard) => {
         const idx = this.portingBoards.findIndex((b) => b.id === updatedBoard.id);
-        if (idx >= 0) {
+        const isActiveDirty = updatedBoard.id === this.portingActiveBoardId && this.portingDirty;
+        if (isActiveDirty) {
+          // Preserve local unsaved edits; only reflect runner status & lastRun without clobbering config.
+          const local = idx >= 0 ? this.portingBoards[idx] : null;
+          if (local) {
+            local.runState = updatedBoard.runState;
+            for (const remoteCard of updatedBoard.cards) {
+              const lc = local.cards.find((c) => c.id === remoteCard.id);
+              if (lc) {
+                lc.status = remoteCard.status;
+                if (remoteCard.lastRun) lc.lastRun = remoteCard.lastRun;
+                if (remoteCard.snapshotId) lc.snapshotId = remoteCard.snapshotId;
+              }
+            }
+          }
+        } else if (idx >= 0) {
           this.portingBoards[idx] = updatedBoard;
         } else {
           this.portingBoards.unshift(updatedBoard);
@@ -1816,7 +1831,17 @@ export class OmniForgeApp {
         this.portingCatalog = catRes.data;
       }
       if (boardsRes.ok && boardsRes.data) {
-        this.portingBoards = boardsRes.data;
+        const activeId = this.portingActiveBoardId;
+        const localActive =
+          this.portingDirty && activeId ? this.portingBoards.find((b) => b.id === activeId) : undefined;
+        if (localActive && !force) {
+          this.portingBoards = boardsRes.data.map((b) => (b.id === activeId ? localActive : b));
+          if (!this.portingBoards.some((b) => b.id === activeId)) {
+            this.portingBoards.unshift(localActive);
+          }
+        } else {
+          this.portingBoards = boardsRes.data;
+        }
         if (!this.portingActiveBoardId || !this.portingBoards.some((b) => b.id === this.portingActiveBoardId)) {
           this.portingActiveBoardId = this.portingBoards[0]?.id || '';
         }
@@ -1834,6 +1859,9 @@ export class OmniForgeApp {
   }
 
   public async createPortingBoardFromTemplate(templateType: PortingType): Promise<void> {
+    if (this.portingDirty || this.portingSavePromise) {
+      await this.saveActivePortingBoard(false);
+    }
     const res = await Backend.createPortingBoardFromTemplate(templateType, '');
     if (!res.ok || !res.data) {
       if (res.error) this.showError(res.error);
@@ -1953,6 +1981,7 @@ export class OmniForgeApp {
     if (this.portingSelectedCardId && !prev.cards.some((c) => c.id === this.portingSelectedCardId)) {
       this.portingSelectedCardId = '';
     }
+    this.portingMutationSeq++;
     this.portingDirty = true;
     this.render();
     this.schedulePortingAutoSave();
@@ -1966,6 +1995,7 @@ export class OmniForgeApp {
     const next = JSON.parse(nextRaw) as PortingBoard;
     const idx = this.portingBoards.findIndex((b) => b.id === active.id);
     if (idx >= 0) this.portingBoards[idx] = next;
+    this.portingMutationSeq++;
     this.portingDirty = true;
     this.render();
     this.schedulePortingAutoSave();
@@ -1994,22 +2024,28 @@ export class OmniForgeApp {
     }
     const runSave = async () => {
       this.portingSaving = true;
+      const targetBoardId = active.id;
       const seqAtStart = this.portingMutationSeq;
       try {
-        const current = this.getActivePortingBoard();
+        const current = this.portingBoards.find((b) => b.id === targetBoardId);
         if (!current) return;
         const res = await Backend.savePortingBoard(current);
         if (!res.ok || !res.data) {
+          this.portingDirty = true;
           if (notify && res.error) this.showError(res.error);
           return;
         }
-        if (this.portingMutationSeq === seqAtStart) {
+        if (targetBoardId === this.portingActiveBoardId) {
+          if (this.portingMutationSeq === seqAtStart) {
+            const idx = this.portingBoards.findIndex((b) => b.id === res.data.id);
+            if (idx >= 0) this.portingBoards[idx] = res.data;
+            this.portingDirty = false;
+          } else {
+            this.schedulePortingAutoSave();
+          }
+        } else {
           const idx = this.portingBoards.findIndex((b) => b.id === res.data.id);
           if (idx >= 0) this.portingBoards[idx] = res.data;
-          this.portingDirty = false;
-        } else {
-          // Newer local edits occurred while save was in flight: keep local edits and persist again.
-          this.schedulePortingAutoSave();
         }
         if (notify) {
           this.showNotice(`已保存移植看板「${res.data.name}」。`);

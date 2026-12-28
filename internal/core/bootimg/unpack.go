@@ -245,6 +245,9 @@ func UnpackToDir(imagePath, outputDir string) (UnpackDirResult, error) {
 					if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 						return UnpackDirResult{}, err
 					}
+					if fi, lErr := os.Lstat(targetPath); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+						return UnpackDirResult{}, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", targetPath)
+					}
 					if err := os.WriteFile(targetPath, e.Data, 0o644); err != nil {
 						return UnpackDirResult{}, err
 					}

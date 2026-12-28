@@ -365,6 +365,9 @@ func applySingleSparseFile(
 				}
 				remZero := outBytes
 				for remZero > 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, apperr.Wrap(apperr.CodeTaskCancelled, "Sparse CRC 计算已取消。", "", err)
+					}
 					step := int64(len(zeroBuf))
 					if remZero < step {
 						step = remZero

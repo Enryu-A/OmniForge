@@ -171,6 +171,7 @@ func EscapeFileContextPath(posixPath string) string {
 func ParseFsConfig(content, partitionName string) map[string]FsConfigEntry {
 	out := make(map[string]FsConfigEntry)
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -248,6 +249,7 @@ func ParseFileContexts(content, partitionName string) (map[string]string, []RawC
 	var patterns []RawContextLine
 
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {

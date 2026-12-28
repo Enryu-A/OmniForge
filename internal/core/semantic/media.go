@@ -105,6 +105,13 @@ func MakeThumbnailDataURL(raw []byte, maxDim int) (dataURL string, origW, origH 
 	if maxDim <= 0 {
 		maxDim = maxThumbDimension
 	}
+	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw))
+	if cfgErr != nil {
+		return "", 0, 0, "", cfgErr
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 8192 || cfg.Height > 8192 || int64(cfg.Width)*int64(cfg.Height) > 32_000_000 {
+		return "", cfg.Width, cfg.Height, "", fmt.Errorf("image dimensions out of safe bounds: %dx%d", cfg.Width, cfg.Height)
+	}
 	img, fmtName, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return "", 0, 0, "", err

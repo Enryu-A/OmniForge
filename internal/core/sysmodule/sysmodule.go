@@ -89,20 +89,28 @@ type UniversalModuleResult struct {
 
 var validModuleIDPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
-// normalizePartitionName strips A/B slot suffixes and normalizes casing.
+// normalizePartitionName strips A/B slot suffixes, normalizes casing, and rejects path traversal.
 func normalizePartitionName(partition string) string {
 	p := strings.ToLower(strings.TrimSpace(partition))
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.Trim(p, "/")
 	p = strings.TrimSuffix(p, "_a")
 	p = strings.TrimSuffix(p, "_b")
-	p = strings.Trim(p, "/")
+	if p == "" || p == "." || p == ".." || strings.ContainsAny(p, "/:") || strings.ContainsRune(p, 0) {
+		return ""
+	}
 	return p
 }
 
 // MapModuleDestPath maps a worktree-relative POSIX file path to its target path inside a
 // Magisk / KernelSU / APatch module ZIP (e.g. system/..., system/product/..., system/vendor/...).
 func MapModuleDestPath(partition, relPath string) string {
-	clean := path.Clean(strings.TrimLeft(filepath.ToSlash(strings.TrimSpace(relPath)), "/"))
-	if clean == "" || clean == "." {
+	raw := strings.TrimLeft(filepath.ToSlash(strings.TrimSpace(relPath)), "/")
+	if raw == "" || strings.Contains(raw, ":") || strings.ContainsRune(raw, 0) {
+		return ""
+	}
+	clean := path.Clean(raw)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return ""
 	}
 	part := normalizePartitionName(partition)

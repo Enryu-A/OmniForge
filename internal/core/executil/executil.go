@@ -151,12 +151,12 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		if len(req.Env) > 0 {
 			cmd.Env = append(os.Environ(), req.Env...)
 		}
-		cmd.Stdout = &stdoutBuf
-		cmd.Stderr = &stderrBuf
-		if req.OutputLimit > 0 {
-			cmd.Stdout = &cappedOutput{buffer: &stdoutBuf, limit: req.OutputLimit}
-			cmd.Stderr = &cappedOutput{buffer: &stderrBuf, limit: req.OutputLimit}
+		limit := req.OutputLimit
+		if limit <= 0 {
+			limit = 16 * 1024 * 1024 // Default 16 MiB cap to avoid unbounded memory growth
 		}
+		cmd.Stdout = &cappedOutput{buffer: &stdoutBuf, limit: limit}
+		cmd.Stderr = &cappedOutput{buffer: &stderrBuf, limit: limit}
 		attempts++
 		runErr = runPlatformCmd(cmd)
 		if cmd.Process != nil {

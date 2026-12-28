@@ -476,7 +476,22 @@ func (l *Logger) Subscribe(bufferSize int) (<-chan Entry, func()) {
 		bufferSize = 256
 	}
 	ch := make(chan Entry, bufferSize)
+	l.mu.RLock()
+	closed := l.closed
+	l.mu.RUnlock()
+	if closed {
+		close(ch)
+		return ch, func() {}
+	}
 	l.subMu.Lock()
+	l.mu.RLock()
+	closed = l.closed
+	l.mu.RUnlock()
+	if closed {
+		l.subMu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	l.nextSubID++
 	id := l.nextSubID
 	l.subscribers[id] = ch

@@ -74,7 +74,14 @@ func (s *Service) PullDeviceConfigForDiff(backend, adbPath, serverAddr, serial, 
 			break
 		}
 	}
-	dst := filepath.Join(outDir, filepath.FromSlash(rel))
+	cleanRel := filepath.Clean(filepath.FromSlash(rel))
+	if rel == "" || !filepath.IsLocal(cleanRel) || strings.Contains(rel, ":") || strings.ContainsRune(rel, 0) {
+		return errResp[string](s.logger, "devicelog", apperr.New(apperr.CodeInvalidPath, "非法的实机文件路径，已拦截潜在路径穿越。", remotePath))
+	}
+	dst := filepath.Join(outDir, cleanRel)
+	if relCheck, rErr := filepath.Rel(outDir, dst); rErr != nil || !filepath.IsLocal(relCheck) {
+		return errResp[string](s.logger, "devicelog", apperr.New(apperr.CodeInvalidPath, "目标路径超出允许的输出目录。", remotePath))
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return errResp[string](s.logger, "devicelog", err)
 	}
@@ -109,6 +116,8 @@ func (s *Service) SaveWirelessADB(addr, label string) Response[[]WirelessADBReco
 	if addr == "" {
 		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.New(apperr.CodeInvalidPath, "请输入无线 ADB 地址（IP:端口）。", ""))
 	}
+	s.hashMu.Lock()
+	defer s.hashMu.Unlock()
 	var list []WirelessADBRecord
 	_ = s.readDataJSON(wirelessADBRelPath, &list)
 	next := []WirelessADBRecord{{
@@ -131,6 +140,8 @@ func (s *Service) SaveWirelessADB(addr, label string) Response[[]WirelessADBReco
 }
 
 func (s *Service) DeleteWirelessADB(addr string) Response[[]WirelessADBRecord] {
+	s.hashMu.Lock()
+	defer s.hashMu.Unlock()
 	var list []WirelessADBRecord
 	_ = s.readDataJSON(wirelessADBRelPath, &list)
 	next := make([]WirelessADBRecord, 0, len(list))
@@ -157,33 +168,23 @@ func (s *Service) CheckPortingELFDependencies(targetRoot, donorRoot string, spec
 }
 
 func (s *Service) CancelPortingRun(boardID string) Response[bool] {
+	targetBoard := strings.TrimSpace(boardID)
 	cancelled := false
 	for _, t := range s.queue.List() {
 		if (t.Status == taskqueue.StatusRunning || t.Status == taskqueue.StatusQueued) &&
 			(t.Kind == "porting_run" || t.Kind == "porting_board" || t.Kind == "porting_card") {
+			if targetBoard != "" {
+				mappedBoard, ok := s.portingTaskBoards.Load(t.ID)
+				if !ok || mappedBoard.(string) != targetBoard {
+					continue
+				}
+			}
 			if err := s.queue.Cancel(t.ID); err == nil {
 				cancelled = true
 			}
 		}
 	}
-	if s.portingStore != nil && strings.TrimSpace(boardID) != "" {
-		s.workspaceMu.Lock()
-		var saved porting.Board
-		var emit bool
-		if b, err := s.portingStore.Get(boardID); err == nil && b.RunState != nil && b.RunState.Running {
-			b.RunState.Running = false
-			b.RunState.CurrentCardID = ""
-			b.RunState.LastMessage = "用户已手动停止执行"
-			if sv, sErr := s.portingStore.Save(b); sErr == nil {
-				saved = sv
-				emit = true
-			}
-		}
-		s.workspaceMu.Unlock()
-		if emit {
-			s.emitEvent("porting:updated", saved)
-		}
-	}
+	// Do not mutate Running=false directly here; let the runner goroutine persist terminal state cleanly.
 	return okResp(cancelled)
 }
 
@@ -400,16 +401,22 @@ func (s *Service) PickMultipleSchemeInputs() Response[[]string] {
 }
 
 func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, outputRoot string) Response[string] {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	if s.schemeStore == nil {
 		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeInternalError, "方案仓库未初始化。", ""))
 	}
 	if strings.TrimSpace(schemeID) == "" || len(inputPaths) == 0 {
 		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeInvalidPath, "批量方案执行需要指定方案 ID 与至少 1 个固件输入。", ""))
 	}
+	if !s.schemeBatchActive.CompareAndSwap(false, true) {
+		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeBlocked, "已有批量方案任务正在执行，请等待完成后再提交新批次（防止多批次并发占满工作线程）。", schemeID))
+	}
 	if strings.TrimSpace(outputRoot) == "" {
 		outputRoot = s.settingsMgr.Get().Paths.ProjectsDir
 	}
 	id, err := s.queue.Submit("scheme_batch", fmt.Sprintf("批量方案执行（%d 份固件）", len(inputPaths)), func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
+		defer s.schemeBatchActive.Store(false)
 		batch := SchemeBatchReport{
 			SchemeID: schemeID,
 			Total:    len(inputPaths),
@@ -495,6 +502,7 @@ func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, ou
 		return batch, nil
 	})
 	if err != nil {
+		s.schemeBatchActive.Store(false)
 		return errResp[string](s.logger, "scheme", err)
 	}
 	return okResp(id)

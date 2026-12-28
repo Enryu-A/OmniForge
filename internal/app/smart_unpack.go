@@ -713,6 +713,9 @@ func (s *Service) smartUnpackFileList(
 	if groupedWorkspace {
 		writeWorkspaceGuide(baseOutDir, res)
 	}
+	if res.Total > 0 && res.UnpackedCount == 0 && res.ExtractedCount == 0 && res.FailedCount > 0 {
+		return res, apperr.New(apperr.CodeImageUnpackFailed, fmt.Sprintf("全部 %d 个待处理条目均解包失败，详情请查看日志。", res.FailedCount), sourceLabel)
+	}
 	reportSub(1, fmt.Sprintf("智能解包完成：已解包 %d / 仅保留 %d / 失败 %d", res.UnpackedCount, res.ExtractedCount, res.FailedCount))
 	s.logger.LogSpan(
 		"smart_unpack",

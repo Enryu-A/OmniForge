@@ -228,6 +228,16 @@ func parsePayloadHeader(src *payloadSource) (*parsedHeader, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(manifest.Partitions) > 256 {
+		return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 分区条目数过多：%d（上限 256）。", len(manifest.Partitions)), "")
+	}
+	totalOps := 0
+	for _, pu := range manifest.Partitions {
+		totalOps += len(pu.Operations)
+		if totalOps > 500_000 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "payload.bin 操作条目总数超过安全上限（500000）。", pu.PartitionName)
+		}
+	}
 	manifestSum := sha256.Sum256(manifestRaw)
 	return &parsedHeader{
 		formatVersion:         ver,
@@ -360,9 +370,19 @@ func ExtractPartitions(ctx context.Context, inputPath string, partitionNames []s
 
 	cleanOut := filepath.Clean(outDir)
 	var estimatedBytes uint64
+	const maxTotalPayloadOut uint64 = 128 * 1024 * 1024 * 1024 // 128 GiB hard cap
 	for _, pu := range selected {
 		if pu.NewPartitionInfo != nil {
 			estimatedBytes += pu.NewPartitionInfo.Size
+		} else {
+			for _, op := range pu.Operations {
+				for _, ext := range op.DstExtents {
+					estimatedBytes += ext.NumBlocks * uint64(ph.manifest.BlockSize)
+				}
+			}
+		}
+		if estimatedBytes > maxTotalPayloadOut {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "payload.bin 待提取分区总大小超过安全上限（128 GiB）。", pu.PartitionName)
 		}
 	}
 	if err := sysinfo.CheckRequiredDiskSpace(cleanOut, estimatedBytes, "提取 payload.bin 分区"); err != nil {
@@ -769,7 +789,10 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
 		if ew.extIdx >= len(ew.extents) {
-			// AOSP allows trailing block padding at the end of the last extent.
+			if int64(len(p)) > ew.blockSize {
+				return total, apperr.New(apperr.CodeCorruptedInput, "payload 操作解压输出长度超出目标 extent 容量。", "")
+			}
+			// AOSP allows trailing sub-block padding at the end of the last extent.
 			return total + len(p), nil
 		}
 		ext := ew.extents[ew.extIdx]
@@ -800,15 +823,32 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len() < c.max {
+		rem := c.max - c.buf.Len()
+		if len(p) <= rem {
+			c.buf.Write(p)
+		} else {
+			c.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
 func decodeXZWithExternal(ctx context.Context, xzBin string, dst io.Writer, src io.Reader) error {
 	cmd := exec.CommandContext(ctx, xzBin, "-dc")
 	configureHiddenCmd(cmd)
 	cmd.Stdin = src
 	cmd.Stdout = dst
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &cappedBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return apperr.Wrap(apperr.CodeToolNonZeroExit, "外部 xz 解压器返回错误。", stderr.String(), err)
+		return apperr.Wrap(apperr.CodeToolNonZeroExit, "外部 xz 解压器返回错误。", stderr.buf.String(), err)
 	}
 	return nil
 }
@@ -844,6 +884,7 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 	var blobs []blobChunk
 	var dataCursor uint64
 	partSummaries := make([]PartitionSummary, 0, len(partitionPaths))
+	seenPartNames := make(map[string]bool, len(partitionPaths))
 	buf := make([]byte, 1<<20)
 
 	for i, rawPath := range partitionPaths {
@@ -861,6 +902,11 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 			return nil, apperr.New(apperr.CodeInvalidPath, "输入必须是普通分区镜像文件。", cleanPath)
 		}
 		partName := strings.TrimSuffix(filepath.Base(cleanPath), filepath.Ext(cleanPath))
+		if seenPartNames[strings.ToLower(partName)] {
+			_ = f.Close()
+			return nil, apperr.New(apperr.CodeInvalidPath, fmt.Sprintf("检测到重复的分区名：%s（已拒绝生成冲突的 payload.bin）。", partName), cleanPath)
+		}
+		seenPartNames[strings.ToLower(partName)] = true
 		if progress != nil {
 			progress(10+40*float64(i)/float64(len(partitionPaths)), fmt.Sprintf("正在索引分区 %s (%d/%d)", partName, i+1, len(partitionPaths)))
 		}

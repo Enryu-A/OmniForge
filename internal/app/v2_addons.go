@@ -60,6 +60,8 @@ func (s *Service) BuildComparePortingRules(
 // ===== A3: One-Click Slim & Repack =====
 
 func (s *Service) RunWorkTreeSlimAndRepack(workTree string, relPaths []string) Response[string] {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	if strings.TrimSpace(workTree) == "" {
 		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeInvalidPath, "请先选择已解包分区目录。", ""))
 	}
@@ -80,7 +82,11 @@ func (s *Service) RunWorkTreeSlimAndRepack(workTree string, relPaths []string) R
 		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeUnsupportedFormat,
 			fmt.Sprintf("当前分区文件系统为 %q，纯瘦身回打包仅支持 ext4 或 erofs 分区。", fsType), proj.WorkTree))
 	}
+	if !s.slimRepackActive.CompareAndSwap(false, true) {
+		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeBlocked, "已有纯瘦身重打任务正在执行，请等待完成后再提交。", proj.WorkTree))
+	}
 	id, err := s.queue.Submit("slim_repack", "纯瘦身重打 · "+partName, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
+		defer s.slimRepackActive.Store(false)
 		rep.Report(15, fmt.Sprintf("正在按清单精简 %d 项预装应用…", len(relPaths)))
 		unlock := s.lockProject(proj.WorkTree)
 		rmRes, rErr := debloat.RemoveFromWorkTree(ctx, proj.WorkTree, partName, relPaths)
@@ -114,18 +120,24 @@ func (s *Service) RunWorkTreeSlimAndRepack(workTree string, relPaths []string) R
 			}
 			repackTaskID = r.Data
 		}
-		rep.Report(100, fmt.Sprintf("已精简 %d 项并提交回打包任务", rmRes.RemovedCount))
+		rep.Report(75, fmt.Sprintf("已提交 %s 回打包任务，正在等待回打包完成…", strings.ToUpper(fsType)))
+		repackStatus, repackMsg := s.waitForTaskTerminal(ctx, repackTaskID)
+		if repackStatus != taskqueue.StatusSucceeded {
+			return nil, apperr.New(apperr.CodeInternalError, fmt.Sprintf("精简已完成，但回打包失败：%s", firstNonEmptyStr(repackMsg, string(repackStatus))), repackTaskID)
+		}
+		rep.Report(100, fmt.Sprintf("已精简 %d 项并完成回打包", rmRes.RemovedCount))
 		return map[string]any{
 			"partition":    partName,
 			"filesystem":   fsType,
 			"removedCount": rmRes.RemovedCount,
 			"freedBytes":   rmRes.FreedBytes,
 			"repackTaskId": repackTaskID,
-			"summary": fmt.Sprintf("已精简 %d 项（释放 %s）并自动提交 %s 回打包（%s.img）",
+			"summary": fmt.Sprintf("已精简 %d 项（释放 %s）并完成 %s 回打包（%s.img）",
 				rmRes.RemovedCount, sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes))), strings.ToUpper(fsType), partName),
 		}, nil
 	})
 	if err != nil {
+		s.slimRepackActive.Store(false)
 		return errResp[string](s.logger, "debloat", err)
 	}
 	return okResp(id)
@@ -337,6 +349,8 @@ func (s *Service) AutoFixCrossFSFstab(fstabRootDir, partitionName, targetFS stri
 	}
 
 	var firstErr error
+	res.MatchedFiles = []string{}
+	patchedFiles := 0
 	for _, f := range files {
 		hasMatch := false
 		for _, e := range f.Entries {
@@ -371,6 +385,9 @@ func (s *Service) AutoFixCrossFSFstab(fstabRootDir, partitionName, targetFS stri
 				}
 				continue
 			}
+			if pRes.ChangedLines > 0 {
+				patchedFiles++
+			}
 			res.ChangedLines += pRes.ChangedLines
 		}
 	}
@@ -383,8 +400,11 @@ func (s *Service) AutoFixCrossFSFstab(fstabRootDir, partitionName, targetFS stri
 			res.Summary = fmt.Sprintf("目录 %s 的 %d 个 fstab 文件中未找到 %s (%s) 挂载项，未修改任何文件。",
 				filepath.Base(fstabRootDir), len(files), firstNonEmptyStr(basePart, "目标分区"), fromFS)
 		} else {
-			res.Summary = fmt.Sprintf("已在 %s 联动修补 %d 个 fstab 文件（%s → %s，共更新 %d 行，原文件已生成 .bak）",
-				filepath.Base(fstabRootDir), len(res.MatchedFiles), fromFS, targetFS, res.ChangedLines)
+			res.Summary = fmt.Sprintf("已在 %s 联动修补 %d/%d 个 fstab 文件（%s → %s，共更新 %d 行，原文件已生成 .bak）",
+				filepath.Base(fstabRootDir), patchedFiles, len(res.MatchedFiles), fromFS, targetFS, res.ChangedLines)
+			if firstErr != nil {
+				res.Summary += "（部分文件修补失败，详情见日志）"
+			}
 		}
 	} else {
 		if len(res.MatchedFiles) == 0 {
@@ -765,6 +785,8 @@ type BatchAVBPartitionUpdate struct {
 }
 
 func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPartitionUpdate, keyPath, keySHA256, outputRoot string) Response[string] {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	if strings.TrimSpace(vbmetaPath) == "" || len(updates) == 0 || strings.TrimSpace(keyPath) == "" {
 		return errResp[string](s.logger, "avb", apperr.New(apperr.CodeInvalidPath, "批量链式重签需要指定源 vbmeta.img、至少一个替换分区镜像与 RSA 签名私钥。", ""))
 	}

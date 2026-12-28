@@ -158,6 +158,12 @@ func (s *Service) DeleteTaskCheckpoint(id string) Response[bool] {
 	if s.checkpoints == nil {
 		return okResp(false)
 	}
+	s.cpMu.Lock()
+	_, active := s.activeCheckpoints[id]
+	s.cpMu.Unlock()
+	if active {
+		return errResp[bool](s.logger, "checkpoint", apperr.New(apperr.CodeBlocked, "该断点正在被运行中的任务占用，请等待任务结束或取消后再删除。", id))
+	}
 	if err := s.checkpoints.Delete(id); err != nil {
 		return errResp[bool](s.logger, "checkpoint", err)
 	}

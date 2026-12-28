@@ -549,6 +549,10 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 
 	hasSuperMap := false
 	seenRel := make(map[string]bool, len(doc.Entries))
+	type byteSpan struct{ start, end int64 }
+	var seenSpans []byteSpan
+	var totalBytes int64
+	const maxExtractBytes int64 = 128 * 1024 * 1024 * 1024 // 128 GiB hard cap
 	for i := range doc.Entries {
 		e := &doc.Entries[i]
 		if progress != nil {
@@ -563,7 +567,23 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 		if e.Offset < 0 || e.FileSize < 0 || e.Offset > footer.XMLOffset || e.FileSize > footer.XMLOffset-e.Offset {
 			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OFP 成员 %s 偏移越界。", e.RelativePath), fmt.Sprintf("off=%d size=%d xmlOff=%d", e.Offset, e.FileSize, footer.XMLOffset))
 		}
+		if e.FileSize > 0 {
+			sp := byteSpan{start: e.Offset, end: e.Offset + e.FileSize}
+			for _, prev := range seenSpans {
+				if sp.start < prev.end && prev.start < sp.end {
+					return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OFP 成员 %s 与其他条目数据区间重叠。", e.RelativePath), e.RelativePath)
+				}
+			}
+			seenSpans = append(seenSpans, sp)
+		}
+		if totalBytes > maxExtractBytes-e.FileSize {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "OFP 解压总大小超过安全上限（128 GiB）。", e.RelativePath)
+		}
+		totalBytes += e.FileSize
 		destPath := filepath.Join(imagesDir, filepath.FromSlash(e.RelativePath))
+		if fi, lErr := os.Lstat(destPath); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return nil, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", destPath)
+		}
 		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, e.EncryptLength, prof.Key, prof.IV, destPath)
 		if sErr != nil {
 			return nil, sErr
@@ -602,7 +622,7 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 		Entries:         doc.Entries,
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
 		return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存 OFP 解包清单。", manifestPath, err)
 	}
 	if progress != nil {

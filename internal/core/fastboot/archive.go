@@ -263,7 +263,16 @@ func inspectArchive(ctx context.Context, source, scratch string, progress func(i
 	)
 	checksums := make(map[string][]byte)
 	var checksumBytes int64
+	visitCount := 0
+	const maxTarEntries = 100_000
 	visit := func(hdr *tar.Header, body io.Reader) error {
+		visitCount++
+		if visitCount > maxTarEntries {
+			return apperr.New(apperr.CodeCorruptedInput, "线刷包 tar 条目数超过安全上限（100000）。", source)
+		}
+		if hdr.Typeflag == tar.TypeGNUSparse || hdr.Typeflag == 'S' {
+			return apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU sparse 格式的 tar 成员，已拦截潜在膨胀攻击。", hdr.Name)
+		}
 		member, ok := regularMember(hdr)
 		if !ok {
 			return nil

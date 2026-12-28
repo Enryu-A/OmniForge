@@ -201,11 +201,23 @@ func (s *SnapshotStore) Restore(boardID, snapID string) (SnapshotManifest, error
 
 	for i := len(m.Entries) - 1; i >= 0; i-- {
 		ent := m.Entries[i]
+		if !filepath.IsAbs(ent.TargetPath) || strings.ContainsRune(ent.TargetPath, 0) {
+			return m, apperr.New(apperr.CodeInvalidPath, "快照记录的目标路径非法，已阻止回滚。", ent.TargetPath)
+		}
 		if !ent.ExistedBefore {
-			_ = os.Remove(ent.TargetPath)
+			if fi, lErr := os.Lstat(ent.TargetPath); lErr == nil && fi.Mode()&os.ModeSymlink == 0 {
+				_ = os.Remove(ent.TargetPath)
+			}
 			continue
 		}
-		bakPath := filepath.Join(dir, filepath.FromSlash(ent.BackupRelPath))
+		cleanBakRel := filepath.Clean(filepath.FromSlash(ent.BackupRelPath))
+		if cleanBakRel == "" || !filepath.IsLocal(cleanBakRel) {
+			return m, apperr.New(apperr.CodeInvalidPath, "快照备份相对路径越界，已阻止回滚。", ent.BackupRelPath)
+		}
+		bakPath := filepath.Join(dir, cleanBakRel)
+		if relCheck, rErr := filepath.Rel(dir, bakPath); rErr != nil || !filepath.IsLocal(relCheck) {
+			return m, apperr.New(apperr.CodeInvalidPath, "快照备份路径超出快照目录。", ent.BackupRelPath)
+		}
 		if err := os.MkdirAll(filepath.Dir(ent.TargetPath), 0o755); err != nil {
 			return m, apperr.Wrap(apperr.CodeStateSaveFailed, "回滚快照时无法创建目标目录。", ent.TargetPath, err)
 		}
@@ -237,9 +249,16 @@ func (s *SnapshotStore) RestoreSingleFile(boardID, snapID, targetPath string) er
 	for _, ent := range m.Entries {
 		if strings.EqualFold(ent.TargetPath, absTarget) {
 			if !ent.ExistedBefore {
+				if fi, lErr := os.Lstat(ent.TargetPath); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+					return apperr.New(apperr.CodeInvalidPath, "拒绝删除符号链接。", ent.TargetPath)
+				}
 				return os.Remove(ent.TargetPath)
 			}
-			return copyFileSimple(filepath.Join(dir, filepath.FromSlash(ent.BackupRelPath)), ent.TargetPath)
+			cleanBakRel := filepath.Clean(filepath.FromSlash(ent.BackupRelPath))
+			if cleanBakRel == "" || !filepath.IsLocal(cleanBakRel) {
+				return apperr.New(apperr.CodeInvalidPath, "快照备份相对路径非法。", ent.BackupRelPath)
+			}
+			return copyFileSimple(filepath.Join(dir, cleanBakRel), ent.TargetPath)
 		}
 	}
 	return apperr.New(apperr.CodeFileNotFound, "该快照中未记录指定文件。", targetPath)

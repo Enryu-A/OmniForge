@@ -64,6 +64,9 @@ func (s *Service) DownloadUpdate(req updater.DownloadRequest) Response[string] {
 		return errResp[string](s.logger, "updater", apperr.New(apperr.CodeInvalidPath, "更新下载参数不完整（缺少更新包或校验文件地址），请先执行检查更新。", ""))
 	}
 
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
 	for _, t := range s.queue.List() {
 		if t.Kind == "app_update" && (t.Status == taskqueue.StatusRunning || t.Status == taskqueue.StatusQueued) {
 			return errResp[string](
@@ -86,9 +89,7 @@ func (s *Service) DownloadUpdate(req updater.DownloadRequest) Response[string] {
 	}
 
 	// Clear any previously staged update in memory because DownloadAndStage replaces staging files.
-	s.updateMu.Lock()
 	s.stagedUpdate = nil
-	s.updateMu.Unlock()
 
 	title := "下载并校验 OmniForge 更新包"
 	if req.Tag != "" {
@@ -166,6 +167,19 @@ func (s *Service) GetStagedUpdate() Response[*updater.StagedUpdate] {
 // ApplyStagedUpdate launches the detached in-place update script (which replaces ONLY OmniForge.exe
 // and bundled plugins/, leaving OmniForge_Data and all projects intact) and quits the current app.
 func (s *Service) ApplyStagedUpdate() Response[bool] {
+	if !s.updateApplying.CompareAndSwap(false, true) {
+		return errResp[bool](s.logger, "updater", apperr.New(apperr.CodeBlocked, "更新安装脚本正在启动，请勿重复点击。", ""))
+	}
+	started := false
+	defer func() {
+		if !started {
+			s.updateApplying.Store(false)
+		}
+	}()
+
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+
 	for _, t := range s.queue.List() {
 		if t.Status == taskqueue.StatusRunning || t.Status == taskqueue.StatusQueued {
 			return errResp[bool](
@@ -198,6 +212,7 @@ func (s *Service) ApplyStagedUpdate() Response[bool] {
 	if err := launcher(plan); err != nil {
 		return errResp[bool](s.logger, "updater", err)
 	}
+	started = true
 
 	s.logger.Info(
 		"updater",

@@ -123,6 +123,7 @@ type Service struct {
 	checkpoints *checkpoint.Store
 
 	updateMu           sync.Mutex
+	updateApplying     atomic.Bool
 	stagedUpdate       *updater.StagedUpdate
 	startupNotices     []string
 	updateCheckOpts    *updater.CheckOptions
@@ -130,6 +131,11 @@ type Service struct {
 	updateLauncher     func(updater.ApplyPlan) error
 	urlOpener          func(string) error
 	appQuitFn          func()
+
+	portingActiveBoards sync.Map // boardID -> taskID
+	portingTaskBoards   sync.Map // taskID -> boardID
+	schemeBatchActive   atomic.Bool
+	slimRepackActive    atomic.Bool
 
 	trayMu           sync.Mutex
 	tray             *systemTray
@@ -393,7 +399,16 @@ func (s *Service) RefreshSystemTheme() Response[sysinfo.SystemThemeInfo] {
 
 // lockProject serializes mutating operations and repacks targeting the same unpacked partition worktree.
 func (s *Service) lockProject(workTree string) func() {
-	key := pathIdentity(workTree)
+	unlock, _ := s.lockProjectContext(context.Background(), workTree)
+	return unlock
+}
+
+func (s *Service) lockProjectContext(ctx context.Context, workTree string) (func(), error) {
+	resolved := workTree
+	if ev, err := filepath.EvalSymlinks(workTree); err == nil && ev != "" {
+		resolved = ev
+	}
+	key := pathIdentity(resolved)
 	s.projectMu.Lock()
 	if s.projectLocks == nil {
 		s.projectLocks = make(map[string]*sync.Mutex)
@@ -404,8 +419,25 @@ func (s *Service) lockProject(workTree string) func() {
 		s.projectLocks[key] = mu
 	}
 	s.projectMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	if ctx == nil {
+		mu.Lock()
+		return mu.Unlock, nil
+	}
+	acquired := make(chan struct{})
+	go func() {
+		mu.Lock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		return mu.Unlock, nil
+	case <-ctx.Done():
+		go func() {
+			<-acquired
+			mu.Unlock()
+		}()
+		return func() {}, ctx.Err()
+	}
 }
 
 // UpdateSettings validates, persists, and immediately applies new GlobalSettings without restart.

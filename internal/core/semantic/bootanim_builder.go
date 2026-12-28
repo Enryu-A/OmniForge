@@ -134,6 +134,11 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 			return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeFileNotFound, "无法读取素材文件。", sp, rErr)
 		}
 		if strings.HasSuffix(strings.ToLower(sp), ".gif") {
+			gCfg, gCfgErr := gif.DecodeConfig(bytes.NewReader(raw))
+			if gCfgErr != nil || gCfg.Width <= 0 || gCfg.Height <= 0 || gCfg.Width > 4096 || gCfg.Height > 4096 || int64(gCfg.Width)*int64(gCfg.Height) > 12_000_000 {
+				_ = zw.Close()
+				return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeCorruptedInput, "GIF 尺寸异常或超出安全上限（最大 4096×4096）。", sp, gCfgErr)
+			}
 			g, gErr := gif.DecodeAll(bytes.NewReader(raw))
 			if gErr != nil || len(g.Image) == 0 {
 				_ = zw.Close()
@@ -190,6 +195,11 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 			continue
 		}
 
+		imgCfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw))
+		if cfgErr != nil || imgCfg.Width <= 0 || imgCfg.Height <= 0 || imgCfg.Width > 4096 || imgCfg.Height > 4096 || int64(imgCfg.Width)*int64(imgCfg.Height) > 12_000_000 {
+			_ = zw.Close()
+			return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeCorruptedInput, "图片尺寸异常或超出安全上限（最大 4096×4096）。", sp, cfgErr)
+		}
 		img, _, decErr := image.Decode(bytes.NewReader(raw))
 		if decErr != nil {
 			_ = zw.Close()

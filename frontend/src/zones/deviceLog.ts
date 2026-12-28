@@ -959,13 +959,9 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     }
     // Auto-read full device overview when an authorized online device is selected
     if (activeDev && activeDev.state === 'device') {
-      const infoRes = await Backend.getADBDeviceInfo(
-        app.devBackend,
-        app.devADBPath,
-        app.devServerAddr,
-        activeDev.serial,
-      );
-      if (infoRes.ok && infoRes.data) {
+      const targetSerial = activeDev.serial;
+      const infoRes = await Backend.getADBDeviceInfo(app.devBackend, app.devADBPath, app.devServerAddr, targetSerial);
+      if (app.devSelectedSerial === targetSerial && infoRes.ok && infoRes.data) {
         app.devInfo = infoRes.data;
       }
     }
@@ -1001,13 +997,10 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
   });
   root.querySelectorAll('[data-action="dev-read-info"]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      if (!app.devSelectedSerial) return;
-      const res = await Backend.getADBDeviceInfo(
-        app.devBackend,
-        app.devADBPath,
-        app.devServerAddr,
-        app.devSelectedSerial,
-      );
+      const targetSerial = app.devSelectedSerial;
+      if (!targetSerial) return;
+      const res = await Backend.getADBDeviceInfo(app.devBackend, app.devADBPath, app.devServerAddr, targetSerial);
+      if (app.devSelectedSerial !== targetSerial) return;
       if (res.error) return app.showError(res.error);
       app.devInfo = res.data ?? null;
       app.render();
@@ -1022,7 +1015,8 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
 
   // ADB Read-Only Package Audit + UAD-ng Encyclopedia events
   root.querySelector('[data-action="dev-pkg-audit"]')?.addEventListener('click', async () => {
-    if (!app.devSelectedSerial || app.adbPkgAuditLoading) return;
+    const targetSerial = app.devSelectedSerial;
+    if (!targetSerial || app.adbPkgAuditLoading) return;
     app.adbPkgAuditLoading = true;
     app.render();
     try {
@@ -1030,8 +1024,9 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
         app.devBackend,
         app.devServerAddr,
         app.devADBPath,
-        app.devSelectedSerial,
+        targetSerial,
       );
+      if (app.devSelectedSerial !== targetSerial) return;
       if (res.error) return app.showError(res.error);
       app.adbPkgAuditReport = res.data ?? null;
       app.adbPkgSelectedPaths?.clear();

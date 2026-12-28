@@ -525,6 +525,7 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
       if (!card) return;
       card.config = { ...card.config, [key]: el.value };
       if (card.enabled && card.status === 'unconfigured') card.status = 'configured';
+      app.portingMutationSeq++;
       app.portingDirty = true;
       app.schedulePortingAutoSave();
       if (rerender) app.render();

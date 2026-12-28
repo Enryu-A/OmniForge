@@ -758,11 +758,11 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
 
 export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
   root.querySelectorAll<HTMLButtonElement>('[data-porting-select-board]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const id = btn.dataset.portingSelectBoard;
       if (!id || id === app.portingActiveBoardId) return;
-      if (app.portingDirty) {
-        void app.saveActivePortingBoard(false);
+      if (app.portingDirty || app.portingSavePromise) {
+        await app.saveActivePortingBoard(false);
       }
       app.portingActiveBoardId = id;
       app.portingSelectedCardId = '';

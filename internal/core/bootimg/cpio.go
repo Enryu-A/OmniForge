@@ -72,11 +72,11 @@ func ParseNewcCPIO(raw []byte) ([]CPIOEntry, error) {
 				}
 			}
 			if len(payload) > 0 {
+				// Share read-only slice across hardlink siblings to avoid O(N * size) RAM amplification.
+				// (Single-entry mutations replace e.Data rather than writing in place.)
 				for _, idx := range idxs {
 					if len(seg[idx].Data) == 0 {
-						cp := make([]byte, len(payload))
-						copy(cp, payload)
-						seg[idx].Data = cp
+						seg[idx].Data = payload
 					}
 				}
 			}

@@ -1015,6 +1015,7 @@ func extractUpdateZipSafely(zipPath, extractDir string) (int, []string, error) {
 		fileCount      int
 		hasMainExe     bool
 		plugins        []string
+		seenEntries    = make(map[string]bool, len(zr.File))
 	)
 
 	for _, zf := range zr.File {
@@ -1035,6 +1036,10 @@ func extractUpdateZipSafely(zipPath, extractDir string) (int, []string, error) {
 		}
 
 		lower := strings.ToLower(cleaned)
+		if seenEntries[lower] {
+			return 0, nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("更新压缩包存在重复或大小写冲突的条目：%s。", cleaned), zf.Name)
+		}
+		seenEntries[lower] = true
 		allowed := lower == "omniforge.exe" || lower == "plugins" || strings.HasPrefix(lower, "plugins/")
 		if !allowed {
 			return 0, nil, apperr.New(

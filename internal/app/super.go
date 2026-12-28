@@ -148,14 +148,14 @@ func (s *Service) ExtractSuperPartitionsBatch(previewID string, names []string, 
 	seen := make(map[string]bool)
 	for _, raw := range names {
 		n := strings.TrimSpace(raw)
-		if n == "" || seen[n] {
+		if n == "" || seen[strings.ToLower(n)] {
 			continue
 		}
 		outName := n + ".img"
 		if !filepath.IsLocal(outName) || filepath.Base(outName) != outName {
 			return errResp[string](s.logger, "super", apperr.New(apperr.CodeInvalidPath, "该分区名不能用作 Windows 文件名。", n))
 		}
-		seen[n] = true
+		seen[strings.ToLower(n)] = true
 		cleanNames = append(cleanNames, n)
 	}
 	if len(cleanNames) == 0 {

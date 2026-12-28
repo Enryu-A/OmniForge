@@ -179,7 +179,17 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 		}
 	}
 
+	if _, loaded := s.portingActiveBoards.LoadOrStore(boardID, "pending"); loaded {
+		return errResp[string](s.logger, "porting", apperr.New(apperr.CodeBlocked, "该移植看板正在执行中，请等待当前运行结束或先点击停止执行。", boardID))
+	}
+
 	taskID, err := s.queue.Submit("porting_run", title, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
+		defer s.portingActiveBoards.Delete(boardID)
+		defer func() {
+			if tid, ok := s.portingActiveBoards.Load(boardID); ok {
+				s.portingTaskBoards.Delete(tid)
+			}
+		}()
 		b, gErr := s.portingStore.Get(boardID)
 		if gErr != nil {
 			return nil, gErr
@@ -221,12 +231,14 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 			LastRunAt:    time.Now().Format("2006-01-02 15:04:05"),
 		}
 		// Merge-on-save under workspaceMu so concurrent user edits to other cards while running
-		// are never overwritten by the runner goroutine.
-		persistBoard := func(updatedCardID string) {
+		// are never overwritten by the runner goroutine. Never overwrite on read failure!
+		persistBoard := func(updatedCardID string) error {
 			s.workspaceMu.Lock()
+			defer s.workspaceMu.Unlock()
 			latest, gErr := s.portingStore.Get(boardID)
 			if gErr != nil {
-				latest = b
+				s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "读取最新移植看板状态失败，已放弃覆盖以免丢失并发修改。", boardID, gErr))
+				return gErr
 			}
 			latest.RunState = b.RunState
 			if b.SuperBudgetBytes > 0 {
@@ -249,13 +261,15 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 				}
 			}
 			saved, sErr := s.portingStore.Save(latest)
-			s.workspaceMu.Unlock()
-			if sErr == nil {
-				b = saved
-				s.emitEvent("porting:updated", saved)
+			if sErr != nil {
+				s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "持久化移植看板状态失败。", boardID, sErr))
+				return sErr
 			}
+			b = saved
+			s.emitEvent("porting:updated", saved)
+			return nil
 		}
-		persistBoard("")
+		_ = persistBoard("")
 
 		findIdx := func(id string) int {
 			for i := range b.Cards {
@@ -306,7 +320,22 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 			b.RunState.FailedCardID = ""
 			persistBoard(b.Cards[cIdx].ID)
 
+			var cardUnlock func()
+			if wt := firstNonEmptyStr(cfgStr(b.Cards[cIdx].Config, "workTree"), cfgStr(b.Cards[cIdx].Config, "targetDir"), cfgStr(b.Cards[cIdx].Config, "unpackedRoot")); wt != "" {
+				var lErr error
+				cardUnlock, lErr = s.lockProjectContext(ctx, wt)
+				if lErr != nil {
+					b.RunState.Running = false
+					b.RunState.CurrentCardID = ""
+					b.RunState.LastMessage = "任务在等待项目锁期间已取消"
+					_ = persistBoard(b.Cards[cIdx].ID)
+					return nil, lErr
+				}
+			}
 			summary, snapID, runErr := s.executeSinglePortingCard(ctx, &b, &b.Cards[cIdx], rep)
+			if cardUnlock != nil {
+				cardUnlock()
+			}
 			elapsed := time.Since(startedAt).Milliseconds()
 			finishedStr := time.Now().Format("2006-01-02 15:04:05")
 
@@ -355,8 +384,11 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 		return b, nil
 	})
 	if err != nil {
+		s.portingActiveBoards.Delete(boardID)
 		return errResp[string](s.logger, "porting", err)
 	}
+	s.portingActiveBoards.Store(boardID, taskID)
+	s.portingTaskBoards.Store(taskID, boardID)
 	return okResp(taskID)
 }
 
@@ -459,7 +491,10 @@ func (s *Service) executeSinglePortingCard(
 		}
 		if snap != nil && len(changed) > 0 {
 			snap.Summary = fmt.Sprintf("已校验 %d 个外部文件并写入 %d 个目标文件", len(files), len(changed))
-			_ = s.portingSnaps.Commit(snap)
+			if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 			return porting.CardRunSummary{Summary: snap.Summary, ChangedFiles: changed}, snap.ID, nil
 		}
 		return porting.CardRunSummary{Summary: fmt.Sprintf("已校验 %d 个外部文件就绪", len(files))}, "", nil
@@ -521,7 +556,10 @@ func (s *Service) executeSinglePortingCard(
 			return porting.CardRunSummary{}, "", err
 		}
 		snap.Summary = fmt.Sprintf("应用 %d 项 Prop 合并决策，改动 %d 个文件", len(items), len(changed))
-		_ = s.portingSnaps.Commit(snap)
+		if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 		return porting.CardRunSummary{
 			Summary:      snap.Summary,
 			ChangedFiles: changed,
@@ -559,7 +597,10 @@ func (s *Service) executeSinglePortingCard(
 			return porting.CardRunSummary{Summary: fmt.Sprintf("特性开关已核对（%d 项，无 XML 变更）", len(items))}, "", nil
 		}
 		snap.Summary = fmt.Sprintf("已写回特性开关决策，改动 %d 个 XML 文件", len(changed))
-		_ = s.portingSnaps.Commit(snap)
+		if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 		return porting.CardRunSummary{Summary: snap.Summary, ChangedFiles: changed}, snap.ID, nil
 
 	case porting.CardModifyFilePatch:
@@ -574,7 +615,10 @@ func (s *Service) executeSinglePortingCard(
 			return porting.CardRunSummary{}, "", err
 		}
 		snap.Summary = fmt.Sprintf("执行 %d 条文件补丁规则，改动 %d 个文件", len(rules), len(changed))
-		_ = s.portingSnaps.Commit(snap)
+		if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 		return porting.CardRunSummary{
 			Summary:      snap.Summary,
 			ChangedFiles: changed,
@@ -610,7 +654,9 @@ func (s *Service) executeSinglePortingCard(
 		}
 		snap := s.portingSnaps.Begin(board.ID, card.ID, card.Title)
 		fullTarget := filepath.Join(rootDir, filepath.FromSlash(relPath))
-		_ = s.portingSnaps.RecordBeforeWrite(snap, fullTarget)
+		if rErr := s.portingSnaps.RecordBeforeWrite(snap, fullTarget); rErr != nil {
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "记录 fstab 修改前快照失败，已停止以免无法回滚。", fullTarget, rErr)
+		}
 		res, err := bootimg.PatchFstabFile(rootDir, relPath, bootimg.FstabPatchOptions{
 			DisableAVB:        disableAvb,
 			DisableEncryption: disableEnc,
@@ -621,7 +667,10 @@ func (s *Service) executeSinglePortingCard(
 			return porting.CardRunSummary{}, "", err
 		}
 		snap.Summary = fmt.Sprintf("已修补 %s（改动 %d 行）", relPath, res.ChangedLines)
-		_ = s.portingSnaps.Commit(snap)
+		if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 		return porting.CardRunSummary{
 			Summary:      snap.Summary,
 			ChangedFiles: []string{fullTarget},
@@ -642,7 +691,10 @@ func (s *Service) executeSinglePortingCard(
 			return porting.CardRunSummary{}, "", err
 		}
 		snap.Summary = fmt.Sprintf("VINTF 处理完成，更新 %d 个 XML 文件", len(changed))
-		_ = s.portingSnaps.Commit(snap)
+		if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 		return porting.CardRunSummary{
 			Summary:      snap.Summary,
 			ChangedFiles: changed,
@@ -662,7 +714,9 @@ func (s *Service) executeSinglePortingCard(
 		var changed []string
 		if permissive {
 			cfgDst := filepath.Join(targetWorkTree, "etc", "selinux", "omniforge_selinux_mode.conf")
-			_ = s.portingSnaps.RecordBeforeWrite(snap, cfgDst)
+			if rErr := s.portingSnaps.RecordBeforeWrite(snap, cfgDst); rErr != nil {
+				return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "记录 SELinux 配置快照失败，已停止。", cfgDst, rErr)
+			}
 			if err := os.MkdirAll(filepath.Dir(cfgDst), 0o755); err != nil {
 				return porting.CardRunSummary{}, "", err
 			}
@@ -673,7 +727,9 @@ func (s *Service) executeSinglePortingCard(
 		}
 		if policyFile != "" {
 			dst := filepath.Join(targetWorkTree, "etc", "selinux", filepath.Base(policyFile))
-			_ = s.portingSnaps.RecordBeforeWrite(snap, dst)
+			if rErr := s.portingSnaps.RecordBeforeWrite(snap, dst); rErr != nil {
+				return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "记录 SELinux 补丁快照失败，已停止。", dst, rErr)
+			}
 			raw, rErr := os.ReadFile(policyFile)
 			if rErr != nil {
 				return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeFileNotFound, "找不到 SELinux 策略补丁文件。", policyFile, rErr)
@@ -688,7 +744,9 @@ func (s *Service) executeSinglePortingCard(
 		}
 		if inlineRules != "" {
 			dst := filepath.Join(targetWorkTree, "etc", "selinux", "omniforge_inline_selinux.te")
-			_ = s.portingSnaps.RecordBeforeWrite(snap, dst)
+			if rErr := s.portingSnaps.RecordBeforeWrite(snap, dst); rErr != nil {
+				return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "记录 SELinux 补丁快照失败，已停止。", dst, rErr)
+			}
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 				return porting.CardRunSummary{}, "", err
 			}
@@ -698,7 +756,10 @@ func (s *Service) executeSinglePortingCard(
 			changed = append(changed, dst)
 		}
 		snap.Summary = fmt.Sprintf("SELinux 配置已应用（permissive=%v，文件 %d）", permissive, len(changed))
-		_ = s.portingSnaps.Commit(snap)
+		if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 		return porting.CardRunSummary{Summary: snap.Summary, ChangedFiles: changed}, snap.ID, nil
 
 	case porting.CardModifyForceADB:
@@ -724,7 +785,9 @@ func (s *Service) executeSinglePortingCard(
 				filepath.Join(wt, "system", "etc", "prop.default"),
 			} {
 				if st, sErr := os.Stat(candidate); sErr == nil && !st.IsDir() {
-					_ = s.portingSnaps.RecordBeforeWrite(snap, candidate)
+					if rErr := s.portingSnaps.RecordBeforeWrite(snap, candidate); rErr != nil {
+						return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "记录强开 ADB 前快照失败，已停止。", candidate, rErr)
+					}
 				}
 			}
 		}
@@ -743,7 +806,10 @@ func (s *Service) executeSinglePortingCard(
 		snapID := ""
 		if snap != nil && len(res.ModifiedFiles) > 0 {
 			snap.Summary = res.Summary
-			_ = s.portingSnaps.Commit(snap)
+			if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 			snapID = snap.ID
 		}
 		var outputs []string
@@ -778,7 +844,10 @@ func (s *Service) executeSinglePortingCard(
 				return porting.CardRunSummary{}, "", err
 			}
 			snap.Summary = fmt.Sprintf("已直接移除 %d 个预装应用目录", rmRes.RemovedCount)
-			_ = s.portingSnaps.Commit(snap)
+			if cErr := s.portingSnaps.Commit(snap); cErr != nil {
+			s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植快照失败。", card.ID, cErr))
+			return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "提交移植步骤快照失败，已停止以免无法回滚。", card.ID, cErr)
+		}
 			return porting.CardRunSummary{Summary: snap.Summary}, snap.ID, nil
 		}
 		scanRes, selectedApps, err := debloat.SelectApps(ctx, wt, partName, targets)
@@ -1043,7 +1112,7 @@ func (s *Service) executeSinglePortingCard(
 		return porting.CardRunSummary{Summary: "发布说明文本已生成，可直接复制"}, "", nil
 	}
 
-	return porting.CardRunSummary{Summary: "步骤执行完成"}, "", nil
+	return porting.CardRunSummary{}, "", apperr.New(apperr.CodeUnsupportedFormat, fmt.Sprintf("未知或暂不支持的移植卡片类型：%s", card.Type), card.ID)
 }
 
 func resolveBoardRoots(b *porting.Board) (donorRoot, baseRoot string) {

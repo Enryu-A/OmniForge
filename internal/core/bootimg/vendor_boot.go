@@ -285,8 +285,14 @@ func ParseVendorBootBytes(raw []byte, labelPath string) (*ParsedVendorBoot, erro
 			if uint64(info.VendorRamdiskTableEntryNum)*uint64(entrySize) > uint64(len(tableBytes)) {
 				return nil, apperr.New(apperr.CodeCorruptedInput, "vendor_boot v4 ramdisk 表长度与条目数不匹配。", labelPath)
 			}
+			if info.VendorRamdiskTableEntryNum > 4096 {
+				return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("vendor_boot v4 ramdisk 条目数过多：%d（上限 4096）。", info.VendorRamdiskTableEntryNum), labelPath)
+			}
 			pv.VendorRamdiskTable = make([]VendorRamdiskEntryInfo, 0, info.VendorRamdiskTableEntryNum)
 			pv.Fragments = make([][]byte, 0, info.VendorRamdiskTableEntryNum)
+			type fragSpan struct{ start, end uint64 }
+			seenSpans := make([]fragSpan, 0, info.VendorRamdiskTableEntryNum)
+			var totalFragBytes uint64
 			for i := uint32(0); i < info.VendorRamdiskTableEntryNum; i++ {
 				eOff := i * entrySize
 				eb := tableBytes[eOff : eOff+VendorRamdiskTableEntrySize]
@@ -298,8 +304,22 @@ func ParseVendorBootBytes(raw []byte, labelPath string) (*ParsedVendorBoot, erro
 				for b := 0; b < 16; b++ {
 					boardID[b] = binary.LittleEndian.Uint32(eb[44+b*4 : 48+b*4])
 				}
-				if uint64(rOff)+uint64(rSize) > uint64(len(pv.VendorRamdisk)) {
+				spanStart := uint64(rOff)
+				spanEnd := spanStart + uint64(rSize)
+				if spanEnd > uint64(len(pv.VendorRamdisk)) {
 					return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("vendor_boot v4 ramdisk 片段 #%d 偏移越界。", i), fmt.Sprintf("off=%d sz=%d total=%d", rOff, rSize, len(pv.VendorRamdisk)))
+				}
+				if rSize > 0 {
+					for _, prev := range seenSpans {
+						if spanStart < prev.end && prev.start < spanEnd {
+							return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("vendor_boot v4 ramdisk 片段 #%d 与其他片段区间重叠。", i), fmt.Sprintf("[%d,%d) vs [%d,%d)", spanStart, spanEnd, prev.start, prev.end))
+						}
+					}
+					seenSpans = append(seenSpans, fragSpan{start: spanStart, end: spanEnd})
+				}
+				totalFragBytes += uint64(rSize)
+				if totalFragBytes > uint64(len(pv.VendorRamdisk))+64*1024*1024 {
+					return nil, apperr.New(apperr.CodeCorruptedInput, "vendor_boot v4 ramdisk 片段总大小超过上限。", labelPath)
 				}
 				frag := make([]byte, rSize)
 				copy(frag, pv.VendorRamdisk[rOff:rOff+rSize])

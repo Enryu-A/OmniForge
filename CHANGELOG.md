@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-28
+
+### Fixed
+- **前端看板保存链与并发守卫**：
+  - 统一文本配置、发布说明字段、机型代号与撤销/重做走 `portingMutationSeq` + 自动保存串行链路；切换/新建看板前等待飞行中保存完成；`ensurePortingLoaded` 与 `onPortingUpdated` 保护本地未保存编辑不被整板覆盖。
+  - 修复 `compare-to-porting` 与配方确认导入的重复点击/串行保存保护；为 `PropEditor` 全部异步读写操作补齐 `workTree` 上下文守卫并支持快速预设失败重试；为远程 Payload 与 ADB 设备详情/应用审计补齐上下文绑定；重渲染时自动关闭残留右键菜单。
+- **应用层并发、死锁与锁保护**：
+  - `PullDeviceConfigForDiff` 补齐 `IsLocal`/路径穿越与非法字符校验；批量方案与纯瘦身重打加单槽防重，消除 2-worker 队列嵌套死锁；`RunWorkTreeSlimAndRepack` 等待回打包终态后汇报真实成败。
+  - 移植看板增加看板级运行互斥、卡片项目锁（`lockProjectContext` 解析符号链接并支持取消）、按 `boardID` 精确取消任务且仅由 runner 落盘状态；`persistBoard` 读失败不再用旧板覆盖并发修改；快照 `Commit`/`RecordBeforeWrite` 失败立即中止上报。
+  - 恢复出厂/下载更新/安装更新统一锁保护并加原子防重标志；禁止删除运行中任务占用的断点；`smart_unpack` 全部失败与未知移植卡片改为报错返回；`AutoFixCrossFSFstab` 按实际成功文件数汇报。
+- **核心引擎畸形镜像与安全加固**：
+  - EROFS 目录项拦截路径分隔符/空字符与越界映射；`sysmodule` 清洗分区名与相对路径；`bootimg/unpack` 与 OPPO QC/MTK/OPS 拦截预存符号链接；`ofp-manifest.json` 权限收紧至 `0600`。
+  - `vendor_boot` v4 拦截片段重叠/超量（上限 4096）并限制总字节；`cpio` 硬链接共享只读切片防内存放大；`payload` 限制 manifest 分区/操作总数、汇总 extent 估算并设 128 GiB 上限、核对远程 `Content-Range`、限制 `xz` stderr 为 16 KiB、查重构建分区名；`superimage` 拦截物理区间重叠；`fastboot` 限制 tar 条目数并拦截 GNU sparse；`samsung/odin` 为成员解压设上限并检查 `Close` 错误；`sparse` DONT_CARE CRC 循环支持取消。
+  - `semantic` 与 `bootanim_builder` 在解码前校验图片宽高上限防 OOM；`porting/snapshot` 回滚校验路径合法性并防删符号链接；`porting/ops` 转义导出 `.bat`/`.sh` 文件名并拒绝危险特殊字符；`updater` 拒绝 zip 重复/大小写冲突条目；`fsctx` 扫描缓冲扩至 2 MiB；`executil` 默认输出上限 16 MiB；`applog.Subscribe` 检查关闭状态。
+
 ## [2.0.1] - 2026-12-28
 
 ### Fixed

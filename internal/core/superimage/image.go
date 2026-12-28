@@ -363,6 +363,8 @@ func (i *Image) readMetadata(ctx context.Context, offset int64) error {
 	}
 	entries := make(map[string][]extent, len(parts))
 	used := make([]bool, len(extents))
+	type physSpan struct{ dev uint32; start, end uint64; part string }
+	var physSpans []physSpan
 	for _, row := range parts {
 		attributes := le.Uint32(row[36:40])
 		if attributes&^validAttributes != 0 {
@@ -408,6 +410,15 @@ func (i *Image) readMetadata(ctx context.Context, offset int64) error {
 					info.Unavailable = "当前文件缺少分区数据"
 				} else if i.covered != nil && !i.covered(int64(item.offset*sectorSize), int64(item.sectors*sectorSize)) {
 					info.Unavailable = "分区区段未被 Sparse 分片的数据块完整覆盖"
+				}
+				if item.sectors > 0 {
+					sp := physSpan{dev: item.device, start: item.offset, end: item.offset + item.sectors, part: name}
+					for _, prev := range physSpans {
+						if prev.dev == sp.dev && sp.start < prev.end && prev.start < sp.end {
+							return fmt.Errorf("physical extent overlap between %q and %q", prev.part, name)
+						}
+					}
+					physSpans = append(physSpans, sp)
 				}
 			case 1:
 				item.zero = true

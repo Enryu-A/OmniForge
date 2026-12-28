@@ -710,6 +710,7 @@ export function renderIdeBottomConsoleHtml(app: OmniForgeApp): string {
 }
 
 export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
+  closeActiveTreeCtxMenu();
   root.querySelectorAll('[data-action="toggle-ide-inspector"]').forEach((el) => {
     el.addEventListener('click', () => {
       app.ideRightCollapsed = !app.ideRightCollapsed;

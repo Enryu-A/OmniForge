@@ -164,13 +164,22 @@ func (e *Engine) unpackErofsSafeHost(
 			if name == "." || name == ".." {
 				continue
 			}
+			if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+				return apperr.New(apperr.CodeCorruptedInput, "检测到非法 EROFS 目录项名（含路径分隔符或空字符），已拦截路径穿越。", name)
+			}
 			childPath := name
 			if erofsDir != "." && erofsDir != "" {
 				childPath = path.Join(erofsDir, name)
 			}
 			relPosix := strings.TrimPrefix(childPath, "/")
 			hostRel := hostMapper.Map(relPosix)
+			if hostRel == "" || !filepath.IsLocal(filepath.FromSlash(hostRel)) {
+				return apperr.New(apperr.CodeCorruptedInput, "EROFS 映射目标路径超出工作目录。", relPosix)
+			}
 			hostDest := filepath.Join(workDir, filepath.FromSlash(hostRel))
+			if relCheck, rErr := filepath.Rel(workDir, hostDest); rErr != nil || !filepath.IsLocal(relCheck) {
+				return apperr.New(apperr.CodeCorruptedInput, "EROFS 节点目标路径越界，已阻止写入。", relPosix)
+			}
 
 			info, iErr := de.Info()
 			if iErr != nil {

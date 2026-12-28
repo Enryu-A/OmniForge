@@ -599,6 +599,9 @@ func (s *Service) execSchemeUnpackPackage(ctx context.Context, sctx *scheme.Step
 		if err := os.MkdirAll(extractDir, 0755); err != nil {
 			return "", nil, err
 		}
+		if sctx.State.PackageImages == nil {
+			sctx.State.PackageImages = make(map[string]string)
+		}
 		if sctx.State.PackageMembers == nil {
 			sctx.State.PackageMembers = make(map[string]string)
 		}
@@ -606,6 +609,7 @@ func (s *Service) execSchemeUnpackPackage(ctx context.Context, sctx *scheme.Step
 		extracted := make([]string, 0, len(preview.Images))
 		unpackable := make([]string, 0, len(preview.Images))
 		unpackableSeen := make(map[string]bool)
+		seenDestLower := make(map[string]string)
 		err = fastboot.ExtractSelection(ctx, preview, preview.Images, nil, func(img fastboot.Image, body io.Reader) error {
 			part := inferPartitionNameFromPath(img.Name)
 			if err := validatePartitionName(part); err != nil {
@@ -615,6 +619,11 @@ func (s *Service) execSchemeUnpackPackage(ctx context.Context, sctx *scheme.Step
 			if err != nil {
 				return err
 			}
+			lowName := strings.ToLower(baseImgName)
+			if prev, dup := seenDestLower[lowName]; dup {
+				return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("线刷包内存在同名/大小写冲突镜像：%s 与 %s。", prev, img.Member), img.Member)
+			}
+			seenDestLower[lowName] = img.Member
 			dest := filepath.Join(extractDir, baseImgName)
 			f, fErr := os.Create(dest)
 			if fErr != nil {
