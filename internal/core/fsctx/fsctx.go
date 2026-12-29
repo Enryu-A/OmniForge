@@ -167,8 +167,37 @@ func EscapeFileContextPath(posixPath string) string {
 	return b.String()
 }
 
+// maxContextFileBytes bounds individual context files read by Load() to prevent unbounded RAM allocation.
+var maxContextFileBytes int64 = 64 << 20 // 64 MiB (overridable in tests)
+
+func readBoundedFile(filePath string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, sErr := f.Stat(); sErr == nil && st.Size() > maxBytes {
+		return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("上下文文件体积超出安全上限（%d 字节）。", maxBytes), filePath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("上下文文件体积超出安全上限（%d 字节）。", maxBytes), filePath)
+	}
+	return data, nil
+}
+
 // ParseFsConfig parses standard Android fs_config lines into a normalized map keyed by RelPath.
 func ParseFsConfig(content, partitionName string) map[string]FsConfigEntry {
+	out, _ := ParseFsConfigStrict(content, partitionName)
+	return out
+}
+
+// ParseFsConfigStrict parses standard Android fs_config lines and returns an error if the
+// scanner fails (e.g., line exceeds 2 MiB token limit) instead of silently dropping trailing entries.
+func ParseFsConfigStrict(content, partitionName string) (map[string]FsConfigEntry, error) {
 	out := make(map[string]FsConfigEntry)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
@@ -222,7 +251,10 @@ func ParseFsConfig(content, partitionName string) map[string]FsConfigEntry {
 			Capabilities: caps,
 		}
 	}
-	return out
+	if err := scanner.Err(); err != nil {
+		return nil, apperr.Wrap(apperr.CodeConfigParseFailed, "解析 fs_config 失败（存在超长行或输入异常），已中止以防静默丢条目。", "", err)
+	}
+	return out, nil
 }
 
 func isSELinuxFileTypeToken(tok string) bool {
@@ -245,6 +277,13 @@ func splitLastField(s string) (head, tail string) {
 
 // ParseFileContexts parses SELinux file_contexts lines into literal path mappings and compiled regex patterns.
 func ParseFileContexts(content, partitionName string) (map[string]string, []RawContextLine) {
+	lits, pats, _ := ParseFileContextsStrict(content, partitionName)
+	return lits, pats
+}
+
+// ParseFileContextsStrict parses SELinux file_contexts lines and returns an error if the
+// scanner fails (e.g., oversized line > 2 MiB) instead of silently dropping trailing entries.
+func ParseFileContextsStrict(content, partitionName string) (map[string]string, []RawContextLine, error) {
 	literals := make(map[string]string)
 	var patterns []RawContextLine
 
@@ -280,7 +319,10 @@ func ParseFileContexts(content, partitionName string) (map[string]string, []RawC
 			re:      re,
 		})
 	}
-	return literals, patterns
+	if err := scanner.Err(); err != nil {
+		return nil, nil, apperr.Wrap(apperr.CodeConfigParseFailed, "解析 file_contexts 失败（存在超长行或输入异常），已中止以防静默丢条目。", "", err)
+	}
+	return literals, patterns, nil
 }
 
 // LookupSELinuxLabel resolves the exact SELinux label for relPath ("" for root) from ContextBundle,
@@ -382,8 +424,11 @@ func (b *ContextBundle) Save(ctxDir string) error {
 // Load reads a ContextBundle back from ctxDir (<partition>.ctx/).
 func Load(ctxDir string) (*ContextBundle, error) {
 	cleanDir := filepath.Clean(ctxDir)
-	metaRaw, err := os.ReadFile(filepath.Join(cleanDir, "context.yaml"))
+	metaRaw, err := readBoundedFile(filepath.Join(cleanDir, "context.yaml"), maxContextFileBytes)
 	if err != nil {
+		if apperr.AsError(err).Code == apperr.CodeCorruptedInput {
+			return nil, err
+		}
 		return nil, apperr.Wrap(apperr.CodeContextMissing, "缺少分区上下文元信息文件 context.yaml。", cleanDir, err)
 	}
 	var meta Metadata
@@ -394,27 +439,43 @@ func Load(ctxDir string) (*ContextBundle, error) {
 		return nil, apperr.New(apperr.CodeSchemaIncompatible, "分区上下文版本高于当前程序支持的版本。", fmt.Sprintf("schema=%d", meta.SchemaVersion))
 	}
 
-	fsCfgRaw, err := os.ReadFile(filepath.Join(cleanDir, "fs_config"))
+	fsCfgRaw, err := readBoundedFile(filepath.Join(cleanDir, "fs_config"), maxContextFileBytes)
 	if err != nil {
+		if apperr.AsError(err).Code == apperr.CodeCorruptedInput {
+			return nil, err
+		}
 		return nil, apperr.Wrap(apperr.CodeContextMissing, "缺少分区权限文件 fs_config。", cleanDir, err)
 	}
-	fileCtxRaw, err := os.ReadFile(filepath.Join(cleanDir, "file_contexts"))
+	fileCtxRaw, err := readBoundedFile(filepath.Join(cleanDir, "file_contexts"), maxContextFileBytes)
 	if err != nil {
+		if apperr.AsError(err).Code == apperr.CodeCorruptedInput {
+			return nil, err
+		}
 		return nil, apperr.Wrap(apperr.CodeContextMissing, "缺少分区 SELinux 标签文件 file_contexts。", cleanDir, err)
 	}
 
-	literals, patterns := ParseFileContexts(string(fileCtxRaw), "")
+	fsCfgMap, err := ParseFsConfigStrict(string(fsCfgRaw), "")
+	if err != nil {
+		return nil, err
+	}
+	literals, patterns, err := ParseFileContextsStrict(string(fileCtxRaw), "")
+	if err != nil {
+		return nil, err
+	}
 	symlinks := make(map[string]string)
-	if symRaw, sErr := os.ReadFile(filepath.Join(cleanDir, "symlinks.yaml")); sErr == nil {
+	if symRaw, sErr := readBoundedFile(filepath.Join(cleanDir, "symlinks.yaml"), maxContextFileBytes); sErr == nil {
 		if err := yaml.Unmarshal(symRaw, &symlinks); err != nil {
 			return nil, err
 		}
 	} else if !os.IsNotExist(sErr) {
 		return nil, sErr
 	}
-	fsOptRaw, _ := os.ReadFile(filepath.Join(cleanDir, "fs_options.txt"))
+	fsOptRaw, fsOptErr := readBoundedFile(filepath.Join(cleanDir, "fs_options.txt"), maxContextFileBytes)
+	if fsOptErr != nil && !os.IsNotExist(fsOptErr) {
+		return nil, fsOptErr
+	}
 	var security map[string]map[string]string
-	if data, err := os.ReadFile(filepath.Join(cleanDir, "security_xattrs.yaml")); err == nil {
+	if data, err := readBoundedFile(filepath.Join(cleanDir, "security_xattrs.yaml"), maxContextFileBytes); err == nil {
 		if err := yaml.Unmarshal(data, &security); err != nil {
 			return nil, err
 		}
@@ -424,7 +485,7 @@ func Load(ctxDir string) (*ContextBundle, error) {
 
 	return &ContextBundle{
 		Meta:           meta,
-		FsConfig:       ParseFsConfig(string(fsCfgRaw), ""),
+		FsConfig:       fsCfgMap,
 		FileContexts:   literals,
 		RawRegexCtx:    patterns,
 		Symlinks:       symlinks,

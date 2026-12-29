@@ -19,6 +19,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,6 +151,58 @@ func New(logger *applog.Logger, tools *toolset.Manager, runner *executil.Runner)
 	}
 }
 
+func resolveRealPathForContainCheck(raw string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(raw))
+	if err != nil {
+		return "", err
+	}
+	if ev, eErr := resolveExistingRealPath(abs); eErr == nil && ev != "" {
+		return filepath.Clean(ev), nil
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if ev, eErr := resolveExistingRealPath(cur); eErr == nil && ev != "" {
+			res := ev
+			for i := len(tail) - 1; i >= 0; i-- {
+				res = filepath.Join(res, tail[i])
+			}
+			return filepath.Clean(res), nil
+		}
+	}
+}
+
+func isPathInsideDirResolved(dirPath, candidatePath string) bool {
+	absDir, err1 := filepath.Abs(filepath.Clean(dirPath))
+	absCand, err2 := filepath.Abs(filepath.Clean(candidatePath))
+	checkPair := func(base, target string) bool {
+		if runtime.GOOS == "windows" {
+			base = strings.ToLower(base)
+			target = strings.ToLower(target)
+		}
+		if base == target {
+			return true
+		}
+		rel, err := filepath.Rel(base, target)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	if err1 == nil && err2 == nil && checkPair(absDir, absCand) {
+		return true
+	}
+	realDir, err3 := resolveRealPathForContainCheck(dirPath)
+	realCand, err4 := resolveRealPathForContainCheck(candidatePath)
+	if err3 == nil && err4 == nil && checkPair(realDir, realCand) {
+		return true
+	}
+	return false
+}
+
 // Repack builds an EROFS image from an unpacked directory tree and locked ContextDir using the chosen route.
 func (l *Lab) Repack(ctx context.Context, req RepackRequest) (RepackOutcome, error) {
 	workDir := filepath.Clean(req.WorkTreeDir)
@@ -160,8 +213,8 @@ func (l *Lab) Repack(ctx context.Context, req RepackRequest) (RepackOutcome, err
 	if err != nil {
 		return RepackOutcome{}, err
 	}
-	if relOut, rErr := filepath.Rel(workDir, outImg); rErr == nil && filepath.IsLocal(relOut) {
-		return RepackOutcome{}, apperr.New(apperr.CodeInvalidPath, "回打包输出镜像不能放在源工作树目录内部（会递归包含自身）。", outImg)
+	if isPathInsideDirResolved(workDir, outImg) {
+		return RepackOutcome{}, apperr.New(apperr.CodeInvalidPath, "回打包输出镜像不能放在源工作树目录内部（含符号链接/联接点别名，会递归包含自身）。", outImg)
 	}
 	if err := filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {

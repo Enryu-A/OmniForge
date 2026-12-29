@@ -31,17 +31,20 @@ type Request struct {
 
 // Result holds the execution outcome of an external process.
 type Result struct {
-	PID      int
-	Attempts int
-	Stdout   string
-	Stderr   string
-	ExitCode int
-	Elapsed  time.Duration
+	PID             int
+	Attempts        int
+	Stdout          string
+	Stderr          string
+	StdoutTruncated bool
+	StderrTruncated bool
+	ExitCode        int
+	Elapsed         time.Duration
 }
 
 type cappedOutput struct {
-	buffer *bytes.Buffer
-	limit  int
+	buffer    *bytes.Buffer
+	limit     int
+	truncated bool
 }
 
 func (w *cappedOutput) Write(p []byte) (int, error) {
@@ -51,6 +54,9 @@ func (w *cappedOutput) Write(p []byte) (int, error) {
 	case remaining > 0:
 		_, _ = w.buffer.Write(p[:remaining])
 		w.buffer.WriteString("\n[输出已截断]")
+		w.truncated = true
+	default:
+		w.truncated = true
 	}
 	return len(p), nil
 }
@@ -138,6 +144,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	start := time.Now()
 	attempts := 0
 	var lastPID int
+	var stdoutTruncated, stderrTruncated bool
 	var runErr error
 	for {
 		if runCtx.Err() != nil {
@@ -155,10 +162,14 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		if limit <= 0 {
 			limit = 16 * 1024 * 1024 // Default 16 MiB cap to avoid unbounded memory growth
 		}
-		cmd.Stdout = &cappedOutput{buffer: &stdoutBuf, limit: limit}
-		cmd.Stderr = &cappedOutput{buffer: &stderrBuf, limit: limit}
+		outCap := &cappedOutput{buffer: &stdoutBuf, limit: limit}
+		errCap := &cappedOutput{buffer: &stderrBuf, limit: limit}
+		cmd.Stdout = outCap
+		cmd.Stderr = errCap
 		attempts++
 		runErr = runPlatformCmd(cmd)
+		stdoutTruncated = outCap.truncated
+		stderrTruncated = errCap.truncated
 		if cmd.Process != nil {
 			lastPID = cmd.Process.Pid
 		}
@@ -184,12 +195,14 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	elapsed := time.Since(start)
 
 	res := Result{
-		PID:      lastPID,
-		Attempts: attempts,
-		Stdout:   stdoutBuf.String(),
-		Stderr:   stderrBuf.String(),
-		ExitCode: 0,
-		Elapsed:  elapsed,
+		PID:             lastPID,
+		Attempts:        attempts,
+		Stdout:          stdoutBuf.String(),
+		Stderr:          stderrBuf.String(),
+		StdoutTruncated: stdoutTruncated,
+		StderrTruncated: stderrTruncated,
+		ExitCode:        0,
+		Elapsed:         elapsed,
 	}
 
 	if runErr == nil {

@@ -164,6 +164,10 @@ func (s *Service) GetStagedUpdate() Response[*updater.StagedUpdate] {
 	return okResp(&cp)
 }
 
+// updatePostQuitResetDelay controls how long ApplyStagedUpdate waits after requesting app quit
+// before resetting updateApplying if the process is still alive (overridable in tests).
+var updatePostQuitResetDelay = 5 * time.Second
+
 // ApplyStagedUpdate launches the detached in-place update script (which replaces ONLY OmniForge.exe
 // and bundled plugins/, leaving OmniForge_Data and all projects intact) and quits the current app.
 func (s *Service) ApplyStagedUpdate() Response[bool] {
@@ -225,11 +229,19 @@ func (s *Service) ApplyStagedUpdate() Response[bool] {
 		s.forceQuit.Store(true)
 		if quitFn != nil {
 			quitFn()
-			return
-		}
-		if ctx := s.wailsCtx(); ctx != nil {
+		} else if ctx := s.wailsCtx(); ctx != nil {
 			wailsruntime.Quit(ctx)
 		}
+		// If the process is still alive after the quit attempt (e.g. Wails quit failed or was vetoed),
+		// reset updateApplying & forceQuit so the user can retry applying the update.
+		resetDelay := updatePostQuitResetDelay
+		if resetDelay <= 0 {
+			resetDelay = 5 * time.Second
+		}
+		time.Sleep(resetDelay)
+		s.forceQuit.Store(false)
+		s.updateApplying.Store(false)
+		s.logger.Warn("updater", apperr.CodeBlocked, "原地更新触发退出后主进程仍在运行，已复位更新状态以便重试。", "")
 	}()
 
 	return okResp(true)

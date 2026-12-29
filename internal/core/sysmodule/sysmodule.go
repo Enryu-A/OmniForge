@@ -104,6 +104,7 @@ func normalizePartitionName(partition string) string {
 
 // MapModuleDestPath maps a worktree-relative POSIX file path to its target path inside a
 // Magisk / KernelSU / APatch module ZIP (e.g. system/..., system/product/..., system/vendor/...).
+// Returns "" when a non-empty partition name is invalid instead of silently falling back to system/.
 func MapModuleDestPath(partition, relPath string) string {
 	raw := strings.TrimLeft(filepath.ToSlash(strings.TrimSpace(relPath)), "/")
 	if raw == "" || strings.Contains(raw, ":") || strings.ContainsRune(raw, 0) {
@@ -113,7 +114,11 @@ func MapModuleDestPath(partition, relPath string) string {
 	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return ""
 	}
-	part := normalizePartitionName(partition)
+	trimmedPart := strings.TrimSpace(partition)
+	part := normalizePartitionName(trimmedPart)
+	if trimmedPart != "" && part == "" {
+		return ""
+	}
 	switch {
 	case strings.HasPrefix(clean, "system/"):
 		return clean
@@ -524,8 +529,12 @@ func BuildUniversalModuleZIP(ctx context.Context, req UniversalModuleRequest) (U
 		return UniversalModuleResult{}, apperr.Wrap(apperr.CodeInvalidPath, "无法解析模块输出目录路径。", req.OutputDir, err)
 	}
 
-	// Determine partition.
-	partition := normalizePartitionName(req.Partition)
+	// Determine partition; reject invalid non-empty partition names instead of silently falling back to system/.
+	rawPart := strings.TrimSpace(req.Partition)
+	partition := normalizePartitionName(rawPart)
+	if rawPart != "" && partition == "" {
+		return UniversalModuleResult{}, apperr.New(apperr.CodeInvalidPath, fmt.Sprintf("分区名 %q 非法，已拒绝生成模块。", req.Partition), req.Partition)
+	}
 	if partition == "" && strings.TrimSpace(req.ContextDir) != "" {
 		partition, _, _ = loadContextMetaBestEffort(req.ContextDir)
 	}

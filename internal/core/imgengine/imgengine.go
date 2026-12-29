@@ -493,8 +493,14 @@ func (e *Engine) unpackErofs(
 	rawMkfsOpt, _ := os.ReadFile(filepath.Join(configFolder, imgStem+"_mkfs_options"))
 
 	detectedComp := detectCompressorFromOptions(string(rawMkfsOpt), summary.IsCompressed)
-	lits, pats := fsctx.ParseFileContexts(string(rawFileCtx), imgStem)
-	perms := fsctx.ParseFsConfig(string(rawFsCfg), imgStem)
+	lits, pats, err := fsctx.ParseFileContextsStrict(string(rawFileCtx), imgStem)
+	if err != nil {
+		return UnpackResult{}, err
+	}
+	perms, err := fsctx.ParseFsConfigStrict(string(rawFsCfg), imgStem)
+	if err != nil {
+		return UnpackResult{}, err
+	}
 	// extract.erofs includes a canned lost+found row even when there is no such inode.
 	if _, err := os.Lstat(filepath.Join(workDir, "lost+found")); os.IsNotExist(err) {
 		delete(perms, "lost+found")

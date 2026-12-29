@@ -663,9 +663,10 @@ func (l *Logger) LogWithMeta(meta EntryMeta, level Level, tag, errorCode, messag
 		return
 	}
 	l.mu.RLock()
+	closed := l.closed
 	minLvl := l.minLevel
 	l.mu.RUnlock()
-	if levelRank(level) < levelRank(minLvl) {
+	if closed || levelRank(level) < levelRank(minLvl) {
 		return
 	}
 
@@ -687,7 +688,7 @@ func (l *Logger) LogWithMeta(meta EntryMeta, level Level, tag, errorCode, messag
 	}
 
 	l.mu.Lock()
-	if levelRank(level) < levelRank(l.minLevel) {
+	if l.closed || levelRank(level) < levelRank(l.minLevel) {
 		l.mu.Unlock()
 		return
 	}

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.9] - 2026-12-29
+
+### Fixed
+- **v2.0.4 修复任务单第五批（5.1–5.5：低优先级残留全量清零）**：
+  - **5.1 线刷包预览缓存指纹覆盖中间内容（条目52）**：`fastboot/archive.go` 升级为 `computeArchiveFingerprint`——≤ 64 MiB 归档执行全文件流式 SHA-256；> 64 MiB 超大线刷包采用 32 点等距分层采样（首、尾及 30 个内部区间各 4 KiB，共 128 KiB I/O），同 size+mtime 改动文件中间字节即时失效缓存。
+  - **5.2 `fsctx` 检查 `scanner.Err` 与上下文读入上限（条目53 残留）**：新增 `ParseFsConfigStrict` / `ParseFileContextsStrict`（检查 `scanner.Err()` 拒绝超长行截断）与 `readBoundedFile`（单文件 64 MiB 上限），`fsctx.Load` 与 `imgengine` EROFS 上下文解析同步接入。
+  - **5.3 更新包 ZIP Windows 尾随空格/点别名拦截（条目51 残留）**：`extractUpdateZipSafely` 按 Windows NTFS 规则规范化查重键（逐段去尾随空格/点并忽略大小写）且显式拒绝尾随空格/点条目。
+  - **5.4 `erofslab` 真实路径防联接点/大小写别名递归包含（条目58 残留）**：新增 `isPathInsideDirResolved` 与 Windows `GetFinalPathNameByHandle` 真实路径解析，彻底拦截经由 NTFS Junction 或大小写别名指向工作树内部的输出路径。
+  - **5.5 已修条目 6 项小残留全清**：
+    - **#12 `internal/app/updater.go`**：原地更新脚本启动并触发退出后若进程仍存活，延时复位 `updateApplying` 与 `forceQuit` 允许用户重试。
+    - **#21 `internal/core/sysmodule/sysmodule.go`**：非空非法分区名直接返回 `OF-1002` 错误（`MapModuleDestPath` 返回空串），不再静默降级到 `system/`。
+    - **#34 `internal/core/f2fs/f2fs.go`**：符号链接提取失败不再静默吞掉，记录 `SymlinksFailed` / `SymlinkFailures` 并在进度摘要中明确报告（`ctx` 取消则直接返回错误）。
+    - **#40 `internal/core/superimage/image.go`**：按 AOSP `liblp`/`libsnapshot` 规范放行 `LP_PARTITION_ATTR_DISABLED`（停用/回收快照分区）与活动分区的物理扇区复用，同时继续严格拦截活动分区间的非法物理区段重叠。
+    - **#54 `internal/core/applog/applog.go`**：`Close()` 后调用 `Log` / `LogWithMeta` 直接丢弃，不再追加环形缓冲也不触发 panic。
+    - **#55 `internal/core/executil/executil.go`**：核查全部 12 处 `runner.Run` 调用方均无需 >16 MiB 输出，并在 `Result` 暴露 `StdoutTruncated` / `StderrTruncated` 截断标记。
+
 ## [2.0.8] - 2026-12-29
 
 ### Fixed

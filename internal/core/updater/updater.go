@@ -1035,11 +1035,23 @@ func extractUpdateZipSafely(zipPath, extractDir string) (int, []string, error) {
 			return 0, nil, apperr.New(apperr.CodeCorruptedInput, "更新压缩包包含不允许的符号链接，已中止安装。", zf.Name)
 		}
 
-		lower := strings.ToLower(cleaned)
-		if seenEntries[lower] {
-			return 0, nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("更新压缩包存在重复或大小写冲突的条目：%s。", cleaned), zf.Name)
+		// Normalize duplicate check key per Windows NTFS filename rules (case-insensitive,
+		// stripping trailing spaces and dots on every segment) AND reject trailing space/dot names.
+		segs := strings.Split(cleaned, "/")
+		normSegs := make([]string, len(segs))
+		for idx, seg := range segs {
+			trimmed := strings.TrimRight(seg, " .")
+			if trimmed == "" || trimmed != seg {
+				return 0, nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("更新压缩包包含 Windows 非法尾随空格/点号条目：%s。", cleaned), zf.Name)
+			}
+			normSegs[idx] = strings.ToLower(trimmed)
 		}
-		seenEntries[lower] = true
+		dupKey := strings.Join(normSegs, "/")
+		if seenEntries[dupKey] {
+			return 0, nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("更新压缩包存在重复或 Windows 同名冲突条目：%s。", cleaned), zf.Name)
+		}
+		seenEntries[dupKey] = true
+		lower := dupKey
 		allowed := lower == "omniforge.exe" || lower == "plugins" || strings.HasPrefix(lower, "plugins/")
 		if !allowed {
 			return 0, nil, apperr.New(

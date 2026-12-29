@@ -411,7 +411,10 @@ func (i *Image) readMetadata(ctx context.Context, offset int64) error {
 				} else if i.covered != nil && !i.covered(int64(item.offset*sectorSize), int64(item.sectors*sectorSize)) {
 					info.Unavailable = "分区区段未被 Sparse 分片的数据块完整覆盖"
 				}
-				if item.sectors > 0 {
+				// AOSP liblp/libsnapshot Virtual A/B: disabled/retired snapshot partitions (LP_PARTITION_ATTR_DISABLED)
+				// are never mapped by dm-linear and may legitimately alias sectors reclaimed by active or COW partitions.
+				// Enforce strict non-overlap among active (non-disabled) partitions only.
+				if item.sectors > 0 && attributes&partDisabled == 0 {
 					sp := physSpan{dev: item.device, start: item.offset, end: item.offset + item.sectors, part: name}
 					for _, prev := range physSpans {
 						if prev.dev == sp.dev && sp.start < prev.end && prev.start < sp.end {

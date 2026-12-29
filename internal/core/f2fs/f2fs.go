@@ -82,6 +82,8 @@ type F2FSExtractResult struct {
 	FilesExtracted    int      `json:"filesExtracted"`
 	DirsExtracted     int      `json:"dirsExtracted"`
 	SymlinksExtracted int      `json:"symlinksExtracted"`
+	SymlinksFailed    int      `json:"symlinksFailed,omitempty"`
+	SymlinkFailures   []string `json:"symlinkFailures,omitempty"`
 	BytesExtracted    int64    `json:"bytesExtracted"`
 	Info              F2FSInfo `json:"info"`
 }
@@ -975,7 +977,13 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 					return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("F2FS 符号链接 %s 目标长度超出安全上限。", childRel), childRel)
 				}
 				var sb strings.Builder
-				if _, wErr := fs.writeInodeDataTo(ctx, childInode, &sb); wErr == nil {
+				if _, wErr := fs.writeInodeDataTo(ctx, childInode, &sb); wErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					res.SymlinksFailed++
+					res.SymlinkFailures = append(res.SymlinkFailures, fmt.Sprintf("%s: %v", childRel, wErr))
+				} else {
 					symlinks = append(symlinks, symlinkRecord{
 						Path:   childRel,
 						Target: sb.String(),
@@ -1003,7 +1011,11 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 	}
 
 	if progress != nil {
-		progress(100, fmt.Sprintf("F2FS 解包完成：%d 个文件，%d 个目录，%d 个符号链接", res.FilesExtracted, res.DirsExtracted, res.SymlinksExtracted))
+		msg := fmt.Sprintf("F2FS 解包完成：%d 个文件，%d 个目录，%d 个符号链接", res.FilesExtracted, res.DirsExtracted, res.SymlinksExtracted)
+		if res.SymlinksFailed > 0 {
+			msg += fmt.Sprintf("（%d 个符号链接提取失败）", res.SymlinksFailed)
+		}
+		progress(100, msg)
 	}
 	return res, nil
 }
