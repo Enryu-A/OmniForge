@@ -683,6 +683,10 @@ export function renderPayloadCard(app: OmniForgeApp, tasks: TaskSnapshot[], outp
   const insp = mode === 'remote' ? app.payloadRemoteInspect : app.payloadInspect;
   const selectedSet = mode === 'remote' ? app.payloadRemoteSelectedParts : app.payloadSelectedParts;
 
+  const remoteExtractSubmitting = Boolean(app.busyOps?.isBusy('payload:remote-extract'));
+  const remoteExtractBusy = busyExtract || remoteExtractSubmitting;
+  const remoteProbeBusy = app.payloadRemoteProbing || Boolean(app.busyOps?.isBusy('payload:remote-probe'));
+
   const renderRemoteSection = () => `
     <div class="md3-card-filled" style="margin-top:8px; padding:12px 14px;">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
@@ -695,13 +699,13 @@ export function renderPayloadCard(app: OmniForgeApp, tasks: TaskSnapshot[], outp
       <div class="of-super-controls">
         <input type="url" class="md3-input md3-mono" style="flex:1; min-width:min(100%, 240px); max-width:100%;" data-payload-field="remoteUrl"
           placeholder="粘贴支持 Range 的 http(s):// OTA ZIP 或 payload.bin 直链…" value="${esc(app.payloadRemoteUrl)}" />
-        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="payload-remote-probe" ${app.payloadRemoteUrl.trim() && !app.payloadRemoteProbing ? '' : 'disabled'}>
-          ${app.payloadRemoteProbing ? '正在远程探测…' : '远程探测分区清单'}
+        <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-action="payload-remote-probe" ${app.payloadRemoteUrl.trim() && !remoteProbeBusy ? '' : 'disabled'}>
+          ${remoteProbeBusy ? '正在远程探测…' : '远程探测分区清单'}
         </button>
         <button type="button" class="md3-btn md3-btn-filled md3-btn-sm" data-action="payload-remote-extract-unpack"
-          ${insp && !insp.isIncremental && selectedSet.size > 0 && !busyExtract ? '' : 'disabled'}>提取并直接解包所选分区 (${selectedSet.size})</button>
+          ${insp && !insp.isIncremental && selectedSet.size > 0 && !remoteExtractBusy ? '' : 'disabled'}>${remoteExtractSubmitting ? '提交中…' : `提取并直接解包所选分区 (${selectedSet.size})`}</button>
         <button type="button" class="md3-btn md3-btn-outlined md3-btn-sm" data-action="payload-remote-extract"
-          ${insp && !insp.isIncremental && selectedSet.size > 0 && !busyExtract ? '' : 'disabled'}>仅提取 .img (${selectedSet.size})</button>
+          ${insp && !insp.isIncremental && selectedSet.size > 0 && !remoteExtractBusy ? '' : 'disabled'}>${remoteExtractSubmitting ? '提交中…' : `仅提取 .img (${selectedSet.size})`}</button>
       </div>
     </div>
 
@@ -1385,30 +1389,32 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
   });
   root.querySelector('[data-action="payload-remote-probe"]')?.addEventListener('click', async () => {
     const url = app.payloadRemoteUrl.trim();
-    if (!url || app.payloadRemoteProbing) return;
-    app.payloadRemoteProbing = true;
-    app.render();
-    try {
-      const res = await Backend.inspectRemotePayloadURL(url);
-      if (app.payloadRemoteUrl.trim() !== url) return;
-      if (res.error) {
-        app.payloadRemoteInspect = null;
-        app.payloadRemoteSelectedParts.clear();
-        app.showError(res.error);
-        return;
-      }
-      app.payloadRemoteInspect = res.data ?? null;
-      app.payloadRemoteSelectedParts.clear();
-      // Default to pre-selecting boot / init_boot if present so users save maximum bandwidth
-      for (const p of app.payloadRemoteInspect?.partitions ?? []) {
-        const low = p.name.toLowerCase();
-        if (low === 'boot' || low === 'init_boot') app.payloadRemoteSelectedParts.add(p.name);
-      }
-      app.showNotice(`远程探测成功：共 ${app.payloadRemoteInspect?.partitions.length ?? 0} 个分区`);
-    } finally {
-      app.payloadRemoteProbing = false;
+    if (!url) return;
+    await app.busyOps.run('payload:remote-probe', async () => {
+      app.payloadRemoteProbing = true;
       app.render();
-    }
+      try {
+        const res = await Backend.inspectRemotePayloadURL(url);
+        if (app.payloadRemoteUrl.trim() !== url) return;
+        if (res.error) {
+          app.payloadRemoteInspect = null;
+          app.payloadRemoteSelectedParts.clear();
+          app.showError(res.error);
+          return;
+        }
+        app.payloadRemoteInspect = res.data ?? null;
+        app.payloadRemoteSelectedParts.clear();
+        // Default to pre-selecting boot / init_boot if present so users save maximum bandwidth
+        for (const p of app.payloadRemoteInspect?.partitions ?? []) {
+          const low = p.name.toLowerCase();
+          if (low === 'boot' || low === 'init_boot') app.payloadRemoteSelectedParts.add(p.name);
+        }
+        app.showNotice(`远程探测成功：共 ${app.payloadRemoteInspect?.partitions.length ?? 0} 个分区`);
+      } finally {
+        app.payloadRemoteProbing = false;
+        app.render();
+      }
+    });
   });
   root.querySelector('[data-action="payload-remote-boot-only"]')?.addEventListener('click', () => {
     app.payloadRemoteSelectedParts.clear();
@@ -1423,31 +1429,41 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
   root.querySelector('[data-action="payload-remote-extract"]')?.addEventListener('click', async () => {
     const url = app.payloadRemoteUrl.trim();
     if (!url || app.payloadRemoteSelectedParts.size === 0) return;
-    const res = await Backend.extractRemotePayloadPartitions(
-      {
-        url,
-        partitions: Array.from(app.payloadRemoteSelectedParts),
-        xzToolPath: app.payloadXZToolPath.trim() || undefined,
-      },
-      app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '',
-    );
-    if (res.error) app.showError(res.error);
-    else app.showNotice(`已提交远程 HTTP Range 单分区提取任务（${app.payloadRemoteSelectedParts.size} 个分区）`);
+    const parts = Array.from(app.payloadRemoteSelectedParts);
+    await app.busyOps.run('payload:remote-extract', async () => {
+      app.render();
+      const res = await Backend.extractRemotePayloadPartitions(
+        {
+          url,
+          partitions: parts,
+          xzToolPath: app.payloadXZToolPath.trim() || undefined,
+        },
+        app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '',
+      );
+      if (res.error) app.showError(res.error);
+      else app.showNotice(`已提交远程 HTTP Range 单分区提取任务（${parts.length} 个分区）`);
+    });
+    app.render();
   });
   root.querySelector('[data-action="payload-remote-extract-unpack"]')?.addEventListener('click', async () => {
     const url = app.payloadRemoteUrl.trim();
     if (!url || app.payloadRemoteSelectedParts.size === 0) return;
-    const res = await Backend.extractAndUnpackRemotePayload(
-      {
-        url,
-        partitions: Array.from(app.payloadRemoteSelectedParts),
-        xzToolPath: app.payloadXZToolPath.trim() || undefined,
-      },
-      app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '',
-      true,
-    );
-    if (res.error) app.showError(res.error);
-    else app.showNotice(`已提交远程提取并一键解包任务（${app.payloadRemoteSelectedParts.size} 个分区）`);
+    const parts = Array.from(app.payloadRemoteSelectedParts);
+    await app.busyOps.run('payload:remote-extract', async () => {
+      app.render();
+      const res = await Backend.extractAndUnpackRemotePayload(
+        {
+          url,
+          partitions: parts,
+          xzToolPath: app.payloadXZToolPath.trim() || undefined,
+        },
+        app.unpackOutputRoot || app.state?.settings.paths.projectsDir || '',
+        true,
+      );
+      if (res.error) app.showError(res.error);
+      else app.showNotice(`已提交远程提取并一键解包任务（${parts.length} 个分区）`);
+    });
+    app.render();
   });
   root.querySelector('[data-action="payload-select-core"]')?.addEventListener('click', () => {
     const isRemote = app.payloadMode === 'remote';

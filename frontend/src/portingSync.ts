@@ -28,6 +28,7 @@ export class PortingSaveCoordinator {
   public readonly dirtyBoardIds = new Set<string>();
   private readonly mutationSeqByBoard = new Map<string, number>();
   private readonly lastSavedVersionByBoard = new Map<string, number>();
+  private readonly deletedBoardTombstones = new Map<string, number>();
   private globalSyncVersion = 0;
 
   private readonly pendingByBoard = new Map<string, PendingSaveEntry>();
@@ -89,6 +90,18 @@ export class PortingSaveCoordinator {
     this.lastSavedVersionByBoard.set(boardId, this.globalSyncVersion);
   }
 
+  public isDeleted(boardId: string): boolean {
+    if (!boardId) return false;
+    return this.deletedBoardTombstones.has(boardId);
+  }
+
+  public markDeleted(boardId: string): void {
+    if (!boardId) return;
+    this.clearBoard(boardId);
+    this.globalSyncVersion++;
+    this.deletedBoardTombstones.set(boardId, this.globalSyncVersion);
+  }
+
   public clearBoard(boardId: string): void {
     if (!boardId) return;
     this.host.cancelAutoSaveTimer(boardId);
@@ -107,6 +120,7 @@ export class PortingSaveCoordinator {
     this.dirtyBoardIds.clear();
     this.mutationSeqByBoard.clear();
     this.lastSavedVersionByBoard.clear();
+    this.deletedBoardTombstones.clear();
     this.globalSyncVersion = 0;
     for (const [, pending] of this.pendingByBoard) {
       for (const w of pending.waiters) w.resolve(false);
@@ -139,6 +153,9 @@ export class PortingSaveCoordinator {
     const merged: PortingBoard[] = [];
     const seen = new Set<string>();
     for (const rb of remoteBoards) {
+      if (this.deletedBoardTombstones.has(rb.id)) {
+        continue;
+      }
       seen.add(rb.id);
       if (keepLocalIds.has(rb.id) && localById.has(rb.id)) {
         merged.push(localById.get(rb.id)!);
@@ -148,6 +165,9 @@ export class PortingSaveCoordinator {
     }
     // Preserve local dirty/recently-saved boards not yet present in stale list response.
     for (const lb of localBoards) {
+      if (this.deletedBoardTombstones.has(lb.id)) {
+        continue;
+      }
       if (!seen.has(lb.id) && keepLocalIds.has(lb.id)) {
         merged.unshift(lb);
       }
@@ -160,8 +180,12 @@ export class PortingSaveCoordinator {
    * Handles a backend push (`porting:updated`). When the target board has local unsaved edits or
    * a save in flight, merges ONLY runner progress fields, bumps board seq so an in-flight save
    * cannot overwrite the merged status, and schedules a serialized follow-up save.
+   * Ignores delayed pushes for deleted boards (tombstone guard).
    */
   public applyPushUpdate(updatedBoard: PortingBoard): void {
+    if (!updatedBoard?.id || this.deletedBoardTombstones.has(updatedBoard.id)) {
+      return;
+    }
     const boards = this.host.getBoards();
     const idx = boards.findIndex((b) => b.id === updatedBoard.id);
     if (this.isBoardBusyOrDirty(updatedBoard.id)) {
@@ -195,6 +219,9 @@ export class PortingSaveCoordinator {
    * overwriting local edits on other cards.
    */
   public mergeImportedSingleCard(targetBoardId: string, serverBoard: PortingBoard, seqBeforeImport: number): number {
+    if (this.deletedBoardTombstones.has(targetBoardId) || this.deletedBoardTombstones.has(serverBoard.id)) {
+      return 0;
+    }
     const boards = this.host.getBoards();
     const idx = boards.findIndex((b) => b.id === targetBoardId);
     if (idx < 0) {

@@ -785,36 +785,36 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   // Left tree -> Partition worktree click: stay in current edit/repack tool if applicable, else open Prop Editor
   root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-wt]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const wt = btn.dataset.ideTreeWt;
       if (!wt) return;
-      app.setActiveEditWorkTree(wt);
       const stayInEdit = app.activeZone === 'projects' && app.projectTab === 'edit';
       const stayInRepack =
         app.activeZone === 'projects' &&
         app.projectTab === 'partitions' &&
         app.getActiveTool('partitions') === 'mod-repack';
       if (!stayInEdit && !stayInRepack) {
-        if (app.activeZone !== 'projects') app.switchZone('projects');
+        if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
         app.projectTab = 'edit';
         app.activeToolByTab.edit = 'mod-prop';
       }
+      app.setActiveEditWorkTree(wt);
       app.render();
     });
   });
 
   // Left tree -> Boot workdir click: activate & open Boot Studio!
   root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-boot]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const dir = btn.dataset.ideTreeBoot;
       if (!dir) return;
+      if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
       const found = app.bootWorkDirs.find((b) => b.workDir === dir);
       app.selectedBootWorkDir = dir;
       if (found) {
         app.bootRepackCmdline = found.meta.cmdline ?? '';
         app.bootRepackClearCmdline = false;
       }
-      if (app.activeZone !== 'projects') app.switchZone('projects');
       app.projectTab = 'partitions';
       app.activeToolByTab.partitions = 'mod-boot-studio';
       app.bootStudioSubTab = 'boot';
@@ -824,9 +824,10 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   // Left tree -> Vendor_Boot workdir click
   root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-vboot]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const dir = btn.dataset.ideTreeVboot;
       if (!dir) return;
+      if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
       const found = app.vendorBootWorkDirs.find((b) => b.workDir === dir);
       app.selectedVendorBootWorkDir = dir;
       if (found) {
@@ -834,7 +835,6 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
         app.vendorBootConfig = found.bootconfig ?? '';
         app.vendorBootClearCmdline = false;
       }
-      if (app.activeZone !== 'projects') app.switchZone('projects');
       app.projectTab = 'partitions';
       app.activeToolByTab.partitions = 'mod-boot-studio';
       app.bootStudioSubTab = 'vendor_boot';
@@ -847,6 +847,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.ideTreeFb;
       if (!id) return;
+      if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
       const result = await Backend.openFastbootProject(id);
       if (result.error) {
         app.showError(result.error);
@@ -856,7 +857,6 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
         app.fastbootProject = result.data;
         app.fastbootBaseline = null;
       }
-      if (app.activeZone !== 'projects') app.switchZone('projects');
       app.projectTab = 'packages';
       app.activeToolByTab.packages = 'mod-fastboot';
       app.render();
@@ -865,10 +865,10 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   // Left tree -> Porting input card click
   root.querySelectorAll<HTMLButtonElement>('[data-ide-tree-porting-card]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const cardId = btn.dataset.ideTreePortingCard;
       if (!cardId) return;
-      if (app.activeZone !== 'porting') app.switchZone('porting');
+      if (app.activeZone !== 'porting' && !(await app.switchZone('porting'))) return;
       app.portingSelectedCardId = cardId;
       app.ideRightCollapsed = false;
       try {
@@ -882,11 +882,11 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   // Right inspector quick tool jumps
   root.querySelectorAll<HTMLButtonElement>('[data-ide-jump-tool]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const spec = btn.dataset.ideJumpTool || '';
       const [tab, tool] = spec.split(':') as [Exclude<ProjectSubTab, 'overview'>, string];
       if (!tab) return;
-      if (app.activeZone !== 'projects') app.switchZone('projects');
+      if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
       app.projectTab = tab;
       if (tool) app.activeToolByTab[tab] = tool;
       app.render();
@@ -895,7 +895,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll<HTMLButtonElement>('[data-ide-open-cleanup]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      app.jumpToFeatureById('data-cleanup');
+      void app.jumpToFeatureById('data-cleanup');
     });
   });
 
@@ -994,36 +994,35 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
           { id: 'open', label: '在资源管理器打开' },
         ],
         async (action) => {
+          if (action === 'open') {
+            const res = await Backend.openExistingDirectory(wt);
+            if (res.error) app.showError(res.error);
+            return;
+          }
+          if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
           app.setActiveEditWorkTree(wt);
           if (action === 'prop') {
             app.projectTab = 'edit';
             app.activeToolByTab.edit = 'mod-prop';
-            if (app.activeZone !== 'projects') app.switchZone('projects');
-            else app.render();
+            app.render();
           } else if (action === 'repack') {
             app.studioWorkTree = wt;
             app.projectTab = 'partitions';
             app.activeToolByTab.partitions = 'mod-repack';
-            if (app.activeZone !== 'projects') app.switchZone('projects');
-            else app.render();
+            app.render();
           } else if (action === 'debloat') {
             app.debloatWorkTree = wt;
             app.projectTab = 'edit';
             app.activeToolByTab.edit = 'mod-debloat';
-            if (app.activeZone !== 'projects') app.switchZone('projects');
-            else app.render();
+            app.render();
           } else if (action === 'extdiff') {
             const res = await Backend.diffWorkTreeExternalChanges(wt);
             if (res.error) return app.showError(res.error);
             app.externalDiffReport = res.data ?? null;
             app.projectTab = 'partitions';
             app.activeToolByTab.partitions = 'mod-unpack';
-            if (app.activeZone !== 'projects') app.switchZone('projects');
             if (res.data) app.showNotice(res.data.summary);
             app.render();
-          } else if (action === 'open') {
-            const res = await Backend.openExistingDirectory(wt);
-            if (res.error) app.showError(res.error);
           }
         },
       );
@@ -1048,6 +1047,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
             if (res.error) app.showError(res.error);
             return;
           }
+          if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
           app.selectedBootWorkDir = dir;
           if (found) {
             app.bootRepackCmdline = found.meta.cmdline ?? '';
@@ -1062,8 +1062,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
             app.bootModulesReport = res.data ?? null;
             if (res.data) app.showNotice(res.data.summary);
           }
-          if (app.activeZone !== 'projects') app.switchZone('projects');
-          else app.render();
+          app.render();
         },
       );
     });
@@ -1088,6 +1087,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
             if (res.error) app.showError(res.error);
             return;
           }
+          if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
           app.selectedVendorBootWorkDir = dir;
           if (found) {
             app.vendorBootCmdline = found.cmdline ?? '';
@@ -1115,8 +1115,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
               if (res.data) app.showNotice(res.data.summary);
             }
           }
-          if (app.activeZone !== 'projects') app.switchZone('projects');
-          else app.render();
+          app.render();
         },
       );
     });
@@ -1138,6 +1137,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
             const res = await Backend.openExistingDirectory(found.directory);
             if (res.error) app.showError(res.error);
           } else if (action === 'open-proj') {
+            if (app.activeZone !== 'projects' && !(await app.switchZone('projects'))) return;
             const res = await Backend.openFastbootProject(id);
             if (res.error) return app.showError(res.error);
             if (res.data) {
@@ -1146,8 +1146,7 @@ export function bindIdePanelEvents(app: OmniForgeApp, root: HTMLElement): void {
             }
             app.projectTab = 'packages';
             app.activeToolByTab.packages = 'mod-fastboot';
-            if (app.activeZone !== 'projects') app.switchZone('projects');
-            else app.render();
+            app.render();
           }
         },
       );

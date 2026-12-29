@@ -468,8 +468,8 @@ export function renderPortingZone(app: OmniForgeApp, externalInspector = false):
         <button type="button" class="md3-btn md3-btn-tonal md3-btn-sm" data-porting-action="save-board" ${app.portingSaving ? 'disabled' : ''}>
           ${app.portingSaving ? '保存中…' : app.portingDirty ? '保存看板 *' : '已保存'}
         </button>
-        <button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-action="delete-board">
-          ${app.portingConfirmDeleteId === active.id ? '确认删除' : '删除看板'}
+        <button type="button" class="md3-btn md3-btn-danger md3-btn-sm" data-porting-action="delete-board" ${app.busyOps?.isBusy('porting:delete-board') ? 'disabled' : ''}>
+          ${app.busyOps?.isBusy('porting:delete-board') ? '删除中…' : app.portingConfirmDeleteId === active.id ? '确认删除' : '删除看板'}
         </button>
       </div>
     </details>
@@ -1174,6 +1174,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
   });
 
   root.querySelector('[data-porting-action="delete-board"]')?.addEventListener('click', () => {
+    if (app.busyOps.isBusy('porting:delete-board')) return;
     const active = app.getActivePortingBoard();
     if (!active) return;
     if (app.portingConfirmDeleteId !== active.id) {

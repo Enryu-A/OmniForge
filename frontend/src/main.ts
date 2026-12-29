@@ -1833,7 +1833,12 @@ export class OmniForgeApp {
     this.bindAlertToastHost(host);
   }
 
-  public switchZone(zone: NavZone): void {
+  public async switchZone(zone: NavZone): Promise<boolean> {
+    if (this.activeZone === 'porting' && zone !== 'porting') {
+      if (!(await this.ensureActivePortingBoardSaved('离开移植看板'))) {
+        return false;
+      }
+    }
     if (this.activeZone === 'app_logs' && zone !== 'app_logs') {
       this.appLogViewer.unmount();
     }
@@ -1853,6 +1858,7 @@ export class OmniForgeApp {
     if (zone === 'porting') {
       void this.ensurePortingLoaded();
     }
+    return true;
   }
 
   public getActivePortingBoard(): PortingBoard | null {
@@ -2102,25 +2108,32 @@ export class OmniForgeApp {
   }
 
   public async deleteActivePortingBoard(): Promise<void> {
-    const active = this.getActivePortingBoard();
-    if (!active) return;
-    if (!(await this.ensureActivePortingBoardSaved('删除看板'))) {
-      return;
-    }
-    const res = await Backend.deletePortingBoard(active.id);
-    if (!res.ok) {
-      if (res.error) this.showError(res.error);
-      return;
-    }
-    this.portingSync.clearBoard(active.id);
-    this.portingBoards = this.portingBoards.filter((b) => b.id !== active.id);
-    this.portingActiveBoardId = this.portingBoards[0]?.id || '';
-    this.portingSelectedCardId = '';
-    this.portingAddPickerCol = null;
-    this.portingConfirmDeleteId = '';
-    this.portingUndoStack = [];
-    this.portingRedoStack = [];
-    this.showNotice(`已删除移植看板「${active.name}」。`);
+    await this.busyOps.run('porting:delete-board', async () => {
+      const active = this.getActivePortingBoard();
+      if (!active) return;
+      this.render();
+      try {
+        if (!(await this.ensureActivePortingBoardSaved('删除看板'))) {
+          return;
+        }
+        const res = await Backend.deletePortingBoard(active.id);
+        if (!res.ok) {
+          if (res.error) this.showError(res.error);
+          return;
+        }
+        this.portingSync.markDeleted(active.id);
+        this.portingBoards = this.portingBoards.filter((b) => b.id !== active.id);
+        this.portingActiveBoardId = this.portingBoards[0]?.id || '';
+        this.portingSelectedCardId = '';
+        this.portingAddPickerCol = null;
+        this.portingConfirmDeleteId = '';
+        this.portingUndoStack = [];
+        this.portingRedoStack = [];
+        this.showNotice(`已删除移植看板「${active.name}」。`);
+      } finally {
+        this.render();
+      }
+    });
   }
 
   public saveSettings(mutator: (draft: GlobalSettings) => void): Promise<boolean> {
@@ -2552,40 +2565,40 @@ export class OmniForgeApp {
     });
   }
 
-  public jumpToFeatureById(featureId: string): void {
+  public async jumpToFeatureById(featureId: string): Promise<boolean> {
     if (featureId.startsWith('dyn:')) {
       this.featureSearchQuery = '';
       this.featureSearchActiveIdx = 0;
       if (featureId.startsWith('dyn:wt:')) {
+        if (this.activeZone !== 'projects' && !(await this.switchZone('projects'))) return false;
         const wt = featureId.slice('dyn:wt:'.length);
         this.setActiveEditWorkTree(wt);
         this.projectTab = 'edit';
         this.activeToolByTab.edit = 'mod-prop';
-        if (this.activeZone !== 'projects') this.switchZone('projects');
-        else this.render();
-        return;
+        this.render();
+        return true;
       }
       if (featureId.startsWith('dyn:boot:')) {
+        if (this.activeZone !== 'projects' && !(await this.switchZone('projects'))) return false;
         const dir = featureId.slice('dyn:boot:'.length);
         this.selectedBootWorkDir = dir;
         this.syncBootWorkDirDraft(dir);
         this.projectTab = 'partitions';
         this.activeToolByTab.partitions = 'mod-boot-studio';
         this.bootStudioSubTab = 'boot';
-        if (this.activeZone !== 'projects') this.switchZone('projects');
-        else this.render();
-        return;
+        this.render();
+        return true;
       }
       if (featureId.startsWith('dyn:vboot:')) {
+        if (this.activeZone !== 'projects' && !(await this.switchZone('projects'))) return false;
         const dir = featureId.slice('dyn:vboot:'.length);
         this.selectedVendorBootWorkDir = dir;
         this.syncVendorBootWorkDirDraft(dir);
         this.projectTab = 'partitions';
         this.activeToolByTab.partitions = 'mod-boot-studio';
         this.bootStudioSubTab = 'vendor_boot';
-        if (this.activeZone !== 'projects') this.switchZone('projects');
-        else this.render();
-        return;
+        this.render();
+        return true;
       }
       if (featureId.startsWith('dyn:card:')) {
         const rest = featureId.slice('dyn:card:'.length);
@@ -2593,27 +2606,30 @@ export class OmniForgeApp {
         const boardId = sep >= 0 ? rest.slice(0, sep) : rest;
         const cardId = sep >= 0 ? rest.slice(sep + 1) : '';
         const targetBoardId = boardId || this.portingActiveBoardId;
-        void (async () => {
-          if (targetBoardId && targetBoardId !== this.portingActiveBoardId) {
-            const switched = await this.selectPortingBoard(targetBoardId, cardId);
-            if (!switched) return;
-          } else {
-            this.portingSelectedCardId = cardId || '';
-          }
-          this.ideRightCollapsed = false;
-          try {
-            window.localStorage.setItem('of_ide_right_collapsed', '0');
-          } catch {
-            // ignore
-          }
-          if (this.activeZone !== 'porting') this.switchZone('porting');
-          else this.render();
-        })();
-        return;
+        if (targetBoardId && targetBoardId !== this.portingActiveBoardId) {
+          const switched = await this.selectPortingBoard(targetBoardId, cardId);
+          if (!switched) return false;
+        } else {
+          this.portingSelectedCardId = cardId || '';
+        }
+        this.ideRightCollapsed = false;
+        try {
+          window.localStorage.setItem('of_ide_right_collapsed', '0');
+        } catch {
+          // ignore
+        }
+        if (this.activeZone !== 'porting') {
+          return this.switchZone('porting');
+        }
+        this.render();
+        return true;
       }
     }
     const target = FEATURE_DIRECTORY.find((f) => f.id === featureId);
-    if (!target) return;
+    if (!target) return false;
+    if (target.zone !== this.activeZone) {
+      if (!(await this.switchZone(target.zone))) return false;
+    }
     this.featureSearchQuery = '';
     this.featureSearchActiveIdx = 0;
     if (target.id === 'remote-payload') this.payloadMode = 'remote';
@@ -2627,9 +2643,6 @@ export class OmniForgeApp {
         'mod-avb-batch': 'mod-avb',
       };
       this.activeToolByTab[target.tab] = toolMap[target.anchor] || target.anchor;
-    }
-    if (target.zone !== this.activeZone) {
-      this.switchZone(target.zone);
     }
     if (target.zone === 'projects' && target.tab) {
       if (this.projectTab === 'overview' && target.tab !== 'overview' && this.showProjectAudit) {
@@ -2654,6 +2667,7 @@ export class OmniForgeApp {
         }
       }, 1800);
     }
+    return true;
   }
 
   public renderQuickSearchResultsHtml(): string {
@@ -4940,18 +4954,16 @@ export class OmniForgeApp {
     root.querySelectorAll<HTMLElement>('[data-zone]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const target = btn.dataset.zone as NavZone | undefined;
-        if (target) this.switchZone(target);
+        if (target) void this.switchZone(target);
       });
     });
 
     root.querySelectorAll<HTMLButtonElement>('[data-sidebar-project-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const nextTab = btn.dataset.sidebarProjectTab as ProjectSubTab | undefined;
         if (!nextTab) return;
         if (this.activeZone !== 'projects') {
-          if (this.activeZone === 'app_logs') this.appLogViewer.unmount();
-          if (this.activeZone === 'device_log') this.deviceLogViewer.unmount();
-          this.activeZone = 'projects';
+          if (!(await this.switchZone('projects'))) return;
         }
         if (this.projectTab === 'overview' && nextTab !== 'overview' && this.showProjectAudit) {
           this.auditLogViewer.unmount();
@@ -4991,8 +5003,8 @@ export class OmniForgeApp {
       el.addEventListener('click', () => this.switchZone('app_logs'));
     });
 
-    root.querySelector('[data-action="goto-updates"]')?.addEventListener('click', () => {
-      this.switchZone('settings');
+    root.querySelector('[data-action="goto-updates"]')?.addEventListener('click', async () => {
+      if (!(await this.switchZone('settings'))) return;
       requestAnimationFrame(() => {
         document.getElementById('settings-updates')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });

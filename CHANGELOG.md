@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.13] - 2026-12-29
+
+### Fixed
+- **v2.0.9 下一轮修复任务单第四批（4.1–4.3：前端状态与竞态收口）**：
+  - **4.1 已删看板墓碑防复活**：`frontend/src/portingSync.ts` 新增 `deletedBoardTombstones`、`markDeleted` 与 `isDeleted`，在 `applyListResponse`、`applyPushUpdate` 与 `mergeImportedSingleCard` 中统一过滤已删除看板 ID；`frontend/src/main.ts` 的 `deleteActivePortingBoard` 删除成功后写入墓碑，防止在途慢列表响应或延迟 `porting:updated` 推送导致已删看板复活。
+  - **4.2 离开移植区所有入口统一先落盘**：`frontend/src/main.ts` 的 `switchZone` 与 `jumpToFeatureById` 改为 `async Promise<boolean>`，离开 `porting` 且当前看板有未保存改动时先 `await ensureActivePortingBoardSaved` 并在保存失败时阻断切区；移除侧边栏 `data-sidebar-project-tab` 直接写 `this.activeZone = 'projects'` 的旁路；`frontend/src/ide/idePanels.ts` 的右栏快捷跳转（`data-ide-jump-tool`）、左树节点点击与右键菜单全部等待 `switchZone` 回执后再修改 `projectTab`/`activeToolByTab`。
+  - **4.3 删除看板与远程 Payload 提取接入 `busyOps`**：`deleteActivePortingBoard`（`porting:delete-board`）、`payload-remote-extract` / `payload-remote-extract-unpack`（`payload:remote-extract`）与 `payload-remote-probe`（`payload:remote-probe`）统一接入应用级 `app.busyOps.run`，并在 `porting.ts` / `projectsWorkbench.ts` 渲染层同步按钮 `disabled` 与提交中文案，防止 `render()` 重绘后重复提交。
+
 ## [2.0.12] - 2026-12-29
 
 ### Fixed
