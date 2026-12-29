@@ -272,9 +272,14 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 	}, nil
 }
 
+// maxGIFTotalPixels caps cumulative decoded pixels across all frames of an animated GIF
+// before gif.DecodeAll allocates paletted frame buffers (~1 byte/pixel + compositing),
+// preventing multi-frame OOM bombs (e.g., 600 frames × 4096×2048). Overridable in tests.
+var maxGIFTotalPixels int64 = 256_000_000
+
 // validateGIFBeforeDecode scans the GIF binary structure (Logical Screen Descriptor and every
-// Image Descriptor) with zero pixel allocation to reject crafted oversized frames or frame-count
-// bombs before gif.DecodeAll allocates frame buffers.
+// Image Descriptor) with zero pixel allocation to reject crafted oversized frames, frame-count
+// bombs, or cumulative multi-frame pixel bombs before gif.DecodeAll allocates frame buffers.
 func validateGIFBeforeDecode(raw []byte, maxDim int, maxPixels int64, maxFrameCap int) error {
 	if len(raw) < 13 {
 		return fmt.Errorf("GIF 文件头不完整（长度 %d）", len(raw))
@@ -316,6 +321,11 @@ func validateGIFBeforeDecode(raw []byte, maxDim int, maxPixels int64, maxFrameCa
 	}
 
 	frames := 0
+	var totalPixels int64
+	totalCap := maxGIFTotalPixels
+	if totalCap <= 0 {
+		totalCap = 256_000_000
+	}
 	for pos < len(raw) {
 		introducer := raw[pos]
 		pos++
@@ -341,13 +351,18 @@ func validateGIFBeforeDecode(raw []byte, maxDim int, maxPixels int64, maxFrameCa
 			frameH := int(binary.LittleEndian.Uint16(raw[pos+6 : pos+8]))
 			imgPacked := raw[pos+8]
 			pos += 9
-			if frameW <= 0 || frameH <= 0 || frameW > maxDim || frameH > maxDim || int64(frameW)*int64(frameH) > maxPixels {
+			framePixels := int64(frameW) * int64(frameH)
+			if frameW <= 0 || frameH <= 0 || frameW > maxDim || frameH > maxDim || framePixels > maxPixels {
 				return fmt.Errorf("GIF 第 %d 帧尺寸异常或超出安全上限（%dx%d，最大 %dx%d）", frames+1, frameW, frameH, maxDim, maxDim)
 			}
 			frames++
 			if frames > maxFrameCap {
 				return fmt.Errorf("GIF 帧数超出安全上限（最大 %d 帧）", maxFrameCap)
 			}
+			if totalPixels > totalCap-framePixels {
+				return fmt.Errorf("GIF 累计总像素超出安全上限（第 %d 帧累计超过 %d 像素，已拒绝解码以防 OOM）", frames, totalCap)
+			}
+			totalPixels += framePixels
 			if imgPacked&0x80 != 0 {
 				lctEntries := 1 << ((imgPacked & 0x07) + 1)
 				pos += 3 * lctEntries

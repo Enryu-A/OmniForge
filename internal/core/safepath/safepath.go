@@ -1,5 +1,5 @@
-// Package safepath provides symlink- and junction-resistant file and directory creation helpers
-// confined to an explicit extraction root directory. Zero GUI/Wails imports.
+// Package safepath provides symlink-, junction-, and hardlink-resistant file and directory
+// creation helpers confined to an explicit extraction root directory. Zero GUI/Wails imports.
 package safepath
 
 import (
@@ -11,7 +11,7 @@ import (
 )
 
 func resolveRealPathWithAncestors(absPath string) (string, error) {
-	if ev, err := filepath.EvalSymlinks(absPath); err == nil && ev != "" {
+	if ev, err := resolveRealPathPlatform(absPath); err == nil && ev != "" {
 		return filepath.Clean(ev), nil
 	}
 	cur := absPath
@@ -23,7 +23,7 @@ func resolveRealPathWithAncestors(absPath string) (string, error) {
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
-		if ev, err := filepath.EvalSymlinks(cur); err == nil && ev != "" {
+		if ev, err := resolveRealPathPlatform(cur); err == nil && ev != "" {
 			res := ev
 			for i := len(tail) - 1; i >= 0; i-- {
 				res = filepath.Join(res, tail[i])
@@ -33,13 +33,34 @@ func resolveRealPathWithAncestors(absPath string) (string, error) {
 	}
 }
 
-// EnsureSafeTarget verifies that targetPath lies strictly inside rootDir and that neither
-// targetPath itself nor any existing parent component between rootDir and targetPath is a
-// symlink or Windows NTFS junction escaping rootDir.
+// checkRootNotReparse verifies that rootDir itself (if it exists) is not a symlink or Windows NTFS junction.
+func checkRootNotReparse(absRoot string) error {
+	fi, lErr := os.Lstat(absRoot)
+	if os.IsNotExist(lErr) {
+		return nil
+	}
+	if lErr != nil {
+		return apperr.Wrap(apperr.CodeInvalidPath, "无法检查提取根目录安全性。", absRoot, lErr)
+	}
+	if isReparseOrSymlink(fi) {
+		return apperr.New(apperr.CodeInvalidPath, "提取根目录本身为符号链接或联接点，已拒绝操作。", absRoot)
+	}
+	if !fi.IsDir() {
+		return apperr.New(apperr.CodeInvalidPath, "提取根路径不是目录。", absRoot)
+	}
+	return nil
+}
+
+// EnsureSafeTarget verifies that rootDir itself is not a symlink/junction, that targetPath lies
+// strictly inside rootDir, and that neither targetPath itself nor any existing parent component
+// between rootDir and targetPath is a symlink or Windows NTFS junction escaping rootDir.
 func EnsureSafeTarget(rootDir, targetPath string) error {
 	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
 	if err != nil {
 		return apperr.Wrap(apperr.CodeInvalidPath, "无法解析提取根目录路径。", rootDir, err)
+	}
+	if err := checkRootNotReparse(absRoot); err != nil {
+		return err
 	}
 	absTarget, err := filepath.Abs(filepath.Clean(targetPath))
 	if err != nil {
@@ -70,7 +91,8 @@ func EnsureSafeTarget(rootDir, targetPath string) error {
 		}
 	}
 
-	// Double-check resolved real path against resolved real root (catches any OS reparse alias).
+	// Double-check resolved real path (including Windows junctions via GetFinalPathNameByHandle)
+	// against resolved real root (catches any OS reparse alias).
 	realRoot, err := resolveRealPathWithAncestors(absRoot)
 	if err != nil {
 		return apperr.Wrap(apperr.CodeInvalidPath, "无法解析根目录真实路径。", rootDir, err)
@@ -91,6 +113,9 @@ func MkdirAllInRoot(rootDir, dirPath string, perm os.FileMode) error {
 	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
 	if err != nil {
 		return apperr.Wrap(apperr.CodeInvalidPath, "无法解析根目录路径。", rootDir, err)
+	}
+	if err := checkRootNotReparse(absRoot); err != nil {
+		return err
 	}
 	absDir, err := filepath.Abs(filepath.Clean(dirPath))
 	if err != nil {
@@ -128,8 +153,9 @@ func MkdirAllInRoot(rootDir, dirPath string, perm os.FileMode) error {
 	return EnsureSafeTarget(absRoot, absDir)
 }
 
-// OpenWriteFileInRoot validates targetPath and all its ancestors within rootDir, safely creates
-// missing parent directories, re-validates, and opens targetPath for writing.
+// OpenWriteFileInRoot validates rootDir, targetPath, and all ancestors within rootDir, safely
+// creates missing parent directories, rejects any pre-planted hardlink (nlink > 1) or symlink/junction
+// both before open and on the opened handle before truncating, and returns a writable *os.File.
 func OpenWriteFileInRoot(rootDir, targetPath string, perm os.FileMode) (*os.File, error) {
 	if err := EnsureSafeTarget(rootDir, targetPath); err != nil {
 		return nil, err
@@ -140,7 +166,37 @@ func OpenWriteFileInRoot(rootDir, targetPath string, perm os.FileMode) (*os.File
 	if err := EnsureSafeTarget(rootDir, targetPath); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if fi, lErr := os.Lstat(targetPath); lErr == nil {
+		if isReparseOrSymlink(fi) {
+			return nil, apperr.New(apperr.CodeInvalidPath, "目标路径存在预存符号链接/联接点，已拒绝覆写。", targetPath)
+		}
+		if fi.IsDir() {
+			return nil, apperr.New(apperr.CodeInvalidPath, "目标路径是目录，无法作为文件写入。", targetPath)
+		}
+		if links, nErr := fileLinkCount(targetPath); nErr == nil && links > 1 {
+			return nil, apperr.New(apperr.CodeInvalidPath, "目标路径存在预存硬链接（链接数大于 1），已拒绝覆写以防波及根外文件。", targetPath)
+		}
+	}
+
+	// Open WITHOUT O_TRUNC first so a TOCTOU hardlink/reparse swap can never truncate an outside file.
+	f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY, perm)
+	if err != nil {
+		return nil, err
+	}
+	links, isReparse, hErr := handleLinkCountAndReparse(f)
+	if hErr != nil {
+		_ = f.Close()
+		return nil, apperr.Wrap(apperr.CodeInvalidPath, "无法核验已打开目标文件的链接属性，已中止写入。", targetPath, hErr)
+	}
+	if isReparse || links > 1 {
+		_ = f.Close()
+		return nil, apperr.New(apperr.CodeInvalidPath, "目标文件在打开时检测到硬链接或重解析点，已中止截断与写入。", targetPath)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // WriteFileInRoot safely writes data into targetPath within rootDir.

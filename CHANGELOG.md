@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.12] - 2026-12-29
+
+### Fixed
+- **v2.0.9 下一轮修复任务单第三批（3.1–3.6：安全边界与资源上限）**：
+  - **3.1 `safepath` 根本身联接点与预存硬链接防护**：`internal/core/safepath/safepath.go` + `safepath_windows.go` + `safepath_other.go` 新增 `checkRootNotReparse`（拒绝根目录本身为符号链接/NTFS 联接点）与 Windows `GetFinalPathNameByHandle` 真实路径解析；`OpenWriteFileInRoot` 在打开前及已打开句柄上（截断前）校验 `NumberOfLinks > 1` / 重解析点，防止经预存硬链接覆写根外文件。
+  - **3.2 `payload` 零声明体积大偏移稀疏炸弹防护**：`internal/core/payload/payload.go` 与 `remote.go` 的 `estimateSelectedPayloadBytes`、`validateExtentBounds`、`payloadWriteBudget.accountSpan`、`zeroExtents` 与 `extentWriter.Write` 在 `WriteAt` 落盘前将 `(StartBlock + NumBlocks) * blockSize` 计入单分区与跨分区累计逻辑体积预算，即使 `NewPartitionInfo.Size == 0` 也拦截大偏移稀疏放大。
+  - **3.3 GIF 多帧总像素累积上限**：`internal/core/semantic/bootanim_builder.go` 的 `validateGIFBeforeDecode` 累加所有 `0x2C` 帧描述符像素并受 `maxGIFTotalPixels`（256,000,000 像素）约束，在 `gif.DecodeAll` 分配缓冲前拦截多帧像素炸弹。
+  - **3.4 `romdiff` 补丁导出 tar/zip 流式体积上限**：`internal/core/romdiff/export_patch.go` 的 `streamArchiveFilesToZip` 新增 `copyBoundedPatchMember`，对 tar.gz 与 zip 分支同时执行单成员（64 GiB）与累计（128 GiB）流式字节上限，超限中止并自动清理半成品 ZIP。
+  - **3.5 远程 Payload 探测请求与响应体超时**：`internal/core/payload/remote.go` 的 `newHTTPRangeReaderAt` 使用 `context.WithTimeout` 约束探测请求，并以 `readFullWithIdleTimeout` 替代裸 `io.Copy` 读取 1 字节探测体，防止服务器回完 206 响应头后卡死响应体。
+  - **3.6 `sdat` `brotliStreamReader.Close()` 有界超时**：`internal/core/sdat/sdat.go` 为 `Close()` 阶段的尾部排空与 `cmd.Wait()` 引入 `brotliCloseTimeout`（默认 5s），超时后强制终止子进程并返回超时错误，正常快速退出不受影响。
+
 ## [2.0.11] - 2026-12-29
 
 ### Fixed

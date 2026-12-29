@@ -325,6 +325,44 @@ func normalizeArchiveEntry(name string) string {
 	return clean
 }
 
+// Streaming size caps for archive extraction in diff patch module export (matching fastboot/odin).
+// Overridable in tests.
+var (
+	maxDiffPatchMemberBytes int64 = 64 << 30  // 64 GiB per archive member
+	maxDiffPatchTotalBytes  int64 = 128 << 30 // 128 GiB cumulative across all exported members
+)
+
+func copyBoundedPatchMember(dst io.Writer, src io.Reader, name string, totalCopied *int64) error {
+	memberCap := maxDiffPatchMemberBytes
+	if memberCap <= 0 {
+		memberCap = 64 << 30
+	}
+	totalCap := maxDiffPatchTotalBytes
+	if totalCap <= 0 {
+		totalCap = 128 << 30
+	}
+	remTotal := totalCap - *totalCopied
+	if remTotal < 0 {
+		remTotal = 0
+	}
+	limit := memberCap
+	if remTotal < limit {
+		limit = remTotal
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, limit+1))
+	if err != nil {
+		return err
+	}
+	if n > memberCap {
+		return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("归档成员 %s 实际解压体积超过单文件安全上限（%d 字节），已中止导出。", name, memberCap), name)
+	}
+	if *totalCopied > totalCap-n {
+		return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("归档累计导出体积超过安全上限（%d 字节），已中止导出。", totalCap), name)
+	}
+	*totalCopied += n
+	return nil
+}
+
 func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []string, zw *zip.Writer) (int, []string, error) {
 	wanted := make(map[string]bool, len(rels))
 	for _, r := range rels {
@@ -334,6 +372,7 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 	seenDest := make(map[string]bool, len(rels))
 	var skipped []string
 	copied := 0
+	var totalCopied int64
 
 	low := strings.ToLower(archivePath)
 	if strings.HasSuffix(low, ".zip") {
@@ -355,6 +394,9 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 				skipped = append(skipped, norm+"（仅支持普通文件，已跳过符号链接或目录）")
 				continue
 			}
+			if maxDiffPatchMemberBytes > 0 && f.UncompressedSize64 > uint64(maxDiffPatchMemberBytes) {
+				return copied, skipped, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("ZIP 成员 %s 声明体积超出单文件安全上限。", norm), norm)
+			}
 			dest := mapRelPathToModuleDest(norm)
 			if dest == "" || isReservedDiffModuleDest(dest) || seenDest[dest] {
 				skipped = append(skipped, norm+"（模块目标路径无效或重复）")
@@ -370,7 +412,7 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 				_ = rc.Close()
 				return copied, skipped, wErr
 			}
-			_, cErr := io.Copy(w, rc)
+			cErr := copyBoundedPatchMember(w, rc, norm, &totalCopied)
 			_ = rc.Close()
 			if cErr != nil {
 				return copied, skipped, cErr
@@ -423,6 +465,9 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 				skipped = append(skipped, norm+"（仅支持普通文件，已跳过符号链接或目录）")
 				continue
 			}
+			if hdr.Size < 0 || (maxDiffPatchMemberBytes > 0 && hdr.Size > maxDiffPatchMemberBytes) {
+				return copied, skipped, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("tar 成员 %s 声明体积异常或超过单文件安全上限。", norm), norm)
+			}
 			dest := mapRelPathToModuleDest(norm)
 			if dest == "" || isReservedDiffModuleDest(dest) || seenDest[dest] {
 				skipped = append(skipped, norm+"（模块目标路径无效或重复）")
@@ -433,7 +478,7 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 			if wErr != nil {
 				return copied, skipped, wErr
 			}
-			if _, cErr := io.Copy(w, tr); cErr != nil {
+			if cErr := copyBoundedPatchMember(w, tr, norm, &totalCopied); cErr != nil {
 				return copied, skipped, cErr
 			}
 			copied++

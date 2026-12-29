@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"omniforge/internal/core/apperr"
 )
@@ -469,29 +470,77 @@ func (b *brotliStreamReader) Read(p []byte) (int, error) {
 	return b.stdout.Read(p)
 }
 
+// brotliCloseTimeout bounds trailing stdout drain and cmd.Wait() during Close()
+// so a stalled/hung brotli subprocess cannot hang extraction indefinitely. Overridable in tests.
+var brotliCloseTimeout = 5 * time.Second
+
 func (b *brotliStreamReader) Close() error {
 	if b.closed {
 		return nil
 	}
 	b.closed = true
-	// Bounded drain (64 KiB max) to let clean EOF finish without unbounded memory/CPU waste on malformed streams.
-	const maxDrainBytes = 64 << 10
-	n, _ := io.CopyN(io.Discard, b.stdout, maxDrainBytes+1)
-	_ = b.stdout.Close()
-	if n > maxDrainBytes && b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
+
+	timeout := brotliCloseTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
 	}
-	if err := b.cmd.Wait(); err != nil {
+
+	const maxDrainBytes = 64 << 10
+	waitCh := make(chan error, 1)
+	go func() {
+		n, _ := io.CopyN(io.Discard, b.stdout, maxDrainBytes+1)
+		_ = b.stdout.Close()
+		if n > maxDrainBytes && b.cmd != nil && b.cmd.Process != nil {
+			_ = b.cmd.Process.Kill()
+		}
+		if b.cmd != nil {
+			waitCh <- b.cmd.Wait()
+		} else {
+			waitCh <- nil
+		}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-waitCh:
+		if err != nil {
+			return apperr.NewToolError(
+				apperr.CodeToolNonZeroExit,
+				filepath.Base(b.cmd.Path),
+				nil,
+				"brotli 解压 .new.dat.br 失败（可能原包损坏）。",
+				b.stderr.String(),
+				err,
+			)
+		}
+		return nil
+	case <-timer.C:
+		if b.cmd != nil && b.cmd.Process != nil {
+			_ = b.cmd.Process.Kill()
+		}
+		_ = b.stdout.Close()
+		// Wait briefly for the reaping goroutine after forced kill so no zombie process leaks.
+		reapTimer := time.NewTimer(2 * time.Second)
+		defer reapTimer.Stop()
+		select {
+		case <-waitCh:
+		case <-reapTimer.C:
+		}
+		toolName := "brotli"
+		if b.cmd != nil && b.cmd.Path != "" {
+			toolName = filepath.Base(b.cmd.Path)
+		}
 		return apperr.NewToolError(
 			apperr.CodeToolNonZeroExit,
-			filepath.Base(b.cmd.Path),
+			toolName,
 			nil,
-			"brotli 解压 .new.dat.br 失败（可能原包损坏）。",
+			fmt.Sprintf("brotli 解压进程在关闭阶段超时（%v）未退出，已强制终止。", timeout),
 			b.stderr.String(),
-			err,
+			context.DeadlineExceeded,
 		)
 	}
-	return nil
 }
 
 // Abort terminates the brotli subprocess immediately on error/cancellation paths

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -156,8 +157,12 @@ func newHTTPRangeReaderAt(ctx context.Context, rawURL string, timeout time.Durat
 		},
 	}
 
-	// Probe first byte with Range: bytes=0-0 to strictly verify 206 Partial Content & total size.
-	probeReq, err := http.NewRequestWithContext(ctx, http.MethodGet, validURL, nil)
+	// Probe first byte with Range: bytes=0-0 under a bounded total timeout so a server that
+	// stalls during headers or after sending headers cannot hang probe indefinitely.
+	probeCtx, probeCancel := context.WithTimeout(ctx, timeout)
+	defer probeCancel()
+
+	probeReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, validURL, nil)
 	if err != nil {
 		return nil, apperr.Wrap(apperr.CodeInvalidPath, "构建远程 HTTP 探测请求失败。", validURL, err)
 	}
@@ -193,8 +198,13 @@ func newHTTPRangeReaderAt(ctx context.Context, rawURL string, timeout time.Durat
 		)
 	}
 
-	// Drain 1-byte probe body so HTTP keep-alive connection can be reused cleanly.
-	nProbe, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 16))
+	// Read 1-byte probe body with bounded idle/total timeout so a server that sends headers
+	// and then stalls the body cannot block probe forever.
+	var probeBuf [1]byte
+	nProbe, probeErr := readFullWithIdleTimeout(probeCtx, resp.Body, probeBuf[:], timeout, probeCancel)
+	if probeErr != nil && !errors.Is(probeErr, io.ErrUnexpectedEOF) {
+		return nil, apperr.Wrap(apperr.CodeCorruptedInput, "远程服务器探测响应体读取超时或中断。", validURL, probeErr)
+	}
 
 	ra := &httpRangeReaderAt{
 		ctx:             ctx,
@@ -206,7 +216,7 @@ func newHTTPRangeReaderAt(ctx context.Context, rawURL string, timeout time.Durat
 		lruItems:        make(map[int64]*list.Element, remoteMaxCachedBlocks),
 	}
 	ra.reqCount.Add(1)
-	ra.bytesFetched.Add(nProbe)
+	ra.bytesFetched.Add(int64(nProbe))
 	return ra, nil
 }
 
@@ -622,9 +632,10 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 		}
 	}()
 
+	var partMaxEnd int64
 	if declaredSize > 0 {
-		if budget != nil && declaredSize > budget.limit {
-			return ExtractedPartition{}, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("远程分区 %s 声明的体积超过安全上限。", pu.PartitionName), "")
+		if err := budget.accountSpan(&partMaxEnd, declaredSize); err != nil {
+			return ExtractedPartition{}, err
 		}
 		if err := tmpFile.Truncate(declaredSize); err != nil {
 			return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "预分配分区镜像空间失败。", tmpPath, err)
@@ -640,13 +651,13 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 			continue
 		}
 		for _, ext := range op.DstExtents {
-			if err := validateExtentBounds(ext, blockSize, declaredSize); err != nil {
+			if err := validateExtentBounds(ext, blockSize, declaredSize, budget); err != nil {
 				return ExtractedPartition{}, err
 			}
 		}
 		switch op.Type {
 		case OpZero, OpDiscard:
-			if err := zeroExtents(tmpFile, op.DstExtents, blockSize, budget); err != nil {
+			if err := zeroExtentsWithSpan(tmpFile, op.DstExtents, blockSize, budget, &partMaxEnd); err != nil {
 				return ExtractedPartition{}, err
 			}
 			continue
@@ -671,6 +682,7 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 			}
 
 			ew := newExtentWriter(tmpFile, op.DstExtents, blockSize, budget)
+			ew.partMaxEnd = &partMaxEnd
 
 			var decErr error
 			switch op.Type {

@@ -543,7 +543,7 @@ func sanitizePartitionFilename(raw string) (string, error) {
 	return safeName, nil
 }
 
-func validateExtentBounds(ext Extent, blockSize, declaredSize int64) error {
+func validateExtentBounds(ext Extent, blockSize, declaredSize int64, budget *payloadWriteBudget) error {
 	if blockSize <= 0 {
 		return apperr.New(apperr.CodeCorruptedInput, "payload.bin 块大小无效。", "")
 	}
@@ -555,6 +555,14 @@ func validateExtentBounds(ext Extent, blockSize, declaredSize int64) error {
 	endBlock := ext.StartBlock + ext.NumBlocks
 	if endBlock > maxBlocksInt64 {
 		return apperr.New(apperr.CodeCorruptedInput, "payload.bin 分区操作区段结束偏移溢出。", fmt.Sprintf("endBlock=%d bs=%d", endBlock, blockSize))
+	}
+	endBytes := int64(endBlock) * blockSize
+	maxAllowed := maxTotalPayloadExtractBytes
+	if budget != nil && budget.limit > 0 {
+		maxAllowed = budget.limit
+	}
+	if maxAllowed > 0 && endBytes > maxAllowed {
+		return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 分区操作区段目标偏移（%d 字节）超过安全上限（%d 字节），已拒绝稀疏放大。", endBytes, maxAllowed), fmt.Sprintf("endBlock=%d bs=%d", endBlock, blockSize))
 	}
 	if declaredSize > 0 {
 		maxDeclaredBlocks := (uint64(declaredSize) + bs - 1) / bs
@@ -585,8 +593,9 @@ func mulUint64Checked(a, b uint64) (uint64, bool) {
 }
 
 type payloadWriteBudget struct {
-	limit int64
-	used  atomic.Int64
+	limit    int64
+	used     atomic.Int64
+	spanUsed atomic.Int64
 }
 
 func newPayloadWriteBudget(limit int64) *payloadWriteBudget {
@@ -607,6 +616,30 @@ func (b *payloadWriteBudget) consume(n int64) error {
 	return nil
 }
 
+// accountSpan enforces that neither an individual file's logical end offset (including sparse holes
+// from large StartBlock offsets when declaredSize == 0) nor the cumulative logical size across all
+// extracted partitions exceeds the budget limit, checked BEFORE WriteAt/Truncate touches disk.
+func (b *payloadWriteBudget) accountSpan(partMaxEnd *int64, endOff int64) error {
+	if b == nil || endOff <= 0 {
+		return nil
+	}
+	if endOff > b.limit {
+		return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 提取目标文件偏移（%d 字节）超过安全上限（%d 字节），已阻止稀疏文件放大。", endOff, b.limit), "")
+	}
+	if partMaxEnd == nil {
+		return nil
+	}
+	if endOff > *partMaxEnd {
+		delta := endOff - *partMaxEnd
+		curSpan := b.spanUsed.Add(delta)
+		if curSpan < 0 || curSpan > b.limit {
+			return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 提取累计逻辑文件体积超过安全上限（%d 字节），已立即中止。", b.limit), "")
+		}
+		*partMaxEnd = endOff
+	}
+	return nil
+}
+
 func estimateSelectedPayloadBytes(selected []PartitionUpdate, blockSize uint32) (uint64, error) {
 	if blockSize == 0 {
 		return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 块大小无效（0）。", "")
@@ -616,6 +649,7 @@ func estimateSelectedPayloadBytes(selected []PartitionUpdate, blockSize uint32) 
 	var total uint64
 	for _, pu := range selected {
 		var extentSum uint64
+		var maxEndBytes uint64
 		for _, op := range pu.Operations {
 			for _, ext := range op.DstExtents {
 				extBytes, ok := mulUint64Checked(ext.NumBlocks, bs)
@@ -626,9 +660,23 @@ func estimateSelectedPayloadBytes(selected []PartitionUpdate, blockSize uint32) 
 				if !ok || extentSum > limit {
 					return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 分区区段累计体积溢出或超过安全上限。", pu.PartitionName)
 				}
+				endBlock, ok := addUint64Checked(ext.StartBlock, ext.NumBlocks)
+				if !ok {
+					return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 分区区段结束块号溢出。", pu.PartitionName)
+				}
+				endBytes, ok := mulUint64Checked(endBlock, bs)
+				if !ok || endBytes > limit {
+					return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 分区区段目标偏移溢出或超过安全上限（防止稀疏文件炸弹）。", pu.PartitionName)
+				}
+				if endBytes > maxEndBytes {
+					maxEndBytes = endBytes
+				}
 			}
 		}
 		partBytes := extentSum
+		if maxEndBytes > partBytes {
+			partBytes = maxEndBytes
+		}
 		if pu.NewPartitionInfo != nil && pu.NewPartitionInfo.Size > partBytes {
 			partBytes = pu.NewPartitionInfo.Size
 		}
@@ -679,9 +727,10 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 		}
 	}()
 
+	var partMaxEnd int64
 	if declaredSize > 0 {
-		if budget != nil && declaredSize > budget.limit {
-			return ExtractedPartition{}, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("分区 %s 声明的体积超过安全上限。", pu.PartitionName), "")
+		if err := budget.accountSpan(&partMaxEnd, declaredSize); err != nil {
+			return ExtractedPartition{}, err
 		}
 		if err := f.Truncate(declaredSize); err != nil {
 			return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "预分配分区镜像空间失败。", outPath, err)
@@ -697,14 +746,14 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 			continue
 		}
 		for _, ext := range op.DstExtents {
-			if err := validateExtentBounds(ext, blockSize, declaredSize); err != nil {
+			if err := validateExtentBounds(ext, blockSize, declaredSize, budget); err != nil {
 				return ExtractedPartition{}, err
 			}
 		}
 		switch op.Type {
 		case OpZero, OpDiscard:
 			// Target extents are already zero-filled (or explicitly zeroed for reused regions).
-			if err := zeroExtents(f, op.DstExtents, blockSize, budget); err != nil {
+			if err := zeroExtentsWithSpan(f, op.DstExtents, blockSize, budget, &partMaxEnd); err != nil {
 				return ExtractedPartition{}, err
 			}
 			continue
@@ -729,6 +778,7 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 			}
 
 			ew := newExtentWriter(f, op.DstExtents, blockSize, budget)
+			ew.partMaxEnd = &partMaxEnd
 
 			var decErr error
 			switch op.Type {
@@ -820,14 +870,25 @@ type hashWrapper struct {
 }
 
 func zeroExtents(f *os.File, extents []Extent, blockSize int64, budget *payloadWriteBudget) error {
+	var localMaxEnd int64
+	return zeroExtentsWithSpan(f, extents, blockSize, budget, &localMaxEnd)
+}
+
+func zeroExtentsWithSpan(f *os.File, extents []Extent, blockSize int64, budget *payloadWriteBudget, partMaxEnd *int64) error {
 	zeroBuf := make([]byte, 256<<10)
 	for _, ext := range extents {
+		if err := validateExtentBounds(ext, blockSize, 0, budget); err != nil {
+			return err
+		}
 		off := int64(ext.StartBlock) * blockSize
 		rem := int64(ext.NumBlocks) * blockSize
 		for rem > 0 {
 			step := int64(len(zeroBuf))
 			if rem < step {
 				step = rem
+			}
+			if err := budget.accountSpan(partMaxEnd, off+step); err != nil {
+				return err
 			}
 			if err := budget.consume(step); err != nil {
 				return err
@@ -843,13 +904,15 @@ func zeroExtents(f *os.File, extents []Extent, blockSize int64, budget *payloadW
 }
 
 // extentWriter streams sequential decoded bytes across one or more non-contiguous DstExtents,
-// tracking cumulative bytes written and excess bytes so both multi-chunk overflow and short
-// truncated output are caught deterministically.
+// tracking cumulative bytes written, sparse end-offset high-water marks, and excess bytes so
+// both multi-chunk overflow, sparse offset bombs, and short truncated output are caught deterministically.
 type extentWriter struct {
 	file          *os.File
 	extents       []Extent
 	blockSize     int64
 	budget        *payloadWriteBudget
+	partMaxEnd    *int64
+	localMaxEnd   int64
 	extIdx        int
 	extOff        int64
 	written       int64
@@ -871,6 +934,13 @@ func newExtentWriter(f *os.File, extents []Extent, blockSize int64, budget *payl
 	}
 }
 
+func (ew *extentWriter) maxEndPtr() *int64 {
+	if ew.partMaxEnd != nil {
+		return ew.partMaxEnd
+	}
+	return &ew.localMaxEnd
+}
+
 func (ew *extentWriter) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
@@ -881,6 +951,9 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 				"")
 		}
 		ext := ew.extents[ew.extIdx]
+		if err := validateExtentBounds(ext, ew.blockSize, 0, ew.budget); err != nil {
+			return total, err
+		}
 		extBytes := int64(ext.NumBlocks) * ew.blockSize
 		avail := extBytes - ew.extOff
 		if avail <= 0 {
@@ -892,10 +965,13 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 		if step > avail {
 			step = avail
 		}
+		fileOff := int64(ext.StartBlock)*ew.blockSize + ew.extOff
+		if err := ew.budget.accountSpan(ew.maxEndPtr(), fileOff+step); err != nil {
+			return total, err
+		}
 		if err := ew.budget.consume(step); err != nil {
 			return total, err
 		}
-		fileOff := int64(ext.StartBlock)*ew.blockSize + ew.extOff
 		n, err := ew.file.WriteAt(p[:step], fileOff)
 		total += n
 		ew.written += int64(n)
