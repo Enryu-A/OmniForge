@@ -77,6 +77,7 @@ type deviceLogManager struct {
 	cancel       context.CancelFunc
 	done         chan struct{}
 	flushFn      func()
+	closeRawFn   func()
 	serial       string
 	backend      string
 	sourceFile   string
@@ -104,9 +105,11 @@ func (m *deviceLogManager) stopLocked() {
 	m.sessionID++
 	cancel := m.cancel
 	done := m.done
+	closeRaw := m.closeRawFn
 	m.cancel = nil
 	m.done = nil
 	m.flushFn = nil
+	m.closeRawFn = nil
 	m.capturing = false
 	m.mu.Unlock()
 	if cancel != nil {
@@ -115,8 +118,14 @@ func (m *deviceLogManager) stopLocked() {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(6 * time.Second):
+		case <-time.After(2 * time.Second):
 		}
+	}
+	// Guarantee the raw log file handle is flushed and closed immediately on stop even if
+	// an unresponsive underlying reader has not yet returned. Because sessionID was already
+	// incremented above, any late callbacks from the old generation are discarded before I/O.
+	if closeRaw != nil {
+		closeRaw()
 	}
 }
 
@@ -139,6 +148,7 @@ func (m *deviceLogManager) reset() {
 	m.lines = nil
 	m.translator = nil
 	m.flushFn = nil
+	m.closeRawFn = nil
 	m.capturing = false
 	m.cancel = nil
 	m.done = nil
@@ -489,7 +499,37 @@ func (s *Service) StartDeviceLogCapture(backend, adbPath, serverAddr, serial, fi
 	s.devLog.mu.Unlock()
 
 	client := s.newADBClient(backend, adbPath, serverAddr)
+	streamFn := s.devLogStreamFn
+	if streamFn == nil {
+		streamFn = client.StreamLogcat
+	}
 	uiQueue := make(chan applog.Entry, 4096)
+
+	var bwMu sync.Mutex
+	bw := bufio.NewWriterSize(outFile, 128<<10)
+	bwClosed := false
+	flushRaw := func() {
+		bwMu.Lock()
+		if !bwClosed {
+			_ = bw.Flush()
+		}
+		bwMu.Unlock()
+	}
+	closeRaw := func() {
+		bwMu.Lock()
+		if !bwClosed {
+			_ = bw.Flush()
+			bwClosed = true
+			_ = outFile.Close()
+		}
+		bwMu.Unlock()
+	}
+	s.devLog.mu.Lock()
+	if s.devLog.sessionID == sid {
+		s.devLog.flushFn = flushRaw
+		s.devLog.closeRawFn = closeRaw
+	}
+	s.devLog.mu.Unlock()
 
 	// 120ms batched UI emitter so burst traffic never blocks DOM rendering (Spec Section 7).
 	go func() {
@@ -512,6 +552,8 @@ func (s *Service) StartDeviceLogCapture(backend, adbPath, serverAddr, serial, fi
 		}
 		for {
 			select {
+			case <-capCtx.Done():
+				return
 			case entry, ok := <-uiQueue:
 				if !ok {
 					flush()
@@ -529,27 +571,8 @@ func (s *Service) StartDeviceLogCapture(backend, adbPath, serverAddr, serial, fi
 
 	// Stream reader goroutine
 	go func() {
-		var bwMu sync.Mutex
-		bw := bufio.NewWriterSize(outFile, 128<<10)
-		bwClosed := false
-		flushRaw := func() {
-			bwMu.Lock()
-			if !bwClosed {
-				_ = bw.Flush()
-			}
-			bwMu.Unlock()
-		}
-		s.devLog.mu.Lock()
-		if s.devLog.sessionID == sid {
-			s.devLog.flushFn = flushRaw
-		}
-		s.devLog.mu.Unlock()
 		defer func() {
-			bwMu.Lock()
-			_ = bw.Flush()
-			bwClosed = true
-			_ = outFile.Close()
-			bwMu.Unlock()
+			closeRaw()
 			close(uiQueue)
 			var emitStop bool
 			s.devLog.mu.Lock()
@@ -558,6 +581,7 @@ func (s *Service) StartDeviceLogCapture(backend, adbPath, serverAddr, serial, fi
 				s.devLog.cancel = nil
 				s.devLog.done = nil
 				s.devLog.flushFn = nil
+				s.devLog.closeRawFn = nil
 				emitStop = true
 			}
 			s.devLog.mu.Unlock()
@@ -567,14 +591,9 @@ func (s *Service) StartDeviceLogCapture(backend, adbPath, serverAddr, serial, fi
 			}
 		}()
 
-		err := client.StreamLogcat(capCtx, serial, filterSpec, func(raw string) {
-			// Always persist raw line verbatim to disk first (zero disk loss).
-			bwMu.Lock()
-			if !bwClosed {
-				_, _ = bw.WriteString(raw + "\n")
-			}
-			bwMu.Unlock()
-
+		err := streamFn(capCtx, serial, filterSpec, func(raw string) {
+			// Check generation BEFORE any disk write or memory append so an old session that
+			// ignores cancellation can never write stale lines after stopLocked().
 			s.devLog.mu.Lock()
 			if s.devLog.sessionID != sid {
 				s.devLog.mu.Unlock()
@@ -590,6 +609,13 @@ func (s *Service) StartDeviceLogCapture(backend, adbPath, serverAddr, serial, fi
 			}
 			tr := s.devLog.translator
 			s.devLog.mu.Unlock()
+
+			// Persist raw line verbatim to disk only while this generation's file handle is open.
+			bwMu.Lock()
+			if !bwClosed {
+				_, _ = bw.WriteString(raw + "\n")
+			}
+			bwMu.Unlock()
 			if total%200 == 0 {
 				flushRaw()
 			}

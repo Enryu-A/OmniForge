@@ -555,6 +555,7 @@ func (c *Client) StreamLogcat(ctx context.Context, serial, filterSpec string, on
 		return err
 	}
 	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
 		_ = conn.Close()
 	})
 	defer stopWatch()

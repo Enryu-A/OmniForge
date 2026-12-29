@@ -91,89 +91,97 @@ func (s *Service) repackErofsInternal(req ErofsRepackOptions) Response[string] {
 	}
 	cfg := s.settingsMgr.Get()
 	id, err := s.queue.Submit("erofs_repack", "回打包 EROFS · "+filepath.Base(project.Dir), func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
-		unlock := s.lockProject(project.WorkTree)
+		unlock, lErr := s.lockProjectContext(ctx, project.WorkTree)
+		if lErr != nil {
+			return nil, lErr
+		}
 		defer unlock()
-		rep.Report(2, "正在加载分区上下文")
-		bundle, err := fsctx.Load(project.ContextDir)
-		if err != nil {
-			return nil, err
-		}
-		if bundle.Meta.FilesystemType != "erofs" && !req.AllowCrossFS {
-			return nil, apperr.New(apperr.CodeUnsupportedFormat, "请选择 EROFS 解包工程。", project.WorkTree)
-		}
-		effectiveCtxDir := project.ContextDir
-		if bundle.Meta.FilesystemType != "erofs" && req.AllowCrossFS {
-			origFS := bundle.Meta.FilesystemType
-			tmpCtxDir, tErr := os.MkdirTemp("", "omniforge-crossfs-erofs-*")
-			if tErr != nil {
-				return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建跨文件系统临时上下文目录。", project.ContextDir, tErr)
-			}
-			defer os.RemoveAll(tmpCtxDir)
-			bundle.Meta.FilesystemType = "erofs"
-			if bundle.Meta.BlockSize == 0 {
-				bundle.Meta.BlockSize = 4096
-			}
-			if strings.TrimSpace(req.Compressor) == "" && (strings.TrimSpace(bundle.Meta.Compressor) == "" || bundle.Meta.Compressor == "未读到") {
-				bundle.Meta.Compressor = "lz4hc,9"
-			}
-			if sErr := bundle.Save(tmpCtxDir); sErr != nil {
-				return nil, sErr
-			}
-			effectiveCtxDir = tmpCtxDir
-			s.logger.Warn("crossfs", "", fmt.Sprintf("跨文件系统转换（%s -> erofs）：已自动适配 EROFS 上下文，刷入前请务必同步修改 fstab 挂载类型为 erofs 并移除 ext4 专属挂载标志。", origFS), project.WorkTree)
-		}
-		dir, reportDir, err := project.reserveRepackDirs("erofs")
-		if err != nil {
-			return nil, err
-		}
-		fileName := sanitizeOutputImgName(req.OutputFileName, bundle.Meta.PartitionName)
-		output, _, uErr := sysinfo.ResolveUniqueOutputPath(filepath.Join(dir, fileName))
-		if uErr != nil {
-			return nil, uErr
-		}
-		reportPath := filepath.Join(reportDir, "erofs-repack-report.json")
-		complete := false
-		defer func() {
-			if !complete {
-				_ = os.Remove(output)
-				_ = os.Remove(reportPath)
-				if reportDir != dir {
-					_ = os.Remove(reportDir)
-				}
-				_ = os.Remove(dir)
-			}
-		}()
-		result, err := s.lab.RepackProject(ctx, erofslab.ProjectRequest{
-			WorkTreeDir: project.WorkTree, ContextDir: effectiveCtxDir,
-			OutputImagePath: output, ToolsWorkDir: cfg.Paths.ToolsWorkDir,
-			OutputSparseMode:   req.OutputSparseMode,
-			CompressorOverride: req.Compressor,
-			PClusterOverride:   req.PClusterBytes,
-		}, rep.Report)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		export := erofsExport{
-			ProjectRepackResult: result, OutputDir: dir, ReportDir: reportDir, ReportPath: reportPath,
-		}
-		data, err := json.MarshalIndent(export, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(reportPath, data, 0644); err != nil {
-			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存 EROFS 回打包报告。", reportPath, err)
-		}
-		complete = true
-		s.logger.Info("erofs", "EROFS 回打包与解回对账通过", fmt.Sprintf("work=%s out=%s compressor=%s sparse=%t sha256=%s", project.WorkTree, output, result.Outcome.Compressor, result.Sparse, result.Outcome.ImageSHA256))
-		return export, nil
+		return s.executeErofsRepackLocked(ctx, rep, project, cfg.Paths.ToolsWorkDir, req)
 	})
 	if err != nil {
 		return errResp[string](s.logger, "erofs", err)
 	}
 	return okResp(id)
+}
+
+// executeErofsRepackLocked runs an EROFS repack assuming the caller already holds the project lock for project.WorkTree.
+func (s *Service) executeErofsRepackLocked(ctx context.Context, rep taskqueue.Reporter, project partitionProject, toolsWorkDir string, req ErofsRepackOptions) (erofsExport, error) {
+	rep.Report(2, "正在加载分区上下文")
+	bundle, err := fsctx.Load(project.ContextDir)
+	if err != nil {
+		return erofsExport{}, err
+	}
+	if bundle.Meta.FilesystemType != "erofs" && !req.AllowCrossFS {
+		return erofsExport{}, apperr.New(apperr.CodeUnsupportedFormat, "请选择 EROFS 解包工程。", project.WorkTree)
+	}
+	effectiveCtxDir := project.ContextDir
+	if bundle.Meta.FilesystemType != "erofs" && req.AllowCrossFS {
+		origFS := bundle.Meta.FilesystemType
+		tmpCtxDir, tErr := os.MkdirTemp("", "omniforge-crossfs-erofs-*")
+		if tErr != nil {
+			return erofsExport{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建跨文件系统临时上下文目录。", project.ContextDir, tErr)
+		}
+		defer os.RemoveAll(tmpCtxDir)
+		bundle.Meta.FilesystemType = "erofs"
+		if bundle.Meta.BlockSize == 0 {
+			bundle.Meta.BlockSize = 4096
+		}
+		if strings.TrimSpace(req.Compressor) == "" && (strings.TrimSpace(bundle.Meta.Compressor) == "" || bundle.Meta.Compressor == "未读到") {
+			bundle.Meta.Compressor = "lz4hc,9"
+		}
+		if sErr := bundle.Save(tmpCtxDir); sErr != nil {
+			return erofsExport{}, sErr
+		}
+		effectiveCtxDir = tmpCtxDir
+		s.logger.Warn("crossfs", "", fmt.Sprintf("跨文件系统转换（%s -> erofs）：已自动适配 EROFS 上下文，刷入前请务必同步修改 fstab 挂载类型为 erofs 并移除 ext4 专属挂载标志。", origFS), project.WorkTree)
+	}
+	dir, reportDir, err := project.reserveRepackDirs("erofs")
+	if err != nil {
+		return erofsExport{}, err
+	}
+	fileName := sanitizeOutputImgName(req.OutputFileName, bundle.Meta.PartitionName)
+	output, _, uErr := sysinfo.ResolveUniqueOutputPath(filepath.Join(dir, fileName))
+	if uErr != nil {
+		return erofsExport{}, uErr
+	}
+	reportPath := filepath.Join(reportDir, "erofs-repack-report.json")
+	complete := false
+	defer func() {
+		if !complete {
+			_ = os.Remove(output)
+			_ = os.Remove(reportPath)
+			if reportDir != dir {
+				_ = os.Remove(reportDir)
+			}
+			_ = os.Remove(dir)
+		}
+	}()
+	result, err := s.lab.RepackProject(ctx, erofslab.ProjectRequest{
+		WorkTreeDir: project.WorkTree, ContextDir: effectiveCtxDir,
+		OutputImagePath: output, ToolsWorkDir: toolsWorkDir,
+		OutputSparseMode:   req.OutputSparseMode,
+		CompressorOverride: req.Compressor,
+		PClusterOverride:   req.PClusterBytes,
+	}, rep.Report)
+	if err != nil {
+		return erofsExport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return erofsExport{}, err
+	}
+	export := erofsExport{
+		ProjectRepackResult: result, OutputDir: dir, ReportDir: reportDir, ReportPath: reportPath,
+	}
+	data, err := json.MarshalIndent(export, "", "  ")
+	if err != nil {
+		return erofsExport{}, err
+	}
+	if err := os.WriteFile(reportPath, data, 0644); err != nil {
+		return erofsExport{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存 EROFS 回打包报告。", reportPath, err)
+	}
+	complete = true
+	s.logger.Info("erofs", "EROFS 回打包与解回对账通过", fmt.Sprintf("work=%s out=%s compressor=%s sparse=%t sha256=%s", project.WorkTree, output, result.Outcome.Compressor, result.Sparse, result.Outcome.ImageSHA256))
+	return export, nil
 }
 
 func (s *Service) PickImageFilesMulti() Response[[]string] {

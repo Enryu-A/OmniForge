@@ -92,19 +92,38 @@ type SelfCheckReport struct {
 	ActiveLogDir       string `json:"activeLogDir"`
 }
 
+// projectLockEntry is a reference-counted, context-cancellable per-worktree mutex.
+// Keeping refs > 0 while any holder or waiter exists guarantees the entry is never evicted
+// while still referenced, eliminating eviction races while still freeing idle keys immediately.
+type projectLockEntry struct {
+	sem  chan struct{} // buffered cap 1: send = lock, recv = unlock
+	refs int           // active holders + waiters; guarded by Service.projectMu
+}
+
 // Service is bound to the Wails frontend as window.go.app.Service.
+//
+// Global lock ordering (MUST be respected everywhere to prevent deadlocks):
+//
+//	workspaceMu -> { hashMu, wirelessADBMu, recentFilesMu, updateMu, projectMu -> projectLockEntry,
+//	                 portingRunMu, batchRunMu, slimRunMu, cpMu, devLog.opMu -> devLog.mu }
+//
+// Rules:
+//  1. Never acquire workspaceMu (RLock or Lock) while holding any inner lock.
+//  2. Never hold portingRunMu / batchRunMu / slimRunMu across s.queue.Submit/Cancel calls.
 type Service struct {
 	workspaceMu       sync.RWMutex
 	hashMu            sync.Mutex
+	wirelessADBMu     sync.Mutex
+	recentFilesMu     sync.Mutex
 	projectMu         sync.Mutex
-	projectLocks      map[string]*sync.Mutex
+	projectLocks      map[string]*projectLockEntry
 	cpMu              sync.Mutex
 	cpSeq             uint64
 	activeCheckpoints map[string]*activeCheckpointClaim
 	taskCheckpoints   map[string]string
 	ctxMu             sync.RWMutex
-	ctx          context.Context
-	cancel       context.CancelFunc
+	ctx               context.Context
+	cancel            context.CancelFunc
 
 	dataRoot     string
 	settingsMgr  *settings.Manager
@@ -113,14 +132,14 @@ type Service struct {
 	portingStore *porting.Store
 	portingSnaps *porting.SnapshotStore
 	pluginHost   *pluginhost.Host
-	logger      *applog.Logger
-	queue       *taskqueue.Queue
-	runner      *executil.Runner
-	tools       *toolset.Manager
-	lab         *erofslab.Lab
-	images      *imgengine.Engine
-	devLog      *deviceLogManager
-	checkpoints *checkpoint.Store
+	logger       *applog.Logger
+	queue        *taskqueue.Queue
+	runner       *executil.Runner
+	tools        *toolset.Manager
+	lab          *erofslab.Lab
+	images       *imgengine.Engine
+	devLog       *deviceLogManager
+	checkpoints  *checkpoint.Store
 
 	updateMu           sync.Mutex
 	updateApplying     atomic.Bool
@@ -131,11 +150,18 @@ type Service struct {
 	updateLauncher     func(updater.ApplyPlan) error
 	urlOpener          func(string) error
 	appQuitFn          func()
+	devLogStreamFn     func(ctx context.Context, serial, filterSpec string, onLine func(string)) error
 
-	portingActiveBoards sync.Map // boardID -> taskID
-	portingTaskBoards   sync.Map // taskID -> boardID
-	schemeBatchActive   atomic.Bool
-	slimRepackActive    atomic.Bool
+	portingRunMu         sync.Mutex
+	portingActiveBoards  map[string]string // boardID -> taskID ("" while pre-submit reserved)
+	portingTaskBoards    map[string]string // taskID -> boardID
+	portingCancelPending map[string]bool   // boardID -> cancel requested during pre-submit window
+
+	batchRunMu          sync.Mutex
+	activeSchemeBatches map[string]string // batchKey -> taskID
+
+	slimRunMu           sync.Mutex
+	activeSlimWorkTrees map[string]string // projectLockKey -> taskID
 
 	trayMu           sync.Mutex
 	tray             *systemTray
@@ -239,8 +265,13 @@ func NewService(dataRoot string) (*Service, error) {
 		pluginHost:   pluginhost.NewHost(pluginDirs, logger),
 		logger:       logger,
 		runner:            executil.NewRunner(logger),
-		projectLocks:      make(map[string]*sync.Mutex),
-		activeCheckpoints: make(map[string]*activeCheckpointClaim),
+		projectLocks:         make(map[string]*projectLockEntry),
+		portingActiveBoards:  make(map[string]string),
+		portingTaskBoards:    make(map[string]string),
+		portingCancelPending: make(map[string]bool),
+		activeSchemeBatches:  make(map[string]string),
+		activeSlimWorkTrees:  make(map[string]string),
+		activeCheckpoints:    make(map[string]*activeCheckpointClaim),
 		taskCheckpoints:   make(map[string]string),
 		startupNotices:    startupNotices,
 	}
@@ -397,6 +428,53 @@ func (s *Service) RefreshSystemTheme() Response[sysinfo.SystemThemeInfo] {
 	return okResp(th)
 }
 
+// projectLockKey normalizes relative, absolute, short-name, case-variant, and symlink/junction
+// paths (including non-existent leaves whose parent is a symlink) into one canonical lock key.
+func projectLockKey(workTree string) string {
+	trimmed := strings.TrimSpace(workTree)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		abs = filepath.Clean(trimmed)
+	}
+	resolved := resolveSymlinksBestEffort(abs)
+	return pathIdentity(resolved)
+}
+
+func resolveSymlinksBestEffort(absPath string) string {
+	if ev, err := filepath.EvalSymlinks(absPath); err == nil && ev != "" {
+		return ev
+	}
+	// Walk upward to the deepest existing ancestor, resolve symlinks there, and re-attach the tail.
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if ev, err := filepath.EvalSymlinks(cur); err == nil && ev != "" {
+			for i := len(tail) - 1; i >= 0; i-- {
+				ev = filepath.Join(ev, tail[i])
+			}
+			return ev
+		}
+	}
+}
+
+func (s *Service) releaseProjectLockRef(key string, entry *projectLockEntry) {
+	s.projectMu.Lock()
+	entry.refs--
+	if entry.refs <= 0 && s.projectLocks[key] == entry {
+		delete(s.projectLocks, key)
+	}
+	s.projectMu.Unlock()
+}
+
 // lockProject serializes mutating operations and repacks targeting the same unpacked partition worktree.
 func (s *Service) lockProject(workTree string) func() {
 	unlock, _ := s.lockProjectContext(context.Background(), workTree)
@@ -404,48 +482,41 @@ func (s *Service) lockProject(workTree string) func() {
 }
 
 func (s *Service) lockProjectContext(ctx context.Context, workTree string) (func(), error) {
-	resolved := workTree
-	if ev, err := filepath.EvalSymlinks(workTree); err == nil && ev != "" {
-		resolved = ev
-	}
-	key := pathIdentity(resolved)
+	key := projectLockKey(workTree)
 	s.projectMu.Lock()
 	if s.projectLocks == nil {
-		s.projectLocks = make(map[string]*sync.Mutex)
+		s.projectLocks = make(map[string]*projectLockEntry)
 	}
-	mu, ok := s.projectLocks[key]
+	entry, ok := s.projectLocks[key]
 	if !ok {
-		if len(s.projectLocks) > 256 {
-			for k, m := range s.projectLocks {
-				if m.TryLock() {
-					m.Unlock()
-					delete(s.projectLocks, k)
-				}
-			}
-		}
-		mu = &sync.Mutex{}
-		s.projectLocks[key] = mu
+		entry = &projectLockEntry{sem: make(chan struct{}, 1)}
+		s.projectLocks[key] = entry
 	}
+	entry.refs++
 	s.projectMu.Unlock()
+
 	if ctx == nil {
-		mu.Lock()
-		return mu.Unlock, nil
+		entry.sem <- struct{}{}
+	} else {
+		if err := ctx.Err(); err != nil {
+			s.releaseProjectLockRef(key, entry)
+			return func() {}, err
+		}
+		select {
+		case entry.sem <- struct{}{}:
+		case <-ctx.Done():
+			s.releaseProjectLockRef(key, entry)
+			return func() {}, ctx.Err()
+		}
 	}
-	acquired := make(chan struct{})
-	go func() {
-		mu.Lock()
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-		return mu.Unlock, nil
-	case <-ctx.Done():
-		go func() {
-			<-acquired
-			mu.Unlock()
-		}()
-		return func() {}, ctx.Err()
-	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-entry.sem
+			s.releaseProjectLockRef(key, entry)
+		})
+	}, nil
 }
 
 // UpdateSettings validates, persists, and immediately applies new GlobalSettings without restart.

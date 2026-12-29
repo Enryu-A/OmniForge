@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-29
+
+### Fixed
+- **v2.0.4 修复任务单第一批（1.1–1.9：死锁 / 永久卡死 / 并发互斥修复）**：
+  - **1.1 锁顺序反转死锁与历史文件保护（条目48 / 新1）**：为无线 ADB 历史与最近文件新增独立锁 `wirelessADBMu`、`recentFilesMu`，严格遵守全局锁序 `workspaceMu -> {hashMu, wirelessADBMu, recentFilesMu, ...}`；JSON 损坏时返回 `OF-xxxx` 错误并保留原文件不再覆盖。
+  - **1.2 排队中取消泄漏占用标志（新2 / 条目10 残留）**：`taskqueue.Queue` 新增 `SubmitWithHooks`（`OnBeforeEnqueue` + 保证至少/至多触发一次的 `OnDone`），排队中取消与 `Shutdown` 均触发终态清理；移植看板、批量方案、纯瘦身重打三处统一接入。
+  - **1.3 批量方案 × 瘦身回打包交叉死锁与连续项目锁（条目8 / 新3 / 条目24）**：`RunSchemeBatchFolders` 改为内联执行每份固件方案管线，`RunWorkTreeSlimAndRepack` 改为持续持有项目锁并内联执行 EROFS/ext4 回打包，彻底移除 `waitForTaskTerminal` 与 2-worker 队列自等死锁。
+  - **1.4 看板登记防“复活”与提交窗口取消（新4 / 条目9、10 残留）**：在 `portingRunMu` 下先预占、借 `OnBeforeEnqueue` 在入队可见前完成 `(boardID <-> taskID)` 映射、`OnDone` 校验 taskID 后释放，并增加 `portingCancelPending` 兜住提交瞬间取消。
+  - **1.5 看板写工作树卡片锁全覆盖（条目9 残留）**：新增 `derivePortingCardWriteLockTarget` 覆盖全部 10 类写工作树卡片（含 `targetRoot` / `rootDir` / `workTree` / `workDir` / `baseRoot` / `donorRoot`）。
+  - **1.6 清理独占补齐全部提交入口（条目11 残留）**：`submitPortingExecution` 持 `workspaceMu.RLock` 至入队完成，`unpackFastbootArchiveDirect` 补齐 `workspaceMu.RLock`。
+  - **1.7 & 1.8 `projectLocks` 引用计数与别名/取消修复（条目49 / 新19 / 条目29 / 新20）**：改为引用计数 + `chan struct{}` 信号量，无人持有且无人等待时才删除，彻底消除 256 淘汰竞态与取消等待 goroutine 泄漏；锁键经 `projectLockKey`（`Abs + 逐级 EvalSymlinks + pathIdentity`）统一归并相对/绝对/符号链接别名。
+  - **1.9 设备日志停抓取句柄与代次隔离（条目47）**：回调先校验 `sessionID` 再落盘与入内存，`stopLocked()` 停止后强制刷盘并关闭原始日志文件句柄，CLI/TCP 取消时立即关闭底层流，杜绝旧抓取串话与句柄泄漏。
+
 ## [2.0.4] - 2026-12-28
 
 ### Fixed

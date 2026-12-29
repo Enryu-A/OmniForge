@@ -110,6 +110,8 @@ func (s *Service) UnpackPortingInput(sourcePath, role string) Response[string] {
 // and runs smart penetrating unpack into outRoot in one background task (so the porting
 // input card "解包建工程" actually unpacks files on disk rather than only previewing).
 func (s *Service) unpackFastbootArchiveDirect(archivePath, outputRoot string) Response[string] {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	title := fmt.Sprintf("移植线刷包解包 · %s", filepath.Base(archivePath))
 	id, err := s.queue.Submit("smart_unpack", title, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
 		rep.Report(2, "正在扫描线刷包镜像列表…")

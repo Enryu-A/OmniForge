@@ -82,48 +82,71 @@ func (s *Service) RunWorkTreeSlimAndRepack(workTree string, relPaths []string) R
 		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeUnsupportedFormat,
 			fmt.Sprintf("当前分区文件系统为 %q，纯瘦身回打包仅支持 ext4 或 erofs 分区。", fsType), proj.WorkTree))
 	}
-	if !s.slimRepackActive.CompareAndSwap(false, true) {
-		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeBlocked, "已有纯瘦身重打任务正在执行，请等待完成后再提交。", proj.WorkTree))
+	projKey := projectLockKey(proj.WorkTree)
+	cfg := s.settingsMgr.Get()
+
+	s.slimRunMu.Lock()
+	if s.activeSlimWorkTrees == nil {
+		s.activeSlimWorkTrees = make(map[string]string)
 	}
-	id, err := s.queue.Submit("slim_repack", "纯瘦身重打 · "+partName, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
-		defer s.slimRepackActive.Store(false)
+	if _, busy := s.activeSlimWorkTrees[projKey]; busy {
+		s.slimRunMu.Unlock()
+		return errResp[string](s.logger, "debloat", apperr.New(apperr.CodeBlocked, "该工程已有纯瘦身重打任务正在执行，请等待完成后再提交。", proj.WorkTree))
+	}
+	s.activeSlimWorkTrees[projKey] = ""
+	s.slimRunMu.Unlock()
+
+	releaseSlim := func(taskID string) {
+		s.slimRunMu.Lock()
+		if cur, ok := s.activeSlimWorkTrees[projKey]; ok && (taskID == "" || cur == taskID || cur == "") {
+			delete(s.activeSlimWorkTrees, projKey)
+		}
+		s.slimRunMu.Unlock()
+	}
+
+	id, err := s.queue.SubmitWithHooks("slim_repack", "纯瘦身重打 · "+partName, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
+		// Hold the project lock continuously from debloat removal through inline repack completion
+		// so no concurrent editor/task can mutate the worktree mid-operation, and run repack inline
+		// so we never submit a child task onto the same bounded worker pool (zero deadlock).
+		unlock, lErr := s.lockProjectContext(ctx, proj.WorkTree)
+		if lErr != nil {
+			return nil, lErr
+		}
+		defer unlock()
+
 		rep.Report(15, fmt.Sprintf("正在按清单精简 %d 项预装应用…", len(relPaths)))
-		unlock := s.lockProject(proj.WorkTree)
 		rmRes, rErr := debloat.RemoveFromWorkTree(ctx, proj.WorkTree, partName, relPaths)
-		unlock()
 		if rErr != nil {
 			return nil, rErr
 		}
-		rep.Report(55, fmt.Sprintf("精简完成（释放 %s），正在提交 %s 原格式回打包…",
+		rep.Report(45, fmt.Sprintf("精简完成（释放 %s），正在原格式回打包 %s…",
 			sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes))), strings.ToUpper(fsType)))
 
-		var repackTaskID string
+		subRep := scaledTaskReporter{parent: rep, minPct: 45, maxPct: 98}
+		var outImgPath, outDir string
 		if fsType == "erofs" {
-			r := s.RepackErofsWithOptions(ErofsRepackOptions{
+			exp, pErr := s.executeErofsRepackLocked(ctx, subRep, proj, cfg.Paths.ToolsWorkDir, ErofsRepackOptions{
 				WorkTree:         proj.WorkTree,
 				OutputSparseMode: "keep",
 				OutputFileName:   partName + ".img",
 			})
-			if !r.OK {
-				return nil, apperr.New(apperr.CodeInternalError, r.Error.UserMessage, "")
+			if pErr != nil {
+				return nil, pErr
 			}
-			repackTaskID = r.Data
+			outImgPath = exp.Outcome.ImagePath
+			outDir = exp.OutputDir
 		} else {
-			r := s.RepackExt4WithOptions(Ext4RepackOptions{
+			exp, pErr := s.executeExt4RepackLocked(ctx, subRep, proj, cfg.Paths.ToolsWorkDir, Ext4RepackOptions{
 				WorkTree:         proj.WorkTree,
 				OutputSparseMode: "keep",
 				SizeMode:         "keep",
 				OutputFileName:   partName + ".img",
 			})
-			if !r.OK {
-				return nil, apperr.New(apperr.CodeInternalError, r.Error.UserMessage, "")
+			if pErr != nil {
+				return nil, pErr
 			}
-			repackTaskID = r.Data
-		}
-		rep.Report(75, fmt.Sprintf("已提交 %s 回打包任务，正在等待回打包完成…", strings.ToUpper(fsType)))
-		repackStatus, repackMsg := s.waitForTaskTerminal(ctx, repackTaskID)
-		if repackStatus != taskqueue.StatusSucceeded {
-			return nil, apperr.New(apperr.CodeInternalError, fmt.Sprintf("精简已完成，但回打包失败：%s", firstNonEmptyStr(repackMsg, string(repackStatus))), repackTaskID)
+			outImgPath = exp.ImagePath
+			outDir = exp.OutputDir
 		}
 		rep.Report(100, fmt.Sprintf("已精简 %d 项并完成回打包", rmRes.RemovedCount))
 		return map[string]any{
@@ -131,16 +154,46 @@ func (s *Service) RunWorkTreeSlimAndRepack(workTree string, relPaths []string) R
 			"filesystem":   fsType,
 			"removedCount": rmRes.RemovedCount,
 			"freedBytes":   rmRes.FreedBytes,
-			"repackTaskId": repackTaskID,
+			"imagePath":    outImgPath,
+			"outputDir":    outDir,
 			"summary": fmt.Sprintf("已精简 %d 项（释放 %s）并完成 %s 回打包（%s.img）",
 				rmRes.RemovedCount, sysinfo.FormatBytesHuman(uint64(max(int64(0), rmRes.FreedBytes))), strings.ToUpper(fsType), partName),
 		}, nil
+	}, taskqueue.SubmitHooks{
+		OnBeforeEnqueue: func(taskID string) {
+			s.slimRunMu.Lock()
+			s.activeSlimWorkTrees[projKey] = taskID
+			s.slimRunMu.Unlock()
+		},
+		OnDone: func(taskID string, _ taskqueue.Status) {
+			releaseSlim(taskID)
+		},
 	})
 	if err != nil {
-		s.slimRepackActive.Store(false)
+		releaseSlim("")
 		return errResp[string](s.logger, "debloat", err)
 	}
 	return okResp(id)
+}
+
+type scaledTaskReporter struct {
+	parent taskqueue.Reporter
+	minPct float64
+	maxPct float64
+}
+
+func (r scaledTaskReporter) Report(percent float64, stageText string) {
+	if r.parent == nil {
+		return
+	}
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	scaled := r.minPct + (r.maxPct-r.minPct)*(percent/100.0)
+	r.parent.Report(scaled, stageText)
 }
 
 // ===== A4: Payload SHA-256 & Incremental Dependency Manifest Export =====
@@ -854,9 +907,9 @@ func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPart
 
 // ===== Helper for thread-safe atomic JSON persistence under dataRoot =====
 
-func (s *Service) readDataJSON(rel string, dst any) error {
-	s.workspaceMu.RLock()
-	defer s.workspaceMu.RUnlock()
+// readDataJSONNoLock reads a JSON file under dataRoot without acquiring workspaceMu.
+// Callers MUST already hold workspaceMu (RLock or Lock) and their file-specific mutex.
+func (s *Service) readDataJSONNoLock(rel string, dst any) error {
 	raw, err := os.ReadFile(filepath.Join(s.dataRoot, filepath.FromSlash(rel)))
 	if err != nil {
 		return err
@@ -864,9 +917,9 @@ func (s *Service) readDataJSON(rel string, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
-func (s *Service) writeDataJSON(rel string, v any) error {
-	s.workspaceMu.Lock()
-	defer s.workspaceMu.Unlock()
+// writeDataJSONNoLock atomically writes a JSON file under dataRoot without acquiring workspaceMu.
+// Callers MUST already hold workspaceMu (RLock or Lock) and their file-specific mutex.
+func (s *Service) writeDataJSONNoLock(rel string, v any) error {
 	p := filepath.Join(s.dataRoot, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -876,4 +929,16 @@ func (s *Service) writeDataJSON(rel string, v any) error {
 		return err
 	}
 	return writeFileAtomic(p, raw, 0o644)
+}
+
+func (s *Service) readDataJSON(rel string, dst any) error {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	return s.readDataJSONNoLock(rel, dst)
+}
+
+func (s *Service) writeDataJSON(rel string, v any) error {
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+	return s.writeDataJSONNoLock(rel, v)
 }

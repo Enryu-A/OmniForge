@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -103,8 +104,14 @@ type WirelessADBRecord struct {
 const wirelessADBRelPath = "wireless_adb_history.json"
 
 func (s *Service) ListSavedWirelessADB() Response[[]WirelessADBRecord] {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	s.wirelessADBMu.Lock()
+	defer s.wirelessADBMu.Unlock()
 	var list []WirelessADBRecord
-	_ = s.readDataJSON(wirelessADBRelPath, &list)
+	if err := s.readDataJSONNoLock(wirelessADBRelPath, &list); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeCorruptedInput, "无线 ADB 历史记录文件已损坏，已保留原文件未覆盖，请检查 wireless_adb_history.json。", wirelessADBRelPath, err))
+	}
 	if list == nil {
 		list = []WirelessADBRecord{}
 	}
@@ -116,10 +123,14 @@ func (s *Service) SaveWirelessADB(addr, label string) Response[[]WirelessADBReco
 	if addr == "" {
 		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.New(apperr.CodeInvalidPath, "请输入无线 ADB 地址（IP:端口）。", ""))
 	}
-	s.hashMu.Lock()
-	defer s.hashMu.Unlock()
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	s.wirelessADBMu.Lock()
+	defer s.wirelessADBMu.Unlock()
 	var list []WirelessADBRecord
-	_ = s.readDataJSON(wirelessADBRelPath, &list)
+	if err := s.readDataJSONNoLock(wirelessADBRelPath, &list); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeCorruptedInput, "无线 ADB 历史记录文件已损坏，已停止写入以免覆盖原文件，请先检查 wireless_adb_history.json。", wirelessADBRelPath, err))
+	}
 	next := []WirelessADBRecord{{
 		Addr:     addr,
 		Label:    strings.TrimSpace(label),
@@ -133,24 +144,28 @@ func (s *Service) SaveWirelessADB(addr, label string) Response[[]WirelessADBReco
 			break
 		}
 	}
-	if err := s.writeDataJSON(wirelessADBRelPath, next); err != nil {
+	if err := s.writeDataJSONNoLock(wirelessADBRelPath, next); err != nil {
 		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeStateSaveFailed, "保存无线 ADB 收藏地址失败。", wirelessADBRelPath, err))
 	}
 	return okResp(next)
 }
 
 func (s *Service) DeleteWirelessADB(addr string) Response[[]WirelessADBRecord] {
-	s.hashMu.Lock()
-	defer s.hashMu.Unlock()
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	s.wirelessADBMu.Lock()
+	defer s.wirelessADBMu.Unlock()
 	var list []WirelessADBRecord
-	_ = s.readDataJSON(wirelessADBRelPath, &list)
+	if err := s.readDataJSONNoLock(wirelessADBRelPath, &list); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeCorruptedInput, "无线 ADB 历史记录文件已损坏，已停止删除以免覆盖原文件，请先检查 wireless_adb_history.json。", wirelessADBRelPath, err))
+	}
 	next := make([]WirelessADBRecord, 0, len(list))
 	for _, it := range list {
 		if !strings.EqualFold(it.Addr, strings.TrimSpace(addr)) {
 			next = append(next, it)
 		}
 	}
-	if err := s.writeDataJSON(wirelessADBRelPath, next); err != nil {
+	if err := s.writeDataJSONNoLock(wirelessADBRelPath, next); err != nil {
 		return errResp[[]WirelessADBRecord](s.logger, "devicelog", apperr.Wrap(apperr.CodeStateSaveFailed, "删除无线 ADB 收藏地址失败。", wirelessADBRelPath, err))
 	}
 	return okResp(next)
@@ -170,18 +185,34 @@ func (s *Service) CheckPortingELFDependencies(targetRoot, donorRoot string, spec
 func (s *Service) CancelPortingRun(boardID string) Response[bool] {
 	targetBoard := strings.TrimSpace(boardID)
 	cancelled := false
-	for _, t := range s.queue.List() {
-		if (t.Status == taskqueue.StatusRunning || t.Status == taskqueue.StatusQueued) &&
-			(t.Kind == "porting_run" || t.Kind == "porting_board" || t.Kind == "porting_card") {
-			if targetBoard != "" {
-				mappedBoard, ok := s.portingTaskBoards.Load(t.ID)
-				if !ok || mappedBoard.(string) != targetBoard {
-					continue
-				}
-			}
-			if err := s.queue.Cancel(t.ID); err == nil {
+
+	var taskIDsToCancel []string
+	s.portingRunMu.Lock()
+	if targetBoard != "" {
+		if tid, ok := s.portingActiveBoards[targetBoard]; ok {
+			if tid == "" {
+				// Still in pre-submit reservation window; mark pending cancel so SubmitWithHooks cancels immediately.
+				s.portingCancelPending[targetBoard] = true
 				cancelled = true
+			} else {
+				taskIDsToCancel = append(taskIDsToCancel, tid)
 			}
+		}
+	} else {
+		for bid, tid := range s.portingActiveBoards {
+			if tid == "" {
+				s.portingCancelPending[bid] = true
+				cancelled = true
+			} else {
+				taskIDsToCancel = append(taskIDsToCancel, tid)
+			}
+		}
+	}
+	s.portingRunMu.Unlock()
+
+	for _, tid := range taskIDsToCancel {
+		if err := s.queue.Cancel(tid); err == nil {
+			cancelled = true
 		}
 	}
 	// Do not mutate Running=false directly here; let the runner goroutine persist terminal state cleanly.
@@ -409,26 +440,66 @@ func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, ou
 	if strings.TrimSpace(schemeID) == "" || len(inputPaths) == 0 {
 		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeInvalidPath, "批量方案执行需要指定方案 ID 与至少 1 个固件输入。", ""))
 	}
-	if !s.schemeBatchActive.CompareAndSwap(false, true) {
-		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeBlocked, "已有批量方案任务正在执行，请等待完成后再提交新批次（防止多批次并发占满工作线程）。", schemeID))
-	}
 	if strings.TrimSpace(outputRoot) == "" {
 		outputRoot = s.settingsMgr.Get().Paths.ProjectsDir
 	}
-	id, err := s.queue.Submit("scheme_batch", fmt.Sprintf("批量方案执行（%d 份固件）", len(inputPaths)), func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
-		defer s.schemeBatchActive.Store(false)
+	normInputs := make([]string, len(inputPaths))
+	for i, p := range inputPaths {
+		normInputs[i] = projectLockKey(p)
+	}
+	batchKey := strings.TrimSpace(schemeID) + "\x00" + projectLockKey(outputRoot) + "\x00" + strings.Join(normInputs, "\x00")
+
+	s.batchRunMu.Lock()
+	if s.activeSchemeBatches == nil {
+		s.activeSchemeBatches = make(map[string]string)
+	}
+	if _, busy := s.activeSchemeBatches[batchKey]; busy {
+		s.batchRunMu.Unlock()
+		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeBlocked, "相同的批量方案任务正在执行中，请等待完成后再提交。", schemeID))
+	}
+	s.activeSchemeBatches[batchKey] = ""
+	s.batchRunMu.Unlock()
+
+	releaseBatch := func(tid string) {
+		s.batchRunMu.Lock()
+		if cur, ok := s.activeSchemeBatches[batchKey]; ok && (tid == "" || cur == tid || cur == "") {
+			delete(s.activeSchemeBatches, batchKey)
+		}
+		s.batchRunMu.Unlock()
+	}
+
+	inputsCopy := append([]string(nil), inputPaths...)
+	id, err := s.queue.SubmitWithHooks("scheme_batch", fmt.Sprintf("批量方案执行（%d 份固件）", len(inputsCopy)), func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
 		batch := SchemeBatchReport{
 			SchemeID: schemeID,
-			Total:    len(inputPaths),
-			Items:    make([]SchemeBatchItemResult, 0, len(inputPaths)),
+			Total:    len(inputsCopy),
+			Items:    make([]SchemeBatchItemResult, 0, len(inputsCopy)),
 		}
-		for i, inp := range inputPaths {
+		for i, inp := range inputsCopy {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			t0 := time.Now()
-			rep.Report(float64(i)/float64(len(inputPaths))*95, fmt.Sprintf("正在批量执行 (%d/%d)：%s", i+1, len(inputPaths), filepath.Base(inp)))
+			basePct := float64(i) / float64(len(inputsCopy)) * 95
+			nextPct := float64(i+1) / float64(len(inputsCopy)) * 95
+			rep.Report(basePct, fmt.Sprintf("正在批量执行 (%d/%d)：%s", i+1, len(inputsCopy), filepath.Base(inp)))
+
+			// Execute each child scheme pipeline INLINE on this worker goroutine rather than
+			// enqueueing onto the same bounded 2-worker queue, eliminating all worker-starvation
+			// deadlocks across concurrent batch, slim-repack, and AVB-batch runs.
+			s.workspaceMu.RLock()
 			entry, getErr := s.schemeStore.Get(schemeID)
+			var prep preparedSchemeRun
+			var prepErr error
+			if getErr == nil {
+				prep, prepErr = s.prepareSchemePipelineLocked(SchemeRunRequest{
+					SchemeID:    schemeID,
+					PackagePath: inp,
+					OutputRoot:  outputRoot,
+				}, "")
+			}
+			s.workspaceMu.RUnlock()
+
 			if getErr != nil {
 				batch.Failed++
 				batch.Items = append(batch.Items, SchemeBatchItemResult{InputPath: inp, Status: "failed", Message: getErr.Error(), ElapsedMs: time.Since(t0).Milliseconds()})
@@ -447,92 +518,82 @@ func (s *Service) RunSchemeBatchFolders(schemeID string, inputPaths []string, ou
 				batch.Items = append(batch.Items, SchemeBatchItemResult{InputPath: inp, Status: "failed", Message: msg, ElapsedMs: time.Since(t0).Milliseconds()})
 				continue
 			}
-			runResp := s.RunSchemePipeline(SchemeRunRequest{
-				SchemeID:    schemeID,
-				PackagePath: inp,
-				OutputRoot:  outputRoot,
-			})
-			if !runResp.OK {
-				batch.Failed++
-				msg := "提交失败"
-				if runResp.Error != nil {
-					msg = runResp.Error.UserMessage
-				}
-				batch.Items = append(batch.Items, SchemeBatchItemResult{InputPath: inp, Status: "failed", Message: msg, ElapsedMs: time.Since(t0).Milliseconds()})
-				continue
-			}
-			// Wait for child pipeline task to actually finish so the batch report reflects real outcomes!
-			childID := runResp.Data
-			childStatus, childMsg := s.waitForTaskTerminal(ctx, childID)
-			if childStatus == taskqueue.StatusSucceeded {
-				batch.Succeeded++
-				batch.Items = append(batch.Items, SchemeBatchItemResult{
-					InputPath: inp,
-					Status:    "succeeded",
-					Message:   fmt.Sprintf("执行通过（%d 步）", len(dry.Traces)),
-					ElapsedMs: time.Since(t0).Milliseconds(),
-				})
-			} else {
+			if prepErr != nil {
 				batch.Failed++
 				batch.Items = append(batch.Items, SchemeBatchItemResult{
 					InputPath: inp,
 					Status:    "failed",
-					Message:   firstNonEmptyStr(childMsg, string(childStatus)),
+					Message:   apperr.ToPublic(prepErr).UserMessage,
 					ElapsedMs: time.Since(t0).Milliseconds(),
 				})
+				continue
 			}
+
+			subRep := scaledTaskReporter{parent: rep, minPct: basePct, maxPct: nextPct}
+			exp, runErr := s.executeSchemePipelineInline(ctx, subRep, prep, "", 0)
+			if runErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				batch.Failed++
+				batch.Items = append(batch.Items, SchemeBatchItemResult{
+					InputPath: inp,
+					Status:    "failed",
+					Message:   apperr.ToPublic(runErr).UserMessage,
+					ElapsedMs: time.Since(t0).Milliseconds(),
+				})
+				continue
+			}
+			batch.Succeeded++
+			batch.Items = append(batch.Items, SchemeBatchItemResult{
+				InputPath: inp,
+				Status:    "succeeded",
+				Message:   fmt.Sprintf("执行通过（%d 步）", exp.RunReport.SucceededCount),
+				ElapsedMs: time.Since(t0).Milliseconds(),
+			})
 		}
 
 		repDir := filepath.Join(outputRoot, "scheme-batch-reports")
 		if err := os.MkdirAll(repDir, 0o755); err != nil {
 			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建批量方案报告目录。", repDir, err)
 		}
-		repPath := filepath.Join(repDir, fmt.Sprintf("batch-%s.md", time.Now().Format("20060102-150405")))
+		repFile, repPath, cErr := createUniqueFile(repDir, fmt.Sprintf("batch-%s", time.Now().Format("20060102-150405")), ".md")
+		if cErr != nil {
+			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建批量方案对照报告文件。", repDir, cErr)
+		}
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "# OmniForge 批量方案执行对照表\n\n- 方案 ID：`%s`\n- 总计：%d · 成功：%d · 失败：%d\n\n| 输入 | 状态 | 耗时 | 结果 |\n| --- | --- | --- | --- |\n",
 			schemeID, batch.Total, batch.Succeeded, batch.Failed)
 		for _, it := range batch.Items {
 			fmt.Fprintf(&sb, "| `%s` | %s | %d ms | %s |\n", filepath.Base(it.InputPath), it.Status, it.ElapsedMs, it.Message)
 		}
-		if err := os.WriteFile(repPath, []byte(sb.String()), 0o644); err != nil {
-			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "写入批量方案对照报告失败。", repPath, err)
+		_, wErr := repFile.WriteString(sb.String())
+		clErr := repFile.Close()
+		if wErr != nil || clErr != nil {
+			_ = os.Remove(repPath)
+			if wErr != nil {
+				return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "写入批量方案对照报告失败。", repPath, wErr)
+			}
+			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "关闭批量方案对照报告失败。", repPath, clErr)
 		}
 		batch.ReportPath = repPath
 		rep.Report(100, "批量方案对照表已生成")
 		return batch, nil
+	}, taskqueue.SubmitHooks{
+		OnBeforeEnqueue: func(tid string) {
+			s.batchRunMu.Lock()
+			s.activeSchemeBatches[batchKey] = tid
+			s.batchRunMu.Unlock()
+		},
+		OnDone: func(tid string, _ taskqueue.Status) {
+			releaseBatch(tid)
+		},
 	})
 	if err != nil {
-		s.schemeBatchActive.Store(false)
+		releaseBatch("")
 		return errResp[string](s.logger, "scheme", err)
 	}
 	return okResp(id)
-}
-
-func (s *Service) waitForTaskTerminal(ctx context.Context, taskID string) (taskqueue.Status, string) {
-	ticker := time.NewTicker(120 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		snap, ok := s.queue.Get(taskID)
-		if !ok {
-			return taskqueue.StatusFailed, "子任务未找到"
-		}
-		switch snap.Status {
-		case taskqueue.StatusSucceeded:
-			return taskqueue.StatusSucceeded, snap.StageText
-		case taskqueue.StatusFailed, taskqueue.StatusCancelled:
-			msg := snap.StageText
-			if snap.PublicError != nil && snap.PublicError.UserMessage != "" {
-				msg = snap.PublicError.UserMessage
-			}
-			return snap.Status, msg
-		}
-		select {
-		case <-ctx.Done():
-			_ = s.queue.Cancel(taskID)
-			return taskqueue.StatusCancelled, "批量任务已取消"
-		case <-ticker.C:
-		}
-	}
 }
 
 // ===== H3 / H4: Archive Intermediate WorkTrees & Recent Files History =====
@@ -634,8 +695,14 @@ type RecentFileItem struct {
 const recentFilesRelPath = "recent_files.json"
 
 func (s *Service) ListRecentFiles() Response[[]RecentFileItem] {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	s.recentFilesMu.Lock()
+	defer s.recentFilesMu.Unlock()
 	var list []RecentFileItem
-	_ = s.readDataJSON(recentFilesRelPath, &list)
+	if err := s.readDataJSONNoLock(recentFilesRelPath, &list); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errResp[[]RecentFileItem](s.logger, "workspace", apperr.Wrap(apperr.CodeCorruptedInput, "最近文件历史已损坏，已保留原文件未覆盖，请检查 recent_files.json。", recentFilesRelPath, err))
+	}
 	if list == nil {
 		list = []RecentFileItem{}
 	}
@@ -647,8 +714,14 @@ func (s *Service) RecordRecentFile(kind, filePath string) Response[[]RecentFileI
 	if filePath == "" {
 		return s.ListRecentFiles()
 	}
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	s.recentFilesMu.Lock()
+	defer s.recentFilesMu.Unlock()
 	var list []RecentFileItem
-	_ = s.readDataJSON(recentFilesRelPath, &list)
+	if err := s.readDataJSONNoLock(recentFilesRelPath, &list); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errResp[[]RecentFileItem](s.logger, "workspace", apperr.Wrap(apperr.CodeCorruptedInput, "最近文件历史已损坏，已停止写入以免覆盖原文件，请检查 recent_files.json。", recentFilesRelPath, err))
+	}
 	next := []RecentFileItem{{
 		Kind:     firstNonEmptyStr(kind, "file"),
 		Path:     filePath,
@@ -663,7 +736,7 @@ func (s *Service) RecordRecentFile(kind, filePath string) Response[[]RecentFileI
 			break
 		}
 	}
-	if err := s.writeDataJSON(recentFilesRelPath, next); err != nil {
+	if err := s.writeDataJSONNoLock(recentFilesRelPath, next); err != nil {
 		return errResp[[]RecentFileItem](s.logger, "workspace", apperr.Wrap(apperr.CodeStateSaveFailed, "记录最近文件历史失败。", recentFilesRelPath, err))
 	}
 	return okResp(next)

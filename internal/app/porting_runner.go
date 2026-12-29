@@ -127,13 +127,13 @@ func (s *Service) RunPortingBoard(boardID, startFromCardID string) Response[stri
 }
 
 func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnly bool) Response[string] {
+	// Hold workspaceMu.RLock across queue submission so FactoryReset/DataCleanup cannot race with enqueue.
 	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	if s.portingStore == nil {
-		s.workspaceMu.RUnlock()
 		return errResp[string](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植看板存储未初始化。", ""))
 	}
 	board, err := s.portingStore.Get(boardID)
-	s.workspaceMu.RUnlock()
 	if err != nil {
 		return errResp[string](s.logger, "porting", err)
 	}
@@ -179,17 +179,41 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 		}
 	}
 
-	if _, loaded := s.portingActiveBoards.LoadOrStore(boardID, "pending"); loaded {
+	// Reserve board execution atomically under portingRunMu BEFORE enqueueing so fast-finishing
+	// tasks can never race and get resurrected, and queued cancels always clean up via OnDone.
+	s.portingRunMu.Lock()
+	if s.portingActiveBoards == nil {
+		s.portingActiveBoards = make(map[string]string)
+	}
+	if s.portingTaskBoards == nil {
+		s.portingTaskBoards = make(map[string]string)
+	}
+	if s.portingCancelPending == nil {
+		s.portingCancelPending = make(map[string]bool)
+	}
+	if _, busy := s.portingActiveBoards[boardID]; busy {
+		s.portingRunMu.Unlock()
 		return errResp[string](s.logger, "porting", apperr.New(apperr.CodeBlocked, "该移植看板正在执行中，请等待当前运行结束或先点击停止执行。", boardID))
 	}
+	s.portingActiveBoards[boardID] = ""
+	delete(s.portingCancelPending, boardID)
+	s.portingRunMu.Unlock()
 
-	taskID, err := s.queue.Submit("porting_run", title, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
-		defer s.portingActiveBoards.Delete(boardID)
-		defer func() {
-			if tid, ok := s.portingActiveBoards.Load(boardID); ok {
-				s.portingTaskBoards.Delete(tid)
-			}
-		}()
+	releaseBoard := func(tid string) {
+		s.portingRunMu.Lock()
+		if cur, ok := s.portingActiveBoards[boardID]; ok && (tid == "" || cur == tid || cur == "") {
+			delete(s.portingActiveBoards, boardID)
+		}
+		if tid != "" {
+			delete(s.portingTaskBoards, tid)
+		}
+		delete(s.portingCancelPending, boardID)
+		s.portingRunMu.Unlock()
+	}
+
+	var registeredTaskID string
+	var cancelImmediately bool
+	taskID, err := s.queue.SubmitWithHooks("porting_run", title, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
 		b, gErr := s.portingStore.Get(boardID)
 		if gErr != nil {
 			return nil, gErr
@@ -321,9 +345,9 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 			persistBoard(b.Cards[cIdx].ID)
 
 			var cardUnlock func()
-			if wt := firstNonEmptyStr(cfgStr(b.Cards[cIdx].Config, "workTree"), cfgStr(b.Cards[cIdx].Config, "targetDir"), cfgStr(b.Cards[cIdx].Config, "unpackedRoot")); wt != "" {
+			if lockTarget := derivePortingCardWriteLockTarget(&b, &b.Cards[cIdx]); lockTarget != "" {
 				var lErr error
-				cardUnlock, lErr = s.lockProjectContext(ctx, wt)
+				cardUnlock, lErr = s.lockProjectContext(ctx, lockTarget)
 				if lErr != nil {
 					b.RunState.Running = false
 					b.RunState.CurrentCardID = ""
@@ -382,14 +406,84 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 		persistBoard("")
 		rep.Report(100, fmt.Sprintf("移植看板执行完成（%d 张卡）", len(plan)))
 		return b, nil
+	}, taskqueue.SubmitHooks{
+		OnBeforeEnqueue: func(tid string) {
+			registeredTaskID = tid
+			s.portingRunMu.Lock()
+			s.portingActiveBoards[boardID] = tid
+			s.portingTaskBoards[tid] = boardID
+			if s.portingCancelPending[boardID] {
+				delete(s.portingCancelPending, boardID)
+				cancelImmediately = true
+			}
+			s.portingRunMu.Unlock()
+		},
+		OnDone: func(tid string, _ taskqueue.Status) {
+			releaseBoard(tid)
+		},
 	})
 	if err != nil {
-		s.portingActiveBoards.Delete(boardID)
+		releaseBoard(registeredTaskID)
 		return errResp[string](s.logger, "porting", err)
 	}
-	s.portingActiveBoards.Store(boardID, taskID)
-	s.portingTaskBoards.Store(taskID, boardID)
+	if cancelImmediately {
+		_ = s.queue.Cancel(taskID)
+	}
 	return okResp(taskID)
+}
+
+// derivePortingCardWriteLockTarget computes the exact workspace/worktree directory that a porting
+// card will write to (matching executeSinglePortingCard's target resolution across all card types)
+// so concurrent boards or tasks targeting the same directory are strictly serialized.
+func derivePortingCardWriteLockTarget(board *porting.Board, card *porting.Card) string {
+	if board == nil || card == nil {
+		return ""
+	}
+	donorRoot, baseRoot := resolveBoardRoots(board)
+	targetWorkTree := strings.TrimSpace(cfgStr(card.Config, "targetRoot"))
+	if targetWorkTree == "" {
+		targetWorkTree = firstNonEmptyStr(baseRoot, donorRoot)
+	}
+	switch card.Type {
+	case porting.CardInputDonor, porting.CardInputBase, porting.CardInputGSI, porting.CardInputProject,
+		porting.CardDecisionPartitions,
+		porting.CardModifyRoot,
+		porting.CardOutputSuper, porting.CardOutputAVB,
+		porting.CardOutputExportFastboot, porting.CardOutputExportRecovery,
+		porting.CardOutputExportDSU, porting.CardOutputExportImages,
+		porting.CardOutputReleaseNotes:
+		return ""
+	case porting.CardInputExternal:
+		return targetWorkTree
+	case porting.CardDecisionProps:
+		propDonor := firstNonEmptyStr(cfgStr(card.Config, "donorRoot"), donorRoot)
+		propBase := firstNonEmptyStr(cfgStr(card.Config, "baseRoot"), baseRoot)
+		return firstNonEmptyStr(targetWorkTree, propBase, propDonor)
+	case porting.CardDecisionFeatures:
+		featDonor := firstNonEmptyStr(cfgStr(card.Config, "donorRoot"), donorRoot)
+		featBase := firstNonEmptyStr(cfgStr(card.Config, "baseRoot"), baseRoot)
+		return firstNonEmptyStr(targetWorkTree, featBase, featDonor)
+	case porting.CardModifyFilePatch, porting.CardModifyVintf, porting.CardModifySELinux:
+		return targetWorkTree
+	case porting.CardModifyFstab:
+		return firstNonEmptyStr(cfgStr(card.Config, "rootDir"), targetWorkTree)
+	case porting.CardModifyForceADB:
+		return firstNonEmptyStr(cfgStr(card.Config, "workTree"), targetWorkTree)
+	case porting.CardModifyDebloat:
+		return firstNonEmptyStr(cfgStr(card.Config, "workTree"), targetWorkTree)
+	case porting.CardModifyScript:
+		return firstNonEmptyStr(cfgStr(card.Config, "workDir"), targetWorkTree)
+	default:
+		return firstNonEmptyStr(
+			cfgStr(card.Config, "targetRoot"),
+			cfgStr(card.Config, "rootDir"),
+			cfgStr(card.Config, "workTree"),
+			cfgStr(card.Config, "workDir"),
+			cfgStr(card.Config, "targetDir"),
+			cfgStr(card.Config, "unpackedRoot"),
+			targetWorkTree,
+		)
+	}
 }
 
 func (s *Service) executeSinglePortingCard(

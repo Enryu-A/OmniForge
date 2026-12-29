@@ -165,57 +165,55 @@ func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func (s *Service) runSchemePipelineWithCheckpoint(req SchemeRunRequest, resumeCPID string, resumeTok uint64) Response[string] {
-	submitted := false
-	markedInProgress := false
-	defer func() {
-		if resumeCPID != "" && !submitted {
-			if markedInProgress {
-				s.rollbackCheckpointToInterrupted(resumeCPID, "方案断点续做任务未能入队，已恢复为可续做状态")
-			}
-			s.releaseCheckpoint(resumeCPID, resumeTok)
-		}
-	}()
+type preparedSchemeRun struct {
+	req        SchemeRunRequest
+	doc        scheme.Document
+	schemeID   string
+	pkgPath    string
+	model      string
+	version    string
+	cfg        settings.GlobalSettings
+	outputRoot string
+	partitions []string
+}
 
-	s.workspaceMu.RLock()
-	defer s.workspaceMu.RUnlock()
-
+func (s *Service) prepareSchemePipelineLocked(req SchemeRunRequest, resumeCPID string) (preparedSchemeRun, error) {
 	var doc scheme.Document
 	schemeID := strings.TrimSpace(req.SchemeID)
 	if strings.TrimSpace(req.RawYAML) != "" {
 		parsed, err := scheme.ParseYAML([]byte(req.RawYAML))
 		if err != nil {
-			return errResp[string](s.logger, "scheme", err)
+			return preparedSchemeRun{}, err
 		}
 		doc = parsed
 	} else if schemeID != "" {
 		entry, err := s.schemeStore.Get(schemeID)
 		if err != nil {
-			return errResp[string](s.logger, "scheme", err)
+			return preparedSchemeRun{}, err
 		}
 		doc = entry.Document
 	} else {
-		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeConfigParseFailed, "请先选择要运行的方案或提供有效 YAML。", ""))
+		return preparedSchemeRun{}, apperr.New(apperr.CodeConfigParseFailed, "请先选择要运行的方案或提供有效 YAML。", "")
 	}
 
 	if len(doc.Pipeline) == 0 {
-		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeConfigParseFailed, "该方案没有配置任何管线步骤，无法执行。", schemeID))
+		return preparedSchemeRun{}, apperr.New(apperr.CodeConfigParseFailed, "该方案没有配置任何管线步骤，无法执行。", schemeID)
 	}
 	if err := validatePipelineLiteralPartitions(doc.Pipeline); err != nil {
-		return errResp[string](s.logger, "scheme", err)
+		return preparedSchemeRun{}, err
 	}
 
 	pkgPath := strings.TrimSpace(req.PackagePath)
 	if pkgPath == "" && resumeCPID == "" && pipelineRequiresPackageInput(doc.Pipeline) {
-		return errResp[string](s.logger, "scheme", apperr.New(apperr.CodeInvalidPath, "该方案包含解包步骤，请先选择输入的固件包或分区镜像文件。", schemeID))
+		return preparedSchemeRun{}, apperr.New(apperr.CodeInvalidPath, "该方案包含解包步骤，请先选择输入的固件包或分区镜像文件。", schemeID)
 	}
 	if pkgPath != "" {
 		absPkg, err := filepath.Abs(filepath.Clean(pkgPath))
 		if err != nil {
-			return errResp[string](s.logger, "scheme", apperr.Wrap(apperr.CodeInvalidPath, "无法解析输入包路径。", pkgPath, err))
+			return preparedSchemeRun{}, apperr.Wrap(apperr.CodeInvalidPath, "无法解析输入包路径。", pkgPath, err)
 		}
 		if _, err := os.Stat(absPkg); err != nil {
-			return errResp[string](s.logger, "scheme", apperr.Wrap(apperr.CodeFileNotFound, "指定的方案输入文件不存在。", absPkg, err))
+			return preparedSchemeRun{}, apperr.Wrap(apperr.CodeFileNotFound, "指定的方案输入文件不存在。", absPkg, err)
 		}
 		pkgPath = absPkg
 	}
@@ -244,9 +242,323 @@ func (s *Service) runSchemePipelineWithCheckpoint(req SchemeRunRequest, resumeCP
 			continue
 		}
 		if err := validatePartitionName(p); err != nil {
-			return errResp[string](s.logger, "scheme", err)
+			return preparedSchemeRun{}, err
 		}
 		partitions = append(partitions, p)
+	}
+
+	return preparedSchemeRun{
+		req:        req,
+		doc:        doc,
+		schemeID:   schemeID,
+		pkgPath:    pkgPath,
+		model:      model,
+		version:    version,
+		cfg:        cfg,
+		outputRoot: outputRoot,
+		partitions: partitions,
+	}, nil
+}
+
+// executeSchemePipelineInline executes a prepared scheme pipeline directly on the caller's goroutine
+// without enqueueing onto the bounded taskqueue, avoiding worker-starvation deadlocks when invoked
+// from parent batch tasks.
+func (s *Service) executeSchemePipelineInline(ctx context.Context, rep taskqueue.Reporter, prep preparedSchemeRun, resumeCPID string, resumeTok uint64) (SchemeRunExport, error) {
+	if resumeCPID != "" {
+		s.markCheckpointStarted(resumeCPID, resumeTok)
+	}
+	var (
+		runOutDir         string
+		cpID              = resumeCPID
+		initialState      *scheme.PipelineState
+		verifiedCompleted = make(map[string]checkpoint.StepRecord)
+		finished          = false
+	)
+	defer func() {
+		if !finished && cpID != "" {
+			s.rollbackCheckpointToInterrupted(cpID, "方案管线任务中断，已恢复为可续做状态")
+		}
+		if resumeCPID != "" {
+			s.releaseCheckpoint(resumeCPID, resumeTok)
+		}
+	}()
+
+	doc := prep.doc
+	schemeID := prep.schemeID
+	pkgPath := prep.pkgPath
+	model := prep.model
+	version := prep.version
+	cfg := prep.cfg
+	outputRoot := prep.outputRoot
+	partitions := prep.partitions
+
+	if cpID != "" && s.checkpoints != nil {
+		loaded, gErr := s.checkpoints.Get(cpID)
+		if gErr != nil {
+			return SchemeRunExport{}, gErr
+		}
+		runOutDir = strings.TrimSpace(loaded.OutputDir)
+		if runOutDir == "" {
+			return SchemeRunExport{}, apperr.New(apperr.CodeInvalidPath, "断点检查点缺少原执行输出目录，无法续做。", cpID)
+		}
+		if err := os.MkdirAll(runOutDir, 0755); err != nil {
+			return SchemeRunExport{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法恢复方案执行输出目录。", runOutDir, err)
+		}
+		if err := s.recordProjectOutput(runOutDir); err != nil {
+			s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "登记方案续做输出目录失败", err.Error())
+		}
+
+		// Hydrate saved PipelineState so skipped completed steps provide their full cross-step context.
+		stateFile := filepath.Join(runOutDir, "scheme-state.json")
+		hasState := false
+		if rawState, rErr := os.ReadFile(stateFile); rErr == nil {
+			var st scheme.PipelineState
+			if json.Unmarshal(rawState, &st) == nil {
+				initialState = &st
+				hasState = true
+			}
+		}
+
+		// Verify completed steps while respecting multi-step writes to the same OutputPath
+		// and causal invalidation of subsequent steps so an earlier step can never re-run
+		// while a later step is skipped.
+		verifiedCompleted = resolveVerifiedSchemeSteps(loaded.Steps, hasState)
+
+		loaded.ResumedTimes++
+		loaded.Status = checkpoint.StatusInProgress
+		loaded.LastError = ""
+		if sErr := s.checkpoints.Save(loaded); sErr != nil {
+			s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案续做检查点失败", sErr.Error())
+		}
+	} else {
+		if err := os.MkdirAll(outputRoot, 0755); err != nil {
+			return SchemeRunExport{}, apperr.Wrap(apperr.CodeInvalidPath, "无法创建方案执行根目录。", outputRoot, err)
+		}
+		rootDir, err := canonicalDir(outputRoot)
+		if err != nil {
+			return SchemeRunExport{}, err
+		}
+		runLabel := strings.TrimSpace(doc.Meta.Name)
+		if runLabel == "" {
+			runLabel = schemeID
+		}
+		runOutDir, err = createReadableDir(rootDir, "方案执行", runLabel)
+		if err != nil {
+			return SchemeRunExport{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建方案执行输出目录。", rootDir, err)
+		}
+		if err := s.recordProjectOutput(runOutDir); err != nil {
+			_ = os.RemoveAll(runOutDir)
+			return SchemeRunExport{}, err
+		}
+
+		if s.checkpoints != nil {
+			initSteps := initialSchemeCheckpointSteps(doc.Pipeline, partitions)
+			cpID = fmt.Sprintf("cp-scheme-%d", time.Now().UnixNano())
+			cp := &checkpoint.TaskCheckpoint{
+				SchemaVersion: checkpoint.SchemaVersion,
+				ID:            cpID,
+				Kind:          checkpoint.KindSchemeRun,
+				Title:         fmt.Sprintf("方案管线 · %s", doc.Meta.Name),
+				InputPath:     pkgPath,
+				OutputDir:     runOutDir,
+				Params: map[string]any{
+					"schemeId":   schemeID,
+					"rawYaml":    prep.req.RawYAML,
+					"model":      model,
+					"version":    version,
+					"partitions": partitions,
+				},
+				Status: checkpoint.StatusInProgress,
+				Steps:  initSteps,
+			}
+			if sErr := s.checkpoints.Save(cp); sErr != nil {
+				s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "保存方案管线检查点失败", sErr.Error())
+			}
+		}
+	}
+
+	runInput := scheme.RunInput{
+		SchemeID:    schemeID,
+		PackagePath: pkgPath,
+		Model:       model,
+		Version:     version,
+		Partitions:  partitions,
+		OutputDir:   runOutDir,
+	}
+
+	baseHandler := s.buildSchemeStepHandler(cfg, doc, runOutDir)
+	stateFilePath := filepath.Join(runOutDir, "scheme-state.json")
+
+	var onProgress func(float64, string)
+	if rep != nil {
+		onProgress = rep.Report
+	}
+
+	runReport, execErr := scheme.ExecuteWithOptions(ctx, doc, runInput, baseHandler, scheme.ExecuteOptions{
+		InitialState: initialState,
+		OnProgress:   onProgress,
+		ShouldSkipStep: func(stepKey string, step scheme.PipelineStep, partition string) (scheme.ResumedStep, bool) {
+			rec, ok := verifiedCompleted[stepKey]
+			if !ok {
+				return scheme.ResumedStep{}, false
+			}
+			var arts []string
+			if rec.OutputPath != "" {
+				arts = []string{rec.OutputPath}
+			}
+			return scheme.ResumedStep{
+				Summary:   fmt.Sprintf("断点续做：已完成步骤 %s 校验完整并跳过", step.Step),
+				Artifacts: arts,
+			}, true
+		},
+		OnStepFinished: func(stepKey string, step scheme.PipelineStep, partition string, state *scheme.PipelineState, summary string, artifacts []string, elapsedMs int64, hErr error) {
+			if hErr == nil && state != nil {
+				if rawState, mErr := json.MarshalIndent(state, "", "  "); mErr == nil {
+					if wErr := writeFileAtomic(stateFilePath, rawState, 0o644); wErr != nil {
+						s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "保存方案管线状态快照失败", wErr.Error())
+					}
+				}
+			}
+			if cpID != "" && s.checkpoints != nil {
+				label := step.Step
+				if partition != "" {
+					label = fmt.Sprintf("%s (%s)", step.Step, partition)
+				}
+				_, mErr := s.checkpoints.UpsertStep(cpID, stepKey, label, func(st *checkpoint.StepRecord) {
+					st.ElapsedMs = elapsedMs
+					if hErr != nil {
+						st.Status = checkpoint.StepFailed
+						st.ErrorMessage = apperr.ToPublic(hErr).UserMessage
+					} else {
+						st.Status = checkpoint.StepCompleted
+						st.CompletedAt = time.Now().Format(time.RFC3339)
+						st.ErrorMessage = ""
+						if len(artifacts) > 0 {
+							st.OutputPath = artifacts[0]
+							if fi, sErr := os.Stat(artifacts[0]); sErr == nil && !fi.IsDir() {
+								st.BytesWritten = fi.Size()
+								if sum, hOk := fileSHA256(artifacts[0]); hOk {
+									st.SHA256 = sum
+								}
+							}
+						}
+					}
+				})
+				if mErr != nil {
+					s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案管线步骤检查点失败", mErr.Error())
+				}
+			}
+		},
+	})
+
+	// Always persist JSON + Markdown execution report (even on step failure) for full auditability.
+	reportsRoot := filepath.Join(s.dataRoot, schemeReportsDir)
+	_ = os.MkdirAll(reportsRoot, 0755)
+	reportDir, mkErr := os.MkdirTemp(reportsRoot, "执行-")
+	var reportPath, mdPath string
+	if mkErr == nil {
+		reportPath = filepath.Join(reportDir, "scheme-run-report.json")
+		mdPath = filepath.Join(reportDir, "scheme-run-report.md")
+		export := SchemeRunExport{
+			RunReport:    runReport,
+			ReportDir:    reportDir,
+			ReportPath:   reportPath,
+			MarkdownPath: mdPath,
+		}
+		if rawJSON, jErr := json.MarshalIndent(export, "", "  "); jErr == nil {
+			if wErr := os.WriteFile(reportPath, rawJSON, 0644); wErr != nil {
+				s.logger.Warn("scheme", apperr.CodeStateSaveFailed, "写入方案 JSON 报告失败", wErr.Error())
+			}
+		}
+		if wErr := os.WriteFile(mdPath, []byte(scheme.RenderRunMarkdown(runReport)), 0644); wErr != nil {
+			s.logger.Warn("scheme", apperr.CodeStateSaveFailed, "写入方案 Markdown 报告失败", wErr.Error())
+		}
+	}
+
+	if execErr != nil {
+		if cpID != "" && s.checkpoints != nil {
+			if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
+				if ctx.Err() != nil {
+					latest.Status = checkpoint.StatusInterrupted
+					latest.LastError = "方案执行被中断，可重新触发续做"
+				} else {
+					latest.Status = checkpoint.StatusFailed
+					latest.LastError = apperr.ToPublic(execErr).UserMessage
+				}
+				if sErr := s.checkpoints.Save(latest); sErr != nil {
+					s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案失败检查点失败", sErr.Error())
+				}
+				finished = true
+			}
+		}
+		s.logger.Warn("scheme", apperr.ToPublic(execErr).Code, "方案管线执行失败",
+			fmt.Sprintf("scheme=%s succeeded=%d failed=%d report=%s err=%s", doc.Meta.Name, runReport.SucceededCount, runReport.FailedCount, reportPath, execErr.Error()))
+		return SchemeRunExport{}, execErr
+	}
+
+	if runReport.SucceededCount == 0 && runReport.FailedCount == 0 {
+		blockErr := apperr.New(apperr.CodeBlocked, fmt.Sprintf("方案管线未执行任何有效步骤（共 %d 步全部被条件跳过），请检查输入包、目标分区或方案条件。", runReport.SkippedCount), doc.Meta.Name)
+		if cpID != "" && s.checkpoints != nil {
+			if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
+				latest.Status = checkpoint.StatusFailed
+				latest.LastError = apperr.ToPublic(blockErr).UserMessage
+				if sErr := s.checkpoints.Save(latest); sErr != nil {
+					s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "标记方案跳过失败检查点失败", sErr.Error())
+				}
+			}
+		}
+		finished = true
+		return SchemeRunExport{
+			RunReport:    runReport,
+			ReportDir:    reportDir,
+			ReportPath:   reportPath,
+			MarkdownPath: mdPath,
+		}, blockErr
+	}
+
+	if cpID != "" && s.checkpoints != nil {
+		if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
+			latest.Status = checkpoint.StatusCompleted
+			latest.Percent = 100
+			latest.CompletedAt = time.Now().Format(time.RFC3339)
+			latest.LastError = ""
+			if sErr := s.checkpoints.Save(latest); sErr != nil {
+				s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "标记方案完成检查点失败", sErr.Error())
+			}
+		}
+	}
+	finished = true
+
+	s.logger.Info("scheme", "方案管线执行完成",
+		fmt.Sprintf("scheme=%s succeeded=%d skipped=%d artifacts=%d out=%s report=%s",
+			doc.Meta.Name, runReport.SucceededCount, runReport.SkippedCount, len(runReport.Artifacts), runOutDir, reportPath))
+
+	return SchemeRunExport{
+		RunReport:    runReport,
+		ReportDir:    reportDir,
+		ReportPath:   reportPath,
+		MarkdownPath: mdPath,
+	}, nil
+}
+
+func (s *Service) runSchemePipelineWithCheckpoint(req SchemeRunRequest, resumeCPID string, resumeTok uint64) Response[string] {
+	submitted := false
+	markedInProgress := false
+	defer func() {
+		if resumeCPID != "" && !submitted {
+			if markedInProgress {
+				s.rollbackCheckpointToInterrupted(resumeCPID, "方案断点续做任务未能入队，已恢复为可续做状态")
+			}
+			s.releaseCheckpoint(resumeCPID, resumeTok)
+		}
+	}()
+
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+
+	prep, err := s.prepareSchemePipelineLocked(req, resumeCPID)
+	if err != nil {
+		return errResp[string](s.logger, "scheme", err)
 	}
 
 	if resumeCPID != "" && s.checkpoints != nil {
@@ -262,273 +574,13 @@ func (s *Service) runSchemePipelineWithCheckpoint(req SchemeRunRequest, resumeCP
 		markedInProgress = true
 	}
 
-	taskTitle := "执行方案管线 · " + doc.Meta.Name
+	taskTitle := "执行方案管线 · " + prep.doc.Meta.Name
 	if resumeCPID != "" {
-		taskTitle = "断点续做 · " + doc.Meta.Name
+		taskTitle = "断点续做 · " + prep.doc.Meta.Name
 	}
 
 	taskID, err := s.queue.Submit("scheme_run", taskTitle, func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
-		if resumeCPID != "" {
-			s.markCheckpointStarted(resumeCPID, resumeTok)
-		}
-		var (
-			runOutDir         string
-			cpID              = resumeCPID
-			initialState      *scheme.PipelineState
-			verifiedCompleted = make(map[string]checkpoint.StepRecord)
-			finished          = false
-		)
-		defer func() {
-			if !finished && cpID != "" {
-				s.rollbackCheckpointToInterrupted(cpID, "方案管线任务中断，已恢复为可续做状态")
-			}
-			if resumeCPID != "" {
-				s.releaseCheckpoint(resumeCPID, resumeTok)
-			}
-		}()
-
-		if cpID != "" && s.checkpoints != nil {
-			loaded, gErr := s.checkpoints.Get(cpID)
-			if gErr != nil {
-				return nil, gErr
-			}
-			runOutDir = strings.TrimSpace(loaded.OutputDir)
-			if runOutDir == "" {
-				return nil, apperr.New(apperr.CodeInvalidPath, "断点检查点缺少原执行输出目录，无法续做。", cpID)
-			}
-			if err := os.MkdirAll(runOutDir, 0755); err != nil {
-				return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法恢复方案执行输出目录。", runOutDir, err)
-			}
-			if err := s.recordProjectOutput(runOutDir); err != nil {
-				s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "登记方案续做输出目录失败", err.Error())
-			}
-
-			// Hydrate saved PipelineState so skipped completed steps provide their full cross-step context.
-			stateFile := filepath.Join(runOutDir, "scheme-state.json")
-			hasState := false
-			if rawState, rErr := os.ReadFile(stateFile); rErr == nil {
-				var st scheme.PipelineState
-				if json.Unmarshal(rawState, &st) == nil {
-					initialState = &st
-					hasState = true
-				}
-			}
-
-			// Verify completed steps while respecting multi-step writes to the same OutputPath
-			// and causal invalidation of subsequent steps so an earlier step can never re-run
-			// while a later step is skipped.
-			verifiedCompleted = resolveVerifiedSchemeSteps(loaded.Steps, hasState)
-
-			loaded.ResumedTimes++
-			loaded.Status = checkpoint.StatusInProgress
-			loaded.LastError = ""
-			if sErr := s.checkpoints.Save(loaded); sErr != nil {
-				s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案续做检查点失败", sErr.Error())
-			}
-		} else {
-			if err := os.MkdirAll(outputRoot, 0755); err != nil {
-				return nil, apperr.Wrap(apperr.CodeInvalidPath, "无法创建方案执行根目录。", outputRoot, err)
-			}
-			rootDir, err := canonicalDir(outputRoot)
-			if err != nil {
-				return nil, err
-			}
-			runLabel := strings.TrimSpace(doc.Meta.Name)
-			if runLabel == "" {
-				runLabel = schemeID
-			}
-			runOutDir, err = createReadableDir(rootDir, "方案执行", runLabel)
-			if err != nil {
-				return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建方案执行输出目录。", rootDir, err)
-			}
-			if err := s.recordProjectOutput(runOutDir); err != nil {
-				_ = os.RemoveAll(runOutDir)
-				return nil, err
-			}
-
-			if s.checkpoints != nil {
-				initSteps := initialSchemeCheckpointSteps(doc.Pipeline, partitions)
-				cpID = fmt.Sprintf("cp-scheme-%d", time.Now().UnixNano())
-				cp := &checkpoint.TaskCheckpoint{
-					SchemaVersion: checkpoint.SchemaVersion,
-					ID:            cpID,
-					Kind:          checkpoint.KindSchemeRun,
-					Title:         fmt.Sprintf("方案管线 · %s", doc.Meta.Name),
-					InputPath:     pkgPath,
-					OutputDir:     runOutDir,
-					Params: map[string]any{
-						"schemeId":   schemeID,
-						"rawYaml":    req.RawYAML,
-						"model":      model,
-						"version":    version,
-						"partitions": partitions,
-					},
-					Status: checkpoint.StatusInProgress,
-					Steps:  initSteps,
-				}
-				if sErr := s.checkpoints.Save(cp); sErr != nil {
-					s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "保存方案管线检查点失败", sErr.Error())
-				}
-			}
-		}
-
-		runInput := scheme.RunInput{
-			SchemeID:    schemeID,
-			PackagePath: pkgPath,
-			Model:       model,
-			Version:     version,
-			Partitions:  partitions,
-			OutputDir:   runOutDir,
-		}
-
-		baseHandler := s.buildSchemeStepHandler(cfg, doc, runOutDir)
-		stateFilePath := filepath.Join(runOutDir, "scheme-state.json")
-
-		runReport, execErr := scheme.ExecuteWithOptions(ctx, doc, runInput, baseHandler, scheme.ExecuteOptions{
-			InitialState: initialState,
-			OnProgress:   rep.Report,
-			ShouldSkipStep: func(stepKey string, step scheme.PipelineStep, partition string) (scheme.ResumedStep, bool) {
-				rec, ok := verifiedCompleted[stepKey]
-				if !ok {
-					return scheme.ResumedStep{}, false
-				}
-				var arts []string
-				if rec.OutputPath != "" {
-					arts = []string{rec.OutputPath}
-				}
-				return scheme.ResumedStep{
-					Summary:   fmt.Sprintf("断点续做：已完成步骤 %s 校验完整并跳过", step.Step),
-					Artifacts: arts,
-				}, true
-			},
-			OnStepFinished: func(stepKey string, step scheme.PipelineStep, partition string, state *scheme.PipelineState, summary string, artifacts []string, elapsedMs int64, hErr error) {
-				if hErr == nil && state != nil {
-					if rawState, mErr := json.MarshalIndent(state, "", "  "); mErr == nil {
-						if wErr := writeFileAtomic(stateFilePath, rawState, 0o644); wErr != nil {
-							s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "保存方案管线状态快照失败", wErr.Error())
-						}
-					}
-				}
-				if cpID != "" && s.checkpoints != nil {
-					label := step.Step
-					if partition != "" {
-						label = fmt.Sprintf("%s (%s)", step.Step, partition)
-					}
-					_, mErr := s.checkpoints.UpsertStep(cpID, stepKey, label, func(st *checkpoint.StepRecord) {
-						st.ElapsedMs = elapsedMs
-						if hErr != nil {
-							st.Status = checkpoint.StepFailed
-							st.ErrorMessage = apperr.ToPublic(hErr).UserMessage
-						} else {
-							st.Status = checkpoint.StepCompleted
-							st.CompletedAt = time.Now().Format(time.RFC3339)
-							st.ErrorMessage = ""
-							if len(artifacts) > 0 {
-								st.OutputPath = artifacts[0]
-								if fi, sErr := os.Stat(artifacts[0]); sErr == nil && !fi.IsDir() {
-									st.BytesWritten = fi.Size()
-									if sum, hOk := fileSHA256(artifacts[0]); hOk {
-										st.SHA256 = sum
-									}
-								}
-							}
-						}
-					})
-					if mErr != nil {
-						s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案管线步骤检查点失败", mErr.Error())
-					}
-				}
-			},
-		})
-
-		// Always persist JSON + Markdown execution report (even on step failure) for full auditability.
-		reportsRoot := filepath.Join(s.dataRoot, schemeReportsDir)
-		_ = os.MkdirAll(reportsRoot, 0755)
-		reportDir, mkErr := os.MkdirTemp(reportsRoot, "执行-")
-		var reportPath, mdPath string
-		if mkErr == nil {
-			reportPath = filepath.Join(reportDir, "scheme-run-report.json")
-			mdPath = filepath.Join(reportDir, "scheme-run-report.md")
-			export := SchemeRunExport{
-				RunReport:    runReport,
-				ReportDir:    reportDir,
-				ReportPath:   reportPath,
-				MarkdownPath: mdPath,
-			}
-			if rawJSON, jErr := json.MarshalIndent(export, "", "  "); jErr == nil {
-				if wErr := os.WriteFile(reportPath, rawJSON, 0644); wErr != nil {
-					s.logger.Warn("scheme", apperr.CodeStateSaveFailed, "写入方案 JSON 报告失败", wErr.Error())
-				}
-			}
-			if wErr := os.WriteFile(mdPath, []byte(scheme.RenderRunMarkdown(runReport)), 0644); wErr != nil {
-				s.logger.Warn("scheme", apperr.CodeStateSaveFailed, "写入方案 Markdown 报告失败", wErr.Error())
-			}
-		}
-
-		if execErr != nil {
-			if cpID != "" && s.checkpoints != nil {
-				if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
-					if ctx.Err() != nil {
-						latest.Status = checkpoint.StatusInterrupted
-						latest.LastError = "方案执行被中断，可重新触发续做"
-					} else {
-						latest.Status = checkpoint.StatusFailed
-						latest.LastError = apperr.ToPublic(execErr).UserMessage
-					}
-					if sErr := s.checkpoints.Save(latest); sErr != nil {
-						s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案失败检查点失败", sErr.Error())
-					}
-					finished = true
-				}
-			}
-			s.logger.Warn("scheme", apperr.ToPublic(execErr).Code, "方案管线执行失败",
-				fmt.Sprintf("scheme=%s succeeded=%d failed=%d report=%s err=%s", doc.Meta.Name, runReport.SucceededCount, runReport.FailedCount, reportPath, execErr.Error()))
-			return nil, execErr
-		}
-
-		if runReport.SucceededCount == 0 && runReport.FailedCount == 0 {
-			blockErr := apperr.New(apperr.CodeBlocked, fmt.Sprintf("方案管线未执行任何有效步骤（共 %d 步全部被条件跳过），请检查输入包、目标分区或方案条件。", runReport.SkippedCount), doc.Meta.Name)
-			if cpID != "" && s.checkpoints != nil {
-				if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
-					latest.Status = checkpoint.StatusFailed
-					latest.LastError = apperr.ToPublic(blockErr).UserMessage
-					if sErr := s.checkpoints.Save(latest); sErr != nil {
-						s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "标记方案跳过失败检查点失败", sErr.Error())
-					}
-				}
-			}
-			finished = true
-			return SchemeRunExport{
-				RunReport:    runReport,
-				ReportDir:    reportDir,
-				ReportPath:   reportPath,
-				MarkdownPath: mdPath,
-			}, blockErr
-		}
-
-		if cpID != "" && s.checkpoints != nil {
-			if latest, gErr := s.checkpoints.Get(cpID); gErr == nil {
-				latest.Status = checkpoint.StatusCompleted
-				latest.Percent = 100
-				latest.CompletedAt = time.Now().Format(time.RFC3339)
-				latest.LastError = ""
-				if sErr := s.checkpoints.Save(latest); sErr != nil {
-					s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "标记方案完成检查点失败", sErr.Error())
-				}
-			}
-		}
-		finished = true
-
-		s.logger.Info("scheme", "方案管线执行完成",
-			fmt.Sprintf("scheme=%s succeeded=%d skipped=%d artifacts=%d out=%s report=%s",
-				doc.Meta.Name, runReport.SucceededCount, runReport.SkippedCount, len(runReport.Artifacts), runOutDir, reportPath))
-
-		return SchemeRunExport{
-			RunReport:    runReport,
-			ReportDir:    reportDir,
-			ReportPath:   reportPath,
-			MarkdownPath: mdPath,
-		}, nil
+		return s.executeSchemePipelineInline(ctx, rep, prep, resumeCPID, resumeTok)
 	})
 	if err != nil {
 		return errResp[string](s.logger, "scheme", err)

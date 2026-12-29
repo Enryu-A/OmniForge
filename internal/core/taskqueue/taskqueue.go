@@ -57,16 +57,42 @@ type TaskFunc func(ctx context.Context, rep Reporter) (any, error)
 // EventSink receives task state/progress updates.
 type EventSink func(snapshot TaskSnapshot)
 
+// SubmitHooks provides optional lifecycle callbacks around task enqueue and terminal completion.
+// OnBeforeEnqueue runs synchronously BEFORE the task is visible to workers, allowing callers to
+// register taskID without any race against fast-finishing workers.
+// OnDone runs at most once when an accepted task reaches any terminal state (succeeded, failed,
+// cancelled while running, cancelled while queued, or dropped on Shutdown). It is NOT called if
+// SubmitWithHooks itself returns an enqueue error.
+type SubmitHooks struct {
+	OnBeforeEnqueue func(taskID string)
+	OnDone          func(taskID string, status Status)
+}
+
 type managedTask struct {
 	mu              sync.Mutex
 	snap            TaskSnapshot
 	startedAt       time.Time
 	cancel          context.CancelFunc
 	fn              TaskFunc
+	onDone          func(taskID string, status Status)
+	doneFired       bool
 	eventSeq        uint64
 	emitMu          sync.Mutex
 	lastEmitSeq     uint64
 	terminalEmitted bool
+}
+
+func (mt *managedTask) fireDone(status Status) {
+	mt.mu.Lock()
+	if mt.doneFired || mt.onDone == nil {
+		mt.mu.Unlock()
+		return
+	}
+	mt.doneFired = true
+	cb := mt.onDone
+	id := mt.snap.ID
+	mt.mu.Unlock()
+	cb(id, status)
 }
 
 func isTerminalStatus(s Status) bool {
@@ -189,6 +215,11 @@ func (q *Queue) SetEventSink(sink EventSink) {
 
 // Submit enqueues a task immediately and returns its generated TaskID without blocking the caller.
 func (q *Queue) Submit(kind, title string, fn TaskFunc) (string, error) {
+	return q.SubmitWithHooks(kind, title, fn, SubmitHooks{})
+}
+
+// SubmitWithHooks enqueues a task with pre-enqueue and guaranteed terminal cleanup callbacks.
+func (q *Queue) SubmitWithHooks(kind, title string, fn TaskFunc, hooks SubmitHooks) (string, error) {
 	if fn == nil {
 		return "", apperr.New(apperr.CodeInternalError, "任务执行函数不能为空。", "nil TaskFunc")
 	}
@@ -210,12 +241,17 @@ func (q *Queue) Submit(kind, title string, fn TaskFunc) (string, error) {
 			CreatedAt: nowStr,
 		},
 		cancel:   cancel,
+		onDone:   hooks.OnDone,
 		eventSeq: 1,
 		fn: func(_ context.Context, rep Reporter) (any, error) {
 			return fn(ctx, rep)
 		},
 	}
 	queuedSnap := mt.snap
+
+	if hooks.OnBeforeEnqueue != nil {
+		hooks.OnBeforeEnqueue(taskID)
+	}
 
 	q.mu.Lock()
 	if q.closed {
@@ -275,6 +311,7 @@ func (q *Queue) Cancel(taskID string) error {
 		if q.logger != nil {
 			q.logger.Info("taskqueue", fmt.Sprintf("排队中的任务已取消: %s (%s)", snap.Title, snap.ID), "")
 		}
+		mt.fireDone(StatusCancelled)
 		q.emitTask(mt, cancelSeq, snap)
 	}
 	return nil
@@ -347,6 +384,27 @@ func (q *Queue) Shutdown() {
 	}
 
 	q.wg.Wait()
+
+	// Fire terminal cleanup for any queued tasks that never started before Shutdown.
+	q.mu.RLock()
+	remaining := make([]*managedTask, 0, len(q.tasks))
+	for _, mt := range q.tasks {
+		remaining = append(remaining, mt)
+	}
+	q.mu.RUnlock()
+	for _, mt := range remaining {
+		mt.mu.Lock()
+		wasQueued := mt.snap.Status == StatusQueued
+		if wasQueued {
+			mt.snap.Status = StatusCancelled
+			mt.snap.StageText = "已取消"
+			mt.snap.FinishedAt = time.Now().Format("2006-01-02T15:04:05.000-07:00")
+		}
+		mt.mu.Unlock()
+		if wasQueued {
+			mt.fireDone(StatusCancelled)
+		}
+	}
 }
 
 func (q *Queue) workerLoop() {
@@ -387,6 +445,7 @@ func (q *Queue) executeTask(mt *managedTask) {
 	mt.mu.Lock()
 	if mt.snap.Status == StatusCancelled {
 		mt.mu.Unlock()
+		mt.fireDone(StatusCancelled)
 		return
 	}
 	now := time.Now()
@@ -454,6 +513,7 @@ func (q *Queue) executeTask(mt *managedTask) {
 				fmt.Sprintf("task_id=%s kind=%s last_stage=%q elapsed_ms=%d finished_at=%s\n%s", finalSnap.ID, finalSnap.Kind, lastStage, elapsed, finalSnap.FinishedAt, runtimeTelemetryLine()),
 			)
 		}
+		mt.fireDone(finalSnap.Status)
 		q.emitTask(mt, finalSeq, finalSnap)
 		return
 	}
@@ -481,6 +541,7 @@ func (q *Queue) executeTask(mt *managedTask) {
 				fmt.Sprintf("task_id=%s kind=%s last_stage=%q progress=%.1f%% elapsed_ms=%d", finalSnap.ID, finalSnap.Kind, lastStage, lastPct, elapsed),
 			)
 		}
+		mt.fireDone(finalSnap.Status)
 		q.emitTask(mt, finalSeq, finalSnap)
 		return
 	}
@@ -503,6 +564,7 @@ func (q *Queue) executeTask(mt *managedTask) {
 			fmt.Sprintf("task_id=%s kind=%s last_stage=%q progress=%.1f%% elapsed_ms=%d\n%s", finalSnap.ID, finalSnap.Kind, lastStage, lastPct, elapsed, ae.LogSummary()),
 		)
 	}
+	mt.fireDone(finalSnap.Status)
 	q.emitTask(mt, finalSeq, finalSnap)
 }
 
