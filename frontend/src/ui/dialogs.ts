@@ -39,12 +39,12 @@ export function renderAlertsHtml(
 }
 
 export function buildFooterInnerHtml(tasks: TaskSnapshot[], appVersion: string, _goVersion?: string): string {
-  const running = tasks.find((t) => t.status === 'running' || t.status === 'queued');
+  const running = tasks.find((t) => t.status === 'running') ?? tasks.find((t) => t.status === 'queued');
   if (running) {
     return `
       <div style="display:flex; align-items:center; gap:12px; flex:1; min-width:0;">
         <span class="of-pulse-dot" aria-hidden="true"></span>
-        <span class="of-badge of-badge-project">执行中</span>
+        <span class="of-badge of-badge-project">${esc(taskStatusLabel(running.status))}</span>
         <strong style="white-space:nowrap;">${esc(running.title)}</strong>
         <span style="color:var(--md-sys-color-on-surface-variant); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
           ${esc(running.stageText)} (${running.percent.toFixed(0)}%)
