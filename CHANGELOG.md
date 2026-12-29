@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.8] - 2026-12-29
+
+### Fixed
+- **v2.0.4 修复任务单第四批（4.1–4.7：前端状态与保存链机制彻底改造）**：
+  - **4.1 真正串行的看板保存队列与回执（新5）**：新增 [portingSync.ts](frontend/src/portingSync.ts) 的 `PortingSaveCoordinator`，全局单飞 `drainLoop` 保证同一时刻最多只有 1 个 `savePortingBoard` 请求在飞，后续并发保存合并并按最新快照顺序提交；`saveActivePortingBoard` 返回 `Promise<boolean>` 真实回执，保存失败保留 `dirty` 并报错提示。
+  - **4.2 离开当前看板统一校验保存回执（条目2 残留）**：切板（标签/下拉）、新建、克隆、功能跳转（`dyn:card:*`）、删板、配方导入/执行全部接入 `ensureActivePortingBoardSaved` + `selectPortingBoard`；保存失败阻断离开并保留编辑；`waitUntilClean` 保证 `await` 期间继续产生的编辑自动排队落盘后再放行。
+  - **4.3 按看板追踪脏态与列表响应版本保护（条目3 残留）**：`dirtyBoardIds` / `mutationSeqByBoard` / `lastSavedVersionByBoard` 改为按看板维度独立追踪，`ensurePortingLoaded` 通过 `beginListFetch` + `applyListResponse` 保护全部活动与非活动脏板及新近保存的看板，杜绝慢响应整表回退。
+  - **4.4 推送合并推进序号与单卡增量合并（条目4 残留）**：`onPortingUpdated` 在本地脏态或保存飞行中时仅合并运行态字段并推进该板序号、排队串行回写；配方导入预保存失败中止导入；`importPortingSingleCard` 改为 `mergeImportedSingleCard` 仅合并新增卡片，不再整板覆盖其他卡片本地编辑。
+  - **4.5 全局 `ExclusiveOpGuard` 替代闭包 `busy` 标志（新6 / 条目6 残留）**：将 `recipeConfirmBusy`、`compareToPortingBusy`、看板新建/克隆防重全部迁移至 `app.busyOps`（跨 `render()` 持久有效），防止飞行中重绘后重复触发；`compare-to-porting` 校验保存回执，保存失败显式报错而非误报“已注入”。
+  - **4.6 异步上下文校验与草稿保护（条目46 残留）**：配方预览绑定 `portingImportPreviewRawText` + `portingImportPreviewSeq`，修改输入文本即失效旧预览并禁止错配确认；`scan-fstab` / `scan-vintf` 与异步文件选择器均捕获 `(boardId, cardId)` 并在完成时核验一致后落地；方案编辑器 `isSchemeDraftDirty` 纳入步骤参数草稿并在新建/切换/导入/克隆前弹窗确认；切换 ADB `serial` 或设备变更时清空旧 `devForceADBDiag` 体检结果。
+  - **4.7 新建看板防重与远程 Payload URL 变更清理旧分区 UI（新问题低项）**：新建看板纳入 `app.busyOps`（`porting:create-board`）；远程 Payload 改 URL 时即时移除 `[data-role="payload-remote-result"]` DOM 并禁用提取按钮，避免残留旧分区列表误导。
+
 ## [2.0.7] - 2026-12-29
 
 ### Fixed

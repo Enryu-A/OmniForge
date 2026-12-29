@@ -497,6 +497,26 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
     });
   };
 
+  const patchCardCfgFor = (
+    targetBoardId: string,
+    targetCardId: string,
+    updater: (cfg: Record<string, unknown>, card: PortingCard) => void,
+  ): boolean => {
+    if (!targetBoardId || !targetCardId) return false;
+    if (app.portingActiveBoardId !== targetBoardId || app.portingSelectedCardId !== targetCardId) {
+      return false;
+    }
+    app.mutateActivePortingBoard((b) => {
+      if (b.id !== targetBoardId) return;
+      const card = b.cards.find((c) => c.id === targetCardId);
+      if (!card) return;
+      card.config = { ...card.config };
+      updater(card.config, card);
+      if (card.enabled && card.status === 'unconfigured') card.status = 'configured';
+    });
+    return true;
+  };
+
   root.querySelectorAll<HTMLSelectElement>('[data-porting-cfg-select]').forEach((sel) => {
     sel.addEventListener('change', () => {
       const key = sel.dataset.portingCfgSelect!;
@@ -522,11 +542,10 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
       if (!id) return;
       const b = app.getActivePortingBoard();
       const card = b?.cards.find((c) => c.id === id);
-      if (!card) return;
+      if (!b || !card) return;
       card.config = { ...card.config, [key]: el.value };
       if (card.enabled && card.status === 'unconfigured') card.status = 'configured';
-      app.portingMutationSeq++;
-      app.portingDirty = true;
+      app.markPortingBoardDirty(b.id);
       app.schedulePortingAutoSave();
       if (rerender) app.render();
     };
@@ -550,9 +569,11 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
   root.querySelectorAll<HTMLButtonElement>('[data-porting-pick-cfg-dir]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const key = btn.dataset.portingPickCfgDir!;
+      const targetBoardId = app.portingActiveBoardId;
+      const targetCardId = app.portingSelectedCardId;
       const res = await Backend.pickDirectoryDialog('选择目录', app.state?.settings.paths.projectsDir || '');
       if (!res.ok || !res.data) return;
-      patchCardCfg((cfg) => {
+      patchCardCfgFor(targetBoardId, targetCardId, (cfg) => {
         cfg[key] = res.data;
       });
     });
@@ -561,9 +582,11 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
   root.querySelectorAll<HTMLButtonElement>('[data-porting-pick-cfg-file]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const key = btn.dataset.portingPickCfgFile!;
+      const targetBoardId = app.portingActiveBoardId;
+      const targetCardId = app.portingSelectedCardId;
       const res = await Backend.pickPortingInputFile('external');
       if (!res.ok || !res.data) return;
-      patchCardCfg((cfg) => {
+      patchCardCfgFor(targetBoardId, targetCardId, (cfg) => {
         cfg[key] = res.data;
       });
     });
@@ -628,9 +651,11 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
   root.querySelectorAll<HTMLButtonElement>('[data-porting-patch-pick]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const idx = Number(btn.dataset.portingPatchPick);
+      const targetBoardId = app.portingActiveBoardId;
+      const targetCardId = app.portingSelectedCardId;
       const picked = await Backend.pickPortingInputFile('external');
       if (!picked.ok || !picked.data) return;
-      patchCardCfg((cfg) => {
+      patchCardCfgFor(targetBoardId, targetCardId, (cfg) => {
         const rules = [...((Array.isArray(cfg.rules) ? cfg.rules : []) as PortingFilePatchRule[])];
         if (rules[idx]) rules[idx] = { ...rules[idx], sourcePath: picked.data };
         cfg.rules = rules;
@@ -658,6 +683,8 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
     const active = app.getActivePortingBoard();
     const card = active?.cards.find((c) => c.id === app.portingSelectedCardId);
     if (!active || !card) return;
+    const targetBoardId = active.id;
+    const targetCardId = card.id;
     const resolved = resolveBoardInputPaths(active);
     const rootDir = String(card.config.rootDir || resolved.baseUnpacked || resolved.donorUnpacked || '');
     if (!rootDir) {
@@ -665,11 +692,14 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
       return;
     }
     const res = await Backend.scanPortingFstab(rootDir);
+    if (app.portingActiveBoardId !== targetBoardId || app.portingSelectedCardId !== targetCardId) {
+      return;
+    }
     if (!res.ok || !res.data) {
       if (res.error) app.showError(res.error);
       return;
     }
-    patchCardCfg((cfg, target) => {
+    patchCardCfgFor(targetBoardId, targetCardId, (cfg, target) => {
       cfg.rootDir = rootDir;
       cfg.scannedFiles = res.data;
       if (!cfg.relPath && res.data[0]) cfg.relPath = res.data[0].relPath;
@@ -680,14 +710,20 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
   // Scan VINTF
   root.querySelector('[data-porting-scan-vintf]')?.addEventListener('click', async () => {
     const active = app.getActivePortingBoard();
-    if (!active) return;
+    const card = active?.cards.find((c) => c.id === app.portingSelectedCardId);
+    if (!active || !card) return;
+    const targetBoardId = active.id;
+    const targetCardId = card.id;
     const resolved = resolveBoardInputPaths(active);
     const res = await Backend.scanPortingVintf(resolved.donorUnpacked, resolved.baseUnpacked);
+    if (app.portingActiveBoardId !== targetBoardId || app.portingSelectedCardId !== targetCardId) {
+      return;
+    }
     if (!res.ok || !res.data) {
       if (res.error) app.showError(res.error);
       return;
     }
-    patchCardCfg((cfg, target) => {
+    patchCardCfgFor(targetBoardId, targetCardId, (cfg, target) => {
       cfg.report = res.data;
       target.subtitle = `${res.data.items.length} 项 HAL 差异`;
     });
@@ -704,9 +740,11 @@ export function bindModifyOrOutputPanelEvents(app: OmniForgeApp, root: HTMLEleme
 
   // Export image list
   root.querySelector('[data-porting-add-export-img]')?.addEventListener('click', async () => {
+    const targetBoardId = app.portingActiveBoardId;
+    const targetCardId = app.portingSelectedCardId;
     const res = await Backend.pickPortingInputFile('gsi');
     if (!res.ok || !res.data) return;
-    patchCardCfg((cfg, target) => {
+    patchCardCfgFor(targetBoardId, targetCardId, (cfg, target) => {
       const imgs = (Array.isArray(cfg.imagePaths) ? [...cfg.imagePaths] : []) as string[];
       if (!imgs.includes(res.data)) imgs.push(res.data);
       cfg.imagePaths = imgs;

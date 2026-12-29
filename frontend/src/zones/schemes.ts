@@ -418,6 +418,11 @@ export function renderSchemesZone(app: OmniForgeApp): string {
 }
 
 export function bindSchemesEvents(app: OmniForgeApp, root: HTMLElement): void {
+  const confirmDiscardDraft = (actionLabel: string): boolean => {
+    if (!app.isSchemeDraftDirty()) return true;
+    return window.confirm(`当前方案存在未保存的编辑草稿，${actionLabel}将丢弃这些修改，确定继续吗？`);
+  };
+
   // Schemes zone actions (Phase 2 Configurable Scheme System)
   root.querySelector('[data-action="scheme-refresh"]')?.addEventListener('click', () => {
     if (app.isSchemeDraftDirty()) {
@@ -426,13 +431,15 @@ export function bindSchemesEvents(app: OmniForgeApp, root: HTMLElement): void {
     void app.reloadSchemes();
   });
   root.querySelector('[data-action="scheme-import"]')?.addEventListener('click', async () => {
+    if (!confirmDiscardDraft('导入并切换到新方案')) return;
     const res = await Backend.importSchemeDialog();
     if (res.error) return app.showError(res.error);
     if (!res.data) return;
     app.showNotice(`已导入用户方案：${res.data.document.meta.name}`);
-    await app.reloadSchemes(res.data.id);
+    await app.reloadSchemes(res.data.id, true);
   });
   root.querySelector('[data-action="scheme-new"]')?.addEventListener('click', () => {
+    if (!confirmDiscardDraft('新建方案')) return;
     app.selectedSchemeId = '';
     app.schemeEditorMode = 'form';
     app.schemeStepParamDrafts = {};
@@ -455,17 +462,21 @@ export function bindSchemesEvents(app: OmniForgeApp, root: HTMLElement): void {
   });
   root.querySelectorAll<HTMLButtonElement>('[data-scheme-select]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      app.selectSchemeForEditor(btn.dataset.schemeSelect!);
+      const nextId = btn.dataset.schemeSelect!;
+      if (nextId === app.selectedSchemeId) return;
+      if (!confirmDiscardDraft('切换方案')) return;
+      app.selectSchemeForEditor(nextId);
       app.render();
     });
   });
   root.querySelectorAll<HTMLButtonElement>('[data-scheme-clone]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (!confirmDiscardDraft('克隆并切换到新方案')) return;
       const res = await Backend.cloneBuiltinScheme(btn.dataset.schemeClone!, '');
       if (res.error) return app.showError(res.error);
       if (res.data) {
         app.showNotice(`已复制为用户方案：${res.data.document.meta.name}`);
-        await app.reloadSchemes(res.data.id);
+        await app.reloadSchemes(res.data.id, true);
       }
     });
   });

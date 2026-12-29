@@ -1,5 +1,6 @@
 import './style.css';
 import { Backend } from './bridge/backend';
+import { ExclusiveOpGuard, PortingSaveCoordinator } from './portingSync';
 import { ReusableLogViewer } from './components/LogViewer';
 import { PropEditor } from './components/PropEditor';
 import {
@@ -305,10 +306,51 @@ export class OmniForgeApp {
   public portingSelectedCardId = '';
   public portingAddPickerCol: PortingColumnId | null = null;
   public portingConfirmDeleteId = '';
-  public portingDirty = false;
-  public portingSaving = false;
-  public portingSavePromise: Promise<void> | null = null;
-  public portingMutationSeq = 0;
+  public readonly busyOps = new ExclusiveOpGuard();
+  public readonly portingSync: PortingSaveCoordinator = new PortingSaveCoordinator({
+    getBoards: () => this.portingBoards,
+    setBoards: (boards) => {
+      this.portingBoards = boards;
+    },
+    getActiveBoardId: () => this.portingActiveBoardId,
+    saveToBackend: (board) => Backend.savePortingBoard(board),
+    onSaveError: (_board, error, notify) => {
+      if (error) {
+        this.showError(error);
+      } else if (notify) {
+        this.showError({ code: 'OF-SAVE', userMessage: '保存移植看板失败，未保存的改动已保留。' });
+      }
+    },
+    onSaveSuccess: (savedBoard, notify) => {
+      if (notify) {
+        this.showNotice(`已保存移植看板「${savedBoard.name}」。`);
+      } else if (this.activeZone === 'porting') {
+        if (this.isTextEntryElement(document.activeElement) || this.imeComposing) {
+          this.pendingRenderAfterTyping = true;
+        } else {
+          this.render();
+        }
+      }
+    },
+    scheduleAutoSave: () => this.schedulePortingAutoSave(),
+    cancelAutoSaveTimer: () => {
+      if (this.portingAutoSaveTimer !== null) {
+        window.clearTimeout(this.portingAutoSaveTimer);
+        this.portingAutoSaveTimer = null;
+      }
+    },
+  });
+  public get portingDirty(): boolean {
+    return this.portingSync.isActiveDirty();
+  }
+  public get portingSaving(): boolean {
+    return this.portingSync.isSaving;
+  }
+  public markPortingBoardDirty(boardId?: string): void {
+    const id = boardId || this.portingActiveBoardId;
+    if (!id) return;
+    this.portingSync.markDirty(id);
+  }
   public ideRightCollapsed = false;
   public ideConsoleOpen = true;
   public ideConsoleLevel: 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' = 'ALL';
@@ -355,6 +397,8 @@ export class OmniForgeApp {
   public portingShareSummary = '';
   public portingLastExport: PortingRecipeExportResult | null = null;
   public portingImportRawText = '';
+  public portingImportPreviewRawText = '';
+  public portingImportPreviewSeq = 0;
   public portingImportPreview: PortingRecipeDiffPreview | null = null;
   public portingImportTargetCol: PortingColumnId = 'modify';
   public portingCardSearch = '';
@@ -1187,27 +1231,7 @@ export class OmniForgeApp {
         }
       });
       Backend.onPortingUpdated((updatedBoard) => {
-        const idx = this.portingBoards.findIndex((b) => b.id === updatedBoard.id);
-        const isActiveDirty = updatedBoard.id === this.portingActiveBoardId && this.portingDirty;
-        if (isActiveDirty) {
-          // Preserve local unsaved edits; only reflect runner status & lastRun without clobbering config.
-          const local = idx >= 0 ? this.portingBoards[idx] : null;
-          if (local) {
-            local.runState = updatedBoard.runState;
-            for (const remoteCard of updatedBoard.cards) {
-              const lc = local.cards.find((c) => c.id === remoteCard.id);
-              if (lc) {
-                lc.status = remoteCard.status;
-                if (remoteCard.lastRun) lc.lastRun = remoteCard.lastRun;
-                if (remoteCard.snapshotId) lc.snapshotId = remoteCard.snapshotId;
-              }
-            }
-          }
-        } else if (idx >= 0) {
-          this.portingBoards[idx] = updatedBoard;
-        } else {
-          this.portingBoards.unshift(updatedBoard);
-        }
+        this.portingSync.applyPushUpdate(updatedBoard);
         if (this.activeZone === 'porting') {
           if (!this.isTextEntryElement(document.activeElement) && !this.imeComposing) {
             this.render();
@@ -1822,6 +1846,7 @@ export class OmniForgeApp {
   }
 
   public async ensurePortingLoaded(force = false): Promise<void> {
+    const listStartedVer = this.portingSync.beginListFetch();
     try {
       const [catRes, boardsRes] = await Promise.all([
         this.portingCatalog.length && !force ? Promise.resolve(null) : Backend.getPortingCatalog(),
@@ -1831,17 +1856,7 @@ export class OmniForgeApp {
         this.portingCatalog = catRes.data;
       }
       if (boardsRes.ok && boardsRes.data) {
-        const activeId = this.portingActiveBoardId;
-        const localActive =
-          this.portingDirty && activeId ? this.portingBoards.find((b) => b.id === activeId) : undefined;
-        if (localActive && !force) {
-          this.portingBoards = boardsRes.data.map((b) => (b.id === activeId ? localActive : b));
-          if (!this.portingBoards.some((b) => b.id === activeId)) {
-            this.portingBoards.unshift(localActive);
-          }
-        } else {
-          this.portingBoards = boardsRes.data;
-        }
+        this.portingSync.applyListResponse(listStartedVer, boardsRes.data, force);
         if (!this.portingActiveBoardId || !this.portingBoards.some((b) => b.id === this.portingActiveBoardId)) {
           this.portingActiveBoardId = this.portingBoards[0]?.id || '';
         }
@@ -1854,33 +1869,83 @@ export class OmniForgeApp {
     }
   }
 
+  public async ensureActivePortingBoardSaved(actionLabel: string): Promise<boolean> {
+    const active = this.getActivePortingBoard();
+    if (!active) return true;
+    if (!this.portingSync.isBoardBusyOrDirty(active.id)) return true;
+    const ok = await this.saveActivePortingBoard(false, true);
+    if (!ok) {
+      this.showError({
+        code: 'OF-SAVE',
+        userMessage: `保存当前看板「${active.name}」失败，已阻止${actionLabel}以防未保存改动丢失。`,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  public async selectPortingBoard(targetBoardId: string, targetCardId = ''): Promise<boolean> {
+    if (!targetBoardId) return false;
+    if (targetBoardId === this.portingActiveBoardId) {
+      if (targetCardId) {
+        this.portingSelectedCardId = targetCardId;
+        this.render();
+      }
+      return true;
+    }
+    if (!(await this.ensureActivePortingBoardSaved('切换看板'))) {
+      return false;
+    }
+    this.portingActiveBoardId = targetBoardId;
+    this.portingSelectedCardId = targetCardId;
+    this.portingAddPickerCol = null;
+    this.portingConfirmDeleteId = '';
+    this.portingUndoStack = [];
+    this.portingRedoStack = [];
+    this.portingSnapshots = [];
+    this.portingSnapshotBarOpen = false;
+    this.portingELFReport = null;
+    this.portingLastExport = null;
+    this.portingImportPreview = null;
+    this.portingImportPreviewRawText = '';
+    this.portingPropLimit = 100;
+    this.portingFeatureLimit = 100;
+    this.render();
+    return true;
+  }
+
   public async createBlankPortingBoard(): Promise<void> {
     await this.createPortingBoardFromTemplate('blank');
   }
 
   public async createPortingBoardFromTemplate(templateType: PortingType): Promise<void> {
-    if (this.portingDirty || this.portingSavePromise) {
-      await this.saveActivePortingBoard(false);
-    }
-    const res = await Backend.createPortingBoardFromTemplate(templateType, '');
-    if (!res.ok || !res.data) {
-      if (res.error) this.showError(res.error);
-      return;
-    }
-    this.portingBoards = [res.data, ...this.portingBoards.filter((b) => b.id !== res.data.id)];
-    this.portingActiveBoardId = res.data.id;
-    this.portingSelectedCardId = '';
-    this.portingAddPickerCol = null;
-    this.portingTemplatePickerOpen = false;
-    this.portingConfirmDeleteId = '';
-    this.portingUndoStack = [];
-    this.portingRedoStack = [];
-    this.portingDirty = false;
-    this.portingLastExport = null;
-    this.portingImportPreview = null;
-    this.portingPropLimit = 100;
-    this.portingFeatureLimit = 100;
-    this.render();
+    await this.busyOps.run('porting:create-board', async () => {
+      if (!(await this.ensureActivePortingBoardSaved('新建看板'))) {
+        return;
+      }
+      this.render();
+      const res = await Backend.createPortingBoardFromTemplate(templateType, '');
+      if (!res.ok || !res.data) {
+        if (res.error) this.showError(res.error);
+        this.render();
+        return;
+      }
+      this.portingBoards = [res.data, ...this.portingBoards.filter((b) => b.id !== res.data.id)];
+      this.portingSync.markSynced(res.data.id);
+      this.portingActiveBoardId = res.data.id;
+      this.portingSelectedCardId = '';
+      this.portingAddPickerCol = null;
+      this.portingTemplatePickerOpen = false;
+      this.portingConfirmDeleteId = '';
+      this.portingUndoStack = [];
+      this.portingRedoStack = [];
+      this.portingLastExport = null;
+      this.portingImportPreview = null;
+      this.portingImportPreviewRawText = '';
+      this.portingPropLimit = 100;
+      this.portingFeatureLimit = 100;
+      this.render();
+    });
   }
 
   public mutateActivePortingBoard(mutator: (board: PortingBoard) => void, recordUndo = true): void {
@@ -1892,8 +1957,7 @@ export class OmniForgeApp {
       this.portingRedoStack = [];
     }
     mutator(active);
-    this.portingMutationSeq++;
-    this.portingDirty = true;
+    this.markPortingBoardDirty(active.id);
     this.portingConfirmDeleteId = '';
     this.render();
     this.schedulePortingAutoSave();
@@ -1981,8 +2045,7 @@ export class OmniForgeApp {
     if (this.portingSelectedCardId && !prev.cards.some((c) => c.id === this.portingSelectedCardId)) {
       this.portingSelectedCardId = '';
     }
-    this.portingMutationSeq++;
-    this.portingDirty = true;
+    this.markPortingBoardDirty(active.id);
     this.render();
     this.schedulePortingAutoSave();
   }
@@ -1995,8 +2058,7 @@ export class OmniForgeApp {
     const next = JSON.parse(nextRaw) as PortingBoard;
     const idx = this.portingBoards.findIndex((b) => b.id === active.id);
     if (idx >= 0) this.portingBoards[idx] = next;
-    this.portingMutationSeq++;
-    this.portingDirty = true;
+    this.markPortingBoardDirty(active.id);
     this.render();
     this.schedulePortingAutoSave();
   }
@@ -2011,72 +2073,24 @@ export class OmniForgeApp {
     }, 450);
   }
 
-  public async saveActivePortingBoard(notify = false): Promise<void> {
-    if (this.portingSavePromise) {
-      await this.portingSavePromise;
-      if (!this.portingDirty && !notify) return;
-    }
+  public async saveActivePortingBoard(notify = false, waitUntilClean = false): Promise<boolean> {
     const active = this.getActivePortingBoard();
-    if (!active) return;
-    if (this.portingAutoSaveTimer !== null) {
-      window.clearTimeout(this.portingAutoSaveTimer);
-      this.portingAutoSaveTimer = null;
-    }
-    const runSave = async () => {
-      this.portingSaving = true;
-      const targetBoardId = active.id;
-      const seqAtStart = this.portingMutationSeq;
-      try {
-        const current = this.portingBoards.find((b) => b.id === targetBoardId);
-        if (!current) return;
-        const res = await Backend.savePortingBoard(current);
-        if (!res.ok || !res.data) {
-          this.portingDirty = true;
-          if (notify && res.error) this.showError(res.error);
-          return;
-        }
-        if (targetBoardId === this.portingActiveBoardId) {
-          if (this.portingMutationSeq === seqAtStart) {
-            const idx = this.portingBoards.findIndex((b) => b.id === res.data.id);
-            if (idx >= 0) this.portingBoards[idx] = res.data;
-            this.portingDirty = false;
-          } else {
-            this.schedulePortingAutoSave();
-          }
-        } else {
-          const idx = this.portingBoards.findIndex((b) => b.id === res.data.id);
-          if (idx >= 0) this.portingBoards[idx] = res.data;
-        }
-        if (notify) {
-          this.showNotice(`已保存移植看板「${res.data.name}」。`);
-        } else if (this.activeZone === 'porting') {
-          if (this.isTextEntryElement(document.activeElement) || this.imeComposing) {
-            this.pendingRenderAfterTyping = true;
-          } else {
-            this.render();
-          }
-        }
-      } finally {
-        this.portingSaving = false;
-      }
-    };
-    const p = runSave();
-    this.portingSavePromise = p;
-    try {
-      await p;
-    } finally {
-      if (this.portingSavePromise === p) this.portingSavePromise = null;
-    }
+    if (!active) return true;
+    return this.portingSync.saveBoard(active.id, notify, waitUntilClean);
   }
 
   public async deleteActivePortingBoard(): Promise<void> {
     const active = this.getActivePortingBoard();
     if (!active) return;
+    if (!(await this.ensureActivePortingBoardSaved('删除看板'))) {
+      return;
+    }
     const res = await Backend.deletePortingBoard(active.id);
     if (!res.ok) {
       if (res.error) this.showError(res.error);
       return;
     }
+    this.portingSync.clearBoard(active.id);
     this.portingBoards = this.portingBoards.filter((b) => b.id !== active.id);
     this.portingActiveBoardId = this.portingBoards[0]?.id || '';
     this.portingSelectedCardId = '';
@@ -2084,7 +2098,6 @@ export class OmniForgeApp {
     this.portingConfirmDeleteId = '';
     this.portingUndoStack = [];
     this.portingRedoStack = [];
-    this.portingDirty = false;
     this.showNotice(`已删除移植看板「${active.name}」。`);
   }
 
@@ -2557,16 +2570,23 @@ export class OmniForgeApp {
         const sep = rest.indexOf(':');
         const boardId = sep >= 0 ? rest.slice(0, sep) : rest;
         const cardId = sep >= 0 ? rest.slice(sep + 1) : '';
-        this.portingActiveBoardId = boardId || this.portingActiveBoardId;
-        this.portingSelectedCardId = cardId || '';
-        this.ideRightCollapsed = false;
-        try {
-          window.localStorage.setItem('of_ide_right_collapsed', '0');
-        } catch {
-          // ignore
-        }
-        if (this.activeZone !== 'porting') this.switchZone('porting');
-        else this.render();
+        const targetBoardId = boardId || this.portingActiveBoardId;
+        void (async () => {
+          if (targetBoardId && targetBoardId !== this.portingActiveBoardId) {
+            const switched = await this.selectPortingBoard(targetBoardId, cardId);
+            if (!switched) return;
+          } else {
+            this.portingSelectedCardId = cardId || '';
+          }
+          this.ideRightCollapsed = false;
+          try {
+            window.localStorage.setItem('of_ide_right_collapsed', '0');
+          } catch {
+            // ignore
+          }
+          if (this.activeZone !== 'porting') this.switchZone('porting');
+          else this.render();
+        })();
         return;
       }
     }
@@ -4767,15 +4787,32 @@ export class OmniForgeApp {
 
   public isSchemeDraftDirty(): boolean {
     if (!this.selectedSchemeId) {
-      return this.schemeDraftDoc !== null || this.schemeDraftYaml.trim() !== '';
+      return (
+        this.schemeDraftDoc !== null ||
+        this.schemeDraftYaml.trim() !== '' ||
+        Object.keys(this.schemeStepParamDrafts).length > 0
+      );
     }
     const found = this.schemes.find((item) => item.id === this.selectedSchemeId);
     if (!found) {
-      return this.schemeDraftDoc !== null || this.schemeDraftYaml.trim() !== '';
+      return (
+        this.schemeDraftDoc !== null ||
+        this.schemeDraftYaml.trim() !== '' ||
+        Object.keys(this.schemeStepParamDrafts).length > 0
+      );
     }
     if (this.schemeDraftYaml !== found.rawYaml) return true;
     if (this.schemeDraftDoc && JSON.stringify(this.schemeDraftDoc) !== JSON.stringify(found.document)) {
       return true;
+    }
+    for (const [idxStr, rawText] of Object.entries(this.schemeStepParamDrafts)) {
+      const idx = Number(idxStr);
+      const savedStep = found.document.pipeline?.[idx];
+      const savedJson =
+        savedStep?.params && Object.keys(savedStep.params).length ? JSON.stringify(savedStep.params) : '';
+      if (rawText.trim() !== savedJson.trim()) {
+        return true;
+      }
     }
     return false;
   }
@@ -6349,13 +6386,13 @@ export class OmniForgeApp {
         this.dataCleanupSummary = null;
         this.startupNotice = null;
         this.portingBoards = [];
+        this.portingSync.resetAll();
         this.portingActiveBoardId = '';
         this.portingSelectedCardId = '';
         this.portingAddPickerCol = null;
         this.portingConfirmDeleteId = '';
         this.portingUndoStack = [];
         this.portingRedoStack = [];
-        this.portingDirty = false;
         this.state = res.data;
         this.nameTemplateDraft = res.data.settings.paths.outputNameTemplate;
         this.demoSchemeEnabled = false;

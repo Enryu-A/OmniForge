@@ -188,8 +188,7 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
       if (field === 'author') b.author = val;
       const c = b.cards.find((x) => x.id === id);
       if (c) c.config = { ...c.config, [field]: val };
-      app.portingMutationSeq++;
-      app.portingDirty = true;
+      app.markPortingBoardDirty(b.id);
       app.schedulePortingAutoSave();
     };
     input.addEventListener('input', sync);
@@ -200,7 +199,7 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
     const active = app.getActivePortingBoard();
     const id = app.portingSelectedCardId;
     if (!active || !id) return;
-    await app.saveActivePortingBoard(false);
+    if (!(await app.ensureActivePortingBoardSaved('生成发布前自动核查'))) return;
     const res = await Backend.buildBoardAutoReleaseAudit(active.id);
     if (res.error) return app.showError(res.error);
     if (res.data) {
@@ -264,10 +263,9 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
       if (!field || !id) return;
       const b = app.getActivePortingBoard();
       const c = b?.cards.find((x) => x.id === id);
-      if (!c) return;
+      if (!b || !c) return;
       c.config = { ...c.config, [field]: ta.value };
-      app.portingMutationSeq++;
-      app.portingDirty = true;
+      app.markPortingBoardDirty(b.id);
       app.schedulePortingAutoSave();
     };
     ta.addEventListener('input', sync);
@@ -275,7 +273,7 @@ export function bindReleaseNotesPanelEvents(app: OmniForgeApp, root: HTMLElement
   });
 
   root.querySelector('[data-porting-rn-generate]')?.addEventListener('click', async () => {
-    await app.saveActivePortingBoard(false);
+    if (!(await app.ensureActivePortingBoardSaved('生成发布说明'))) return;
     const active = app.getActivePortingBoard();
     const id = app.portingSelectedCardId;
     if (!active || !id) return;
@@ -667,7 +665,7 @@ export function bindPortingShareModalEvents(app: OmniForgeApp, root: HTMLElement
   });
 
   root.querySelector('[data-porting-share-generate]')?.addEventListener('click', async () => {
-    await app.saveActivePortingBoard(false);
+    if (!(await app.ensureActivePortingBoardSaved('生成配方分享码'))) return;
     const cur = app.getActivePortingBoard();
     if (!cur) return;
     const res = await Backend.exportPortingRecipe(
@@ -690,7 +688,7 @@ export function bindPortingShareModalEvents(app: OmniForgeApp, root: HTMLElement
   });
 
   root.querySelector('[data-porting-share-export-file]')?.addEventListener('click', async () => {
-    await app.saveActivePortingBoard(false);
+    if (!(await app.ensureActivePortingBoardSaved('导出配方文件'))) return;
     const cur = app.getActivePortingBoard();
     if (!cur) return;
     const res = await Backend.exportPortingRecipeFileDialog(
@@ -734,17 +732,28 @@ export function bindPortingShareModalEvents(app: OmniForgeApp, root: HTMLElement
 
   // Import tab handlers
   root.querySelector<HTMLTextAreaElement>('[data-porting-import-text]')?.addEventListener('input', (ev) => {
-    app.portingImportRawText = (ev.currentTarget as HTMLTextAreaElement).value;
+    const val = (ev.currentTarget as HTMLTextAreaElement).value;
+    app.portingImportRawText = val;
+    if (app.portingImportPreview && val !== app.portingImportPreviewRawText) {
+      app.portingImportPreview = null;
+      app.portingImportPreviewRawText = '';
+    }
   });
 
   const runPreview = async (rawText: string) => {
     const cur = app.getActivePortingBoard();
-    const res = await Backend.previewPortingRecipeImport(cur?.id || '', rawText);
+    const reqSeq = ++app.portingImportPreviewSeq;
+    const requestedRaw = rawText;
+    const res = await Backend.previewPortingRecipeImport(cur?.id || '', requestedRaw);
+    if (reqSeq !== app.portingImportPreviewSeq || app.portingImportRawText !== requestedRaw) {
+      return;
+    }
     if (!res.ok || !res.data) {
       if (res.error) app.showError(res.error);
       return;
     }
     app.portingImportPreview = res.data;
+    app.portingImportPreviewRawText = requestedRaw;
     app.render();
   };
 
@@ -787,67 +796,73 @@ export function bindPortingShareModalEvents(app: OmniForgeApp, root: HTMLElement
     app.portingImportTargetCol = (ev.currentTarget as HTMLSelectElement).value as PortingColumnId;
   });
 
-  let recipeConfirmBusy = false;
   root.querySelector('[data-porting-recipe-confirm-board]')?.addEventListener('click', async (ev) => {
-    if (recipeConfirmBusy) return;
     const btn = ev.currentTarget as HTMLButtonElement;
-    const raw = app.portingImportRawText;
-    recipeConfirmBusy = true;
-    btn.disabled = true;
-    try {
-      if (app.portingDirty || app.portingSavePromise) {
-        await app.saveActivePortingBoard(false);
-      }
-      const res = await Backend.importPortingRecipeAsBoard(raw);
-      if (!res.ok || !res.data) {
-        if (res.error) app.showError(res.error);
+    await app.busyOps.run('porting:recipe-confirm', async () => {
+      if (app.portingImportPreview && app.portingImportPreviewRawText !== app.portingImportRawText) {
+        app.showError({ code: 'OF-STALE', userMessage: '配方文本在预览后已修改，请先重新预览再确认导入。' });
         return;
       }
-      app.portingBoards = [res.data, ...app.portingBoards.filter((b) => b.id !== res.data.id)];
-      app.portingActiveBoardId = res.data.id;
-      app.portingSelectedCardId = '';
-      app.portingUndoStack = [];
-      app.portingRedoStack = [];
-      app.portingDirty = false;
-      app.portingShareModalOpen = false;
-      app.portingImportPreview = null;
-      app.showNotice(`已导入配方为新看板「${res.data.name}」（Fork 副本）。请先重新选择输入卡片的本地固件路径。`);
-      app.render();
-    } finally {
-      recipeConfirmBusy = false;
-      btn.disabled = false;
-    }
+      const raw = app.portingImportPreview ? app.portingImportPreviewRawText : app.portingImportRawText;
+      btn.disabled = true;
+      try {
+        if (!(await app.ensureActivePortingBoardSaved('导入配方为新看板'))) {
+          return;
+        }
+        const res = await Backend.importPortingRecipeAsBoard(raw);
+        if (!res.ok || !res.data) {
+          if (res.error) app.showError(res.error);
+          return;
+        }
+        app.portingBoards = [res.data, ...app.portingBoards.filter((b) => b.id !== res.data.id)];
+        app.portingSync.markSynced(res.data.id);
+        app.portingActiveBoardId = res.data.id;
+        app.portingSelectedCardId = '';
+        app.portingUndoStack = [];
+        app.portingRedoStack = [];
+        app.portingShareModalOpen = false;
+        app.portingImportPreview = null;
+        app.portingImportPreviewRawText = '';
+        app.showNotice(`已导入配方为新看板「${res.data.name}」（Fork 副本）。请先重新选择输入卡片的本地固件路径。`);
+        app.render();
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 
   root.querySelector('[data-porting-recipe-confirm-card]')?.addEventListener('click', async (ev) => {
-    if (recipeConfirmBusy) return;
-    const cur = app.getActivePortingBoard();
-    if (!cur) return;
     const btn = ev.currentTarget as HTMLButtonElement;
-    const raw = app.portingImportRawText;
-    const col = app.portingImportTargetCol;
-    recipeConfirmBusy = true;
-    btn.disabled = true;
-    try {
-      if (app.portingDirty || app.portingSavePromise) {
-        await app.saveActivePortingBoard(false);
-      }
-      const res = await Backend.importPortingSingleCard(cur.id, raw, col);
-      if (!res.ok || !res.data) {
-        if (res.error) app.showError(res.error);
+    await app.busyOps.run('porting:recipe-confirm', async () => {
+      const cur = app.getActivePortingBoard();
+      if (!cur) return;
+      if (app.portingImportPreview && app.portingImportPreviewRawText !== app.portingImportRawText) {
+        app.showError({ code: 'OF-STALE', userMessage: '配方文本在预览后已修改，请先重新预览再确认导入。' });
         return;
       }
-      const idx = app.portingBoards.findIndex((b) => b.id === res.data.id);
-      if (idx >= 0) app.portingBoards[idx] = res.data;
-      app.portingMutationSeq++;
-      app.portingDirty = false;
-      app.portingShareModalOpen = false;
-      app.portingImportPreview = null;
-      app.showNotice('已将单卡配方插入当前看板。');
-      app.render();
-    } finally {
-      recipeConfirmBusy = false;
-      btn.disabled = false;
-    }
+      const targetBoardId = cur.id;
+      const raw = app.portingImportPreview ? app.portingImportPreviewRawText : app.portingImportRawText;
+      const col = app.portingImportTargetCol;
+      btn.disabled = true;
+      try {
+        if (!(await app.ensureActivePortingBoardSaved('导入单卡配方'))) {
+          return;
+        }
+        const seqBefore = app.portingSync.getBoardSeq(targetBoardId);
+        const res = await Backend.importPortingSingleCard(targetBoardId, raw, col);
+        if (!res.ok || !res.data) {
+          if (res.error) app.showError(res.error);
+          return;
+        }
+        app.portingSync.mergeImportedSingleCard(targetBoardId, res.data, seqBefore);
+        app.portingShareModalOpen = false;
+        app.portingImportPreview = null;
+        app.portingImportPreviewRawText = '';
+        app.showNotice('已将单卡配方合并插入当前看板。');
+        app.render();
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 }

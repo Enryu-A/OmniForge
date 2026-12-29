@@ -708,7 +708,7 @@ export function renderPayloadCard(app: OmniForgeApp, tasks: TaskSnapshot[], outp
     ${
       insp
         ? `
-      <div class="md3-card-filled" style="margin-top:8px; padding:10px 12px;">
+      <div class="md3-card-filled" data-role="payload-remote-result" style="margin-top:8px; padding:10px 12px;">
         <div style="display:flex; flex-wrap:wrap; gap:10px; font-size:12.5px; margin-bottom:6px;">
           <span><strong>CrAU v${insp.formatVersion}</strong>（块 ${insp.blockSize} B）</span>
           <span>远端体积：<strong>${formatBytes(insp.fileSize)}</strong></span>
@@ -1366,6 +1366,18 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
     if (nextUrl.trim() !== app.payloadRemoteUrl.trim()) {
       app.payloadRemoteInspect = null;
       app.payloadRemoteSelectedParts.clear();
+      // Immediately remove stale remote partition list DOM & disable extract buttons without stealing input focus.
+      root.querySelector('[data-role="payload-remote-result"]')?.remove();
+      const exBtn = root.querySelector<HTMLButtonElement>('[data-action="payload-remote-extract"]');
+      if (exBtn) {
+        exBtn.disabled = true;
+        exBtn.textContent = '仅提取 .img (0)';
+      }
+      const exUnpackBtn = root.querySelector<HTMLButtonElement>('[data-action="payload-remote-extract-unpack"]');
+      if (exUnpackBtn) {
+        exUnpackBtn.disabled = true;
+        exUnpackBtn.textContent = '提取并直接解包所选分区 (0)';
+      }
     }
     app.payloadRemoteUrl = nextUrl;
     const probeBtn = root.querySelector<HTMLButtonElement>('[data-action="payload-remote-probe"]');
@@ -1562,104 +1574,112 @@ export function bindProjectsWorkbenchEvents(app: OmniForgeApp, root: HTMLElement
       app.render();
     }
   });
-  let compareToPortingBusy = false;
   root.querySelector('[data-action="compare-to-porting"]')?.addEventListener('click', async (ev) => {
-    if (compareToPortingBusy) return;
-    const paths = Array.from(app.compareSelectedPaths);
-    if (!paths.length) return;
     const btn = ev.currentTarget as HTMLButtonElement;
-    compareToPortingBusy = true;
-    btn.disabled = true;
-    try {
-      const res = await Backend.buildComparePortingRules(
-        app.compareMode,
-        app.comparePaths[0],
-        app.comparePaths[1],
-        paths,
-      );
-      if (res.error) return app.showError(res.error);
-      if (!res.data) return;
-      if (!res.data.fileRules.length && !res.data.propRules.length) {
-        app.showNotice('所选条目中未生成可导入移植看板的文件补丁或 Prop 规则（分区镜像已跳过）。');
-        return;
-      }
-      await app.ensurePortingLoaded();
-      const board = app.portingBoards.find((b) => b.id === app.portingActiveBoardId) ?? app.portingBoards[0];
-      if (!board) {
-        app.showNotice(`${res.data.summary}（请先在移植看板新建一个看板以导入）`);
+    await app.busyOps.run('compare:to-porting', async () => {
+      const paths = Array.from(app.compareSelectedPaths);
+      if (!paths.length) return;
+      btn.disabled = true;
+      try {
+        const res = await Backend.buildComparePortingRules(
+          app.compareMode,
+          app.comparePaths[0],
+          app.comparePaths[1],
+          paths,
+        );
+        if (res.error) return app.showError(res.error);
+        if (!res.data) return;
+        if (!res.data.fileRules.length && !res.data.propRules.length) {
+          app.showNotice('所选条目中未生成可导入移植看板的文件补丁或 Prop 规则（分区镜像已跳过）。');
+          return;
+        }
+        await app.ensurePortingLoaded();
+        const board = app.portingBoards.find((b) => b.id === app.portingActiveBoardId) ?? app.portingBoards[0];
+        if (!board) {
+          app.showNotice(`${res.data.summary}（请先在移植看板新建一个看板以导入）`);
+          app.switchZone('porting');
+          return;
+        }
+        if (board.id !== app.portingActiveBoardId) {
+          if (!(await app.ensureActivePortingBoardSaved('注入对比规则'))) return;
+          app.portingActiveBoardId = board.id;
+        }
+        let focusCardId = '';
+        app.mutateActivePortingBoard((b) => {
+          if (res.data!.fileRules.length > 0) {
+            let patchCard = b.cards.find((c) => c.type === 'modify_file_patch');
+            if (!patchCard) {
+              patchCard = {
+                id: `card-${Date.now().toString(36)}-fp`,
+                type: 'modify_file_patch',
+                column: 'modify',
+                title: '文件补丁（来自对比）',
+                status: 'configured',
+                enabled: true,
+                config: { rules: [] },
+              };
+              b.cards.push(patchCard);
+            }
+            const existing = Array.isArray(patchCard.config.rules) ? (patchCard.config.rules as unknown[]) : [];
+            patchCard.config = { ...patchCard.config, rules: [...existing, ...res.data!.fileRules] };
+            patchCard.status = 'configured';
+            focusCardId = patchCard.id;
+          }
+          if (res.data!.propRules.length > 0) {
+            let propCard = b.cards.find((c) => c.type === 'decision_props');
+            if (!propCard) {
+              propCard = {
+                id: `card-${Date.now().toString(36)}-pr`,
+                type: 'decision_props',
+                column: 'decision',
+                title: 'Prop 合并（来自对比）',
+                status: 'configured',
+                enabled: true,
+                config: { items: [] },
+              };
+              b.cards.push(propCard);
+            }
+            const existingItems = Array.isArray(propCard.config.items)
+              ? (propCard.config.items as Array<Record<string, unknown>>)
+              : [];
+            const mapped = res.data!.propRules.map((pr) => ({
+              group: pr.sourceFile || 'compare',
+              key: pr.key,
+              donorValue: pr.value,
+              baseValue: '',
+              kind: pr.status === 'removed' ? 'base_only' : 'conflict',
+              suggestedChoice: 'donor',
+              choice: pr.status === 'removed' ? 'delete' : 'custom',
+              customValue: pr.value,
+            }));
+            propCard.config = { ...propCard.config, items: [...existingItems, ...mapped] };
+            propCard.status = 'configured';
+            if (!focusCardId) focusCardId = propCard.id;
+          }
+        });
+        if (focusCardId) {
+          app.portingSelectedCardId = focusCardId;
+          app.ideRightCollapsed = false;
+          try {
+            window.localStorage.setItem('of_ide_right_collapsed', '0');
+          } catch {
+            // ignore
+          }
+        }
+        const saved = await app.saveActivePortingBoard(false, true);
+        if (!saved) {
+          app.showError({
+            code: 'OF-SAVE',
+            userMessage: `对比规则已加入内存但保存移植看板「${board.name}」失败，请在看板内重试保存。`,
+          });
+          return;
+        }
+        app.showNotice(`${res.data.summary}，已注入并保存至移植看板「${board.name}」`);
         app.switchZone('porting');
-        return;
+      } finally {
+        btn.disabled = false;
       }
-      app.portingActiveBoardId = board.id;
-      let focusCardId = '';
-      app.mutateActivePortingBoard((b) => {
-        if (res.data!.fileRules.length > 0) {
-          let patchCard = b.cards.find((c) => c.type === 'modify_file_patch');
-          if (!patchCard) {
-            patchCard = {
-              id: `card-${Date.now().toString(36)}-fp`,
-              type: 'modify_file_patch',
-              column: 'modify',
-              title: '文件补丁（来自对比）',
-              status: 'configured',
-              enabled: true,
-              config: { rules: [] },
-            };
-            b.cards.push(patchCard);
-          }
-          const existing = Array.isArray(patchCard.config.rules) ? (patchCard.config.rules as unknown[]) : [];
-          patchCard.config = { ...patchCard.config, rules: [...existing, ...res.data!.fileRules] };
-          patchCard.status = 'configured';
-          focusCardId = patchCard.id;
-        }
-        if (res.data!.propRules.length > 0) {
-          let propCard = b.cards.find((c) => c.type === 'decision_props');
-          if (!propCard) {
-            propCard = {
-              id: `card-${Date.now().toString(36)}-pr`,
-              type: 'decision_props',
-              column: 'decision',
-              title: 'Prop 合并（来自对比）',
-              status: 'configured',
-              enabled: true,
-              config: { items: [] },
-            };
-            b.cards.push(propCard);
-          }
-          const existingItems = Array.isArray(propCard.config.items)
-            ? (propCard.config.items as Array<Record<string, unknown>>)
-            : [];
-          const mapped = res.data!.propRules.map((pr) => ({
-            group: pr.sourceFile || 'compare',
-            key: pr.key,
-            donorValue: pr.value,
-            baseValue: '',
-            kind: pr.status === 'removed' ? 'base_only' : 'conflict',
-            suggestedChoice: 'donor',
-            choice: pr.status === 'removed' ? 'delete' : 'custom',
-            customValue: pr.value,
-          }));
-          propCard.config = { ...propCard.config, items: [...existingItems, ...mapped] };
-          propCard.status = 'configured';
-          if (!focusCardId) focusCardId = propCard.id;
-        }
-      });
-      if (focusCardId) {
-        app.portingSelectedCardId = focusCardId;
-        app.ideRightCollapsed = false;
-        try {
-          window.localStorage.setItem('of_ide_right_collapsed', '0');
-        } catch {
-          // ignore
-        }
-      }
-      await app.saveActivePortingBoard(false);
-      app.showNotice(`${res.data.summary}，已注入移植看板「${board.name}」`);
-      app.switchZone('porting');
-    } finally {
-      compareToPortingBusy = false;
-      btn.disabled = false;
-    }
+    });
   });
   root.querySelectorAll<HTMLInputElement>('[data-payload-part]').forEach((cb) => {
     cb.addEventListener('change', () => {

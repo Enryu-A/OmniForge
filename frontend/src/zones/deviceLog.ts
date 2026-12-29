@@ -927,6 +927,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
         if (app.devSelectedSerial !== sel.value) {
           app.devSelectedSerial = sel.value;
           app.devInfo = null;
+          app.devForceADBDiag = null;
           app.adbPkgAuditReport = null;
           app.adbPkgSelectedPaths.clear();
         }
@@ -954,6 +955,7 @@ export function bindDeviceLogEvents(app: OmniForgeApp, root: HTMLElement): void 
     const activeDev = app.devDevices.find((d) => d.serial === app.devSelectedSerial);
     if (!activeDev || activeDev.state !== 'device' || app.devSelectedSerial !== prevSerial) {
       app.devInfo = null;
+      app.devForceADBDiag = null;
       app.adbPkgAuditReport = null;
       app.adbPkgSelectedPaths.clear();
     }

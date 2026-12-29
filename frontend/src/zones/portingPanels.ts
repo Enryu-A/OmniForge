@@ -885,10 +885,9 @@ export function bindPortingPanelEvents(app: OmniForgeApp, root: HTMLElement): vo
     const val = (ev.currentTarget as HTMLInputElement).value;
     const b = app.getActivePortingBoard();
     const card = b?.cards.find((c) => c.id === app.portingSelectedCardId);
-    if (card) {
+    if (card && b) {
       card.config = { ...card.config, unifiedCodename: val };
-      app.portingMutationSeq++;
-      app.portingDirty = true;
+      app.markPortingBoardDirty(b.id);
       app.schedulePortingAutoSave();
     }
   });

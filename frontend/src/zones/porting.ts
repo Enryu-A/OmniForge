@@ -761,21 +761,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.portingSelectBoard;
       if (!id || id === app.portingActiveBoardId) return;
-      if (app.portingDirty || app.portingSavePromise) {
-        await app.saveActivePortingBoard(false);
-      }
-      app.portingActiveBoardId = id;
-      app.portingSelectedCardId = '';
-      app.portingAddPickerCol = null;
-      app.portingConfirmDeleteId = '';
-      app.portingUndoStack = [];
-      app.portingRedoStack = [];
-      app.portingDirty = false;
-      app.portingLastExport = null;
-      app.portingImportPreview = null;
-      app.portingPropLimit = 100;
-      app.portingFeatureLimit = 100;
-      app.render();
+      await app.selectPortingBoard(id);
     });
   });
 
@@ -829,7 +815,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-share-single-card]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await app.saveActivePortingBoard(false);
+      if (!(await app.ensureActivePortingBoardSaved('导出单卡配方'))) return;
       const active = app.getActivePortingBoard();
       const cardId = btn.dataset.portingShareSingleCard;
       if (!active || !cardId) return;
@@ -928,25 +914,27 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
     app.render();
   });
   root.querySelector('[data-porting-action="clone-board"]')?.addEventListener('click', async () => {
-    const active = app.getActivePortingBoard();
-    if (!active) return;
-    await app.saveActivePortingBoard(false);
-    const res = await Backend.clonePortingBoard(active.id, '');
-    if (res.error) return app.showError(res.error);
-    if (res.data) {
-      app.portingBoards.unshift(res.data);
-      app.portingActiveBoardId = res.data.id;
-      app.portingSelectedCardId = '';
-      app.portingDirty = false;
-      app.portingUndoStack = [];
-      app.portingRedoStack = [];
-      app.portingSnapshots = [];
-      app.portingSnapshotBarOpen = false;
-      app.portingELFReport = null;
-      app.portingLastExport = null;
-      app.showNotice(`已克隆看板（保留本地路径配置）：「${res.data.name}」`);
-      app.render();
-    }
+    await app.busyOps.run('porting:clone-board', async () => {
+      const active = app.getActivePortingBoard();
+      if (!active) return;
+      if (!(await app.ensureActivePortingBoardSaved('克隆看板'))) return;
+      const res = await Backend.clonePortingBoard(active.id, '');
+      if (res.error) return app.showError(res.error);
+      if (res.data) {
+        app.portingBoards.unshift(res.data);
+        app.portingSync.markSynced(res.data.id);
+        app.portingActiveBoardId = res.data.id;
+        app.portingSelectedCardId = '';
+        app.portingUndoStack = [];
+        app.portingRedoStack = [];
+        app.portingSnapshots = [];
+        app.portingSnapshotBarOpen = false;
+        app.portingELFReport = null;
+        app.portingLastExport = null;
+        app.showNotice(`已克隆看板（保留本地路径配置）：「${res.data.name}」`);
+        app.render();
+      }
+    });
   });
   root.querySelectorAll<HTMLButtonElement>('[data-porting-duplicate-card]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -990,21 +978,11 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
   root.querySelector<HTMLSelectElement>('[data-porting-board-dropdown]')?.addEventListener('change', async (ev) => {
     const id = (ev.currentTarget as HTMLSelectElement).value;
     if (!id || id === app.portingActiveBoardId) return;
-    if (app.portingDirty) {
-      await app.saveActivePortingBoard(false);
+    const switched = await app.selectPortingBoard(id);
+    if (!switched) {
+      // Restore dropdown selection to the active board when save fails.
+      app.render();
     }
-    app.portingActiveBoardId = id;
-    app.portingSelectedCardId = '';
-    app.portingAddPickerCol = null;
-    app.portingConfirmDeleteId = '';
-    app.portingDirty = false;
-    app.portingUndoStack = [];
-    app.portingRedoStack = [];
-    app.portingSnapshots = [];
-    app.portingSnapshotBarOpen = false;
-    app.portingELFReport = null;
-    app.portingLastExport = null;
-    app.render();
   });
 
   root.querySelector('[data-porting-combo-save]')?.addEventListener('click', () => {
@@ -1104,7 +1082,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll('[data-porting-action="validate-board"]').forEach((el) => {
     el.addEventListener('click', async () => {
-      await app.saveActivePortingBoard(false);
+      if (!(await app.ensureActivePortingBoardSaved('检查配置完整性'))) return;
       const active = app.getActivePortingBoard();
       if (!active) return;
       const res = await Backend.validatePortingBoard(active.id);
@@ -1129,7 +1107,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll('[data-porting-action="run-all"]').forEach((el) => {
     el.addEventListener('click', async () => {
-      await app.saveActivePortingBoard(false);
+      if (!(await app.ensureActivePortingBoardSaved('执行移植看板'))) return;
       const active = app.getActivePortingBoard();
       if (!active) return;
       const res = await Backend.runPortingBoard(active.id, '');
@@ -1140,7 +1118,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
   root.querySelectorAll<HTMLButtonElement>('[data-porting-run-card]').forEach((btn) => {
     btn.addEventListener('click', async (ev) => {
       ev.stopPropagation();
-      await app.saveActivePortingBoard(false);
+      if (!(await app.ensureActivePortingBoardSaved('执行单卡'))) return;
       const active = app.getActivePortingBoard();
       const cardId = btn.dataset.portingRunCard;
       if (!active || !cardId) return;
@@ -1151,7 +1129,7 @@ export function bindPortingEvents(app: OmniForgeApp, root: HTMLElement): void {
 
   root.querySelectorAll<HTMLButtonElement>('[data-porting-resume-from]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await app.saveActivePortingBoard(false);
+      if (!(await app.ensureActivePortingBoardSaved('从指定卡片继续执行'))) return;
       const active = app.getActivePortingBoard();
       const startId = btn.dataset.portingResumeFrom;
       if (!active || !startId) return;
