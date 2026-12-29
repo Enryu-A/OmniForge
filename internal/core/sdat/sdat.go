@@ -1058,22 +1058,52 @@ func ConvertImgToSdat(ctx context.Context, req ImgToSdatRequest, progress func(p
 			return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "无法暂存既有 .new.dat 以保护事务提交。", newDatPath, rErr)
 		}
 	}
-	restoreOldDat := func() {
-		if oldDatBak != "" {
-			_ = os.Remove(newDatPath)
-			_ = os.Rename(oldDatBak, newDatPath)
+	restoreOldDat := func() error {
+		if oldDatBak == "" {
+			return nil
 		}
+		if rmErr := os.Remove(newDatPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return fmt.Errorf("remove partial %s: %w", newDatPath, rmErr)
+		}
+		if rnErr := sdatRenameFn(oldDatBak, newDatPath); rnErr != nil {
+			return fmt.Errorf("rename backup %s -> %s: %w", oldDatBak, newDatPath, rnErr)
+		}
+		return nil
 	}
 
 	if err := sdatRenameFn(tmpDatPath, newDatPath); err != nil {
-		restoreOldDat()
-		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 .new.dat 失败。", newDatPath, err)
+		if rbErr := restoreOldDat(); rbErr != nil {
+			return ImgToSdatResult{}, apperr.Wrap(
+				apperr.CodeImageRepackFailed,
+				fmt.Sprintf("原子落盘 .new.dat 失败，且回滚恢复旧文件失败（%v）；旧 .new.dat 备份位于 %s。", rbErr, oldDatBak),
+				newDatPath,
+				err,
+			)
+		}
+		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 .new.dat 失败，已回滚恢复旧 .new.dat。", newDatPath, err)
 	}
 	datCommitted = true
 	if err := sdatRenameFn(tmpListPath, transferListPath); err != nil {
-		_ = os.Remove(newDatPath)
-		restoreOldDat()
-		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 transfer.list 失败，已回滚 .new.dat 保留旧文件配对完好。", transferListPath, err)
+		if rbErr := restoreOldDat(); rbErr != nil {
+			return ImgToSdatResult{}, apperr.Wrap(
+				apperr.CodeImageRepackFailed,
+				fmt.Sprintf("原子落盘 transfer.list 失败，且回滚恢复旧 .new.dat 失败（%v）；原旧备份位于 %s，请勿覆盖并手动恢复。", rbErr, oldDatBak),
+				transferListPath,
+				err,
+			)
+		}
+		if oldDatBak == "" {
+			if rmErr := os.Remove(newDatPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return ImgToSdatResult{}, apperr.Wrap(
+					apperr.CodeImageRepackFailed,
+					fmt.Sprintf("原子落盘 transfer.list 失败，且清理新写出的 .new.dat 失败（%v），请手动删除 %s。", rmErr, newDatPath),
+					transferListPath,
+					err,
+				)
+			}
+			return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 transfer.list 失败，已清理未配对的新 .new.dat。", transferListPath, err)
+		}
+		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 transfer.list 失败，已回滚恢复旧 .new.dat 保持配对完好。", transferListPath, err)
 	}
 	listCommitted = true
 	if oldDatBak != "" {

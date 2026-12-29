@@ -52,11 +52,11 @@ func ParseNewcCPIO(raw []byte) ([]CPIOEntry, error) {
 			return
 		}
 		seg := entries[archiveStart:]
-		// Resolve SVR4 newc hardlink groups: only the last entry of an inode group carries file data.
+		// Resolve SVR4 newc hardlink groups: only the last entry of an inode group (Nlink > 1) carries file data.
 		groups := make(map[uint32][]int)
 		for i := range seg {
 			e := &seg[i]
-			if e.Ino != 0 && (e.Mode&0o170000) == cpioModeReg {
+			if e.Ino != 0 && e.Nlink > 1 && (e.Mode&0o170000) == cpioModeReg {
 				groups[e.Ino] = append(groups[e.Ino], i)
 			}
 		}
@@ -65,13 +65,20 @@ func ParseNewcCPIO(raw []byte) ([]CPIOEntry, error) {
 				continue
 			}
 			var payload []byte
+			conflict := false
 			for k := len(idxs) - 1; k >= 0; k-- {
-				if len(seg[idxs[k]].Data) > 0 {
-					payload = seg[idxs[k]].Data
+				d := seg[idxs[k]].Data
+				if len(d) == 0 {
+					continue
+				}
+				if payload == nil {
+					payload = d
+				} else if !bytes.Equal(payload, d) {
+					conflict = true
 					break
 				}
 			}
-			if len(payload) > 0 {
+			if len(payload) > 0 && !conflict {
 				// Share read-only slice across hardlink siblings to avoid O(N * size) RAM amplification.
 				// (Single-entry mutations replace e.Data rather than writing in place.)
 				for _, idx := range idxs {

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.11] - 2026-12-29
+
+### Fixed
+- **v2.0.9 下一轮修复任务单第二批（2.1–2.5：事务、回滚与不丢数据）**：
+  - **2.1 快照遍历遇不可读子目录中止**：`internal/core/porting/snapshot.go` 的 `RecordBeforeWrite` 在 `filepath.WalkDir` 回调遇到 `wErr != nil` 时不再静默 `return nil`，改为返回 `OF-1009`（`CodeStateSaveFailed`）错误并中止破坏性写入。
+  - **2.2 回滚失败不再吞错并如实回报备份位**：`internal/core/sdat/sdat.go`（`restoreOldDat`）、`internal/core/imgengine/erofs_staging.go`（`restoreWorkDirBackup`）、`internal/core/updater/state.go`（`saveUpdateState`）与 `internal/app/project_relocate.go` 检查回滚/落盘重命名错误；回滚失败时返回真实错误与备份路径，不再声称原文件完好/已恢复（全仓非测试代码 `_ = os.Rename` 清零）。
+  - **2.3 CPIO 同 `Ino` 异内容不再硬链静默覆盖**：`internal/core/bootimg/vendor_boot.go`（`extractCPIOEntriesToDir`）与 `cpio.go`（`ParseNewcCPIO`）仅在 `Ino != 0 && Nlink > 1` 且数据长度与 SHA-256 一致时使用 `os.Link` 去重，同 `Ino` 不同内容按独立文件写出。
+  - **2.4 看板保存对已删/缺失目标不再返回成功**：`frontend/src/portingSync.ts`（`saveBoard` / `executeSingleSave`）与 `frontend/src/main.ts`（`saveActivePortingBoard`）对空/不存在/排队期间被删除的看板返回 `false` 并调用 `onSaveError`，不再返回假阳性 `true`。
+  - **2.5 非活动脏板独立自动保存定时器与关窗刷盘**：`frontend/src/main.ts` 与 `portingSync.ts` 将单全局 `portingAutoSaveTimer` 改为按 `boardId` 隔离的 `portingAutoSaveTimers` Map，保存活动板不会取消非活动脏板定时器；`onCloseRequested` 触发 `saveAllDirtyBoards` 刷盘并在失败时显式报错。
+
 ## [2.0.10] - 2026-12-29
 
 ### Fixed

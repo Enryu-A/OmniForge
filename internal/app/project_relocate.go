@@ -73,10 +73,15 @@ func (s *Service) relocatePartitionProjectStates() int {
 			continue
 		}
 		tmp := filepath.Join(newStateDir, ".project-relocate.tmp")
-		if err := os.WriteFile(tmp, data, 0o644); err == nil {
-			if err := os.Rename(tmp, filepath.Join(newStateDir, partitionProjectFile)); err != nil {
-				_ = os.Remove(filepath.Join(newStateDir, partitionProjectFile))
-				_ = os.Rename(tmp, filepath.Join(newStateDir, partitionProjectFile))
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			continue
+		}
+		target := filepath.Join(newStateDir, partitionProjectFile)
+		if err := os.Rename(tmp, target); err != nil {
+			_ = os.Remove(target)
+			if err2 := os.Rename(tmp, target); err2 != nil {
+				_ = os.Remove(tmp)
+				continue
 			}
 		}
 		relocated++

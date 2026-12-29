@@ -185,8 +185,12 @@ func (s *SnapshotStore) RecordBeforeWrite(m *SnapshotManifest, targetPath string
 	if st.IsDir() {
 		// Recursively snapshot every file inside the directory so directory-level operations
 		// (e.g. debloat.RemoveFromWorkTree) can be fully restored on rollback.
+		// Never swallow WalkDir errors: an incomplete snapshot would leave files unrecoverable.
 		return filepath.WalkDir(absTarget, func(p string, d os.DirEntry, wErr error) error {
-			if wErr != nil || d.IsDir() {
+			if wErr != nil {
+				return apperr.Wrap(apperr.CodeStateSaveFailed, fmt.Sprintf("快照遍历目录失败（无法保证完整回滚，已中止）：%s", p), p, wErr)
+			}
+			if d.IsDir() {
 				return nil
 			}
 			return s.RecordBeforeWrite(m, p)

@@ -447,8 +447,11 @@ func restoreOldBinariesAndConfig(installDir, dataRoot, backupDir, configBackupDi
 					return
 				} else {
 					// Put original exe back so installDir is never left without OmniForge.exe.
-					_ = os.Rename(brokenPath, exeDst)
-					recordErr(cpErr)
+					if rbErr := os.Rename(brokenPath, exeDst); rbErr != nil {
+						recordErr(fmt.Errorf("restore %s -> %s failed: %w (after copy error: %v)", brokenPath, exeDst, rbErr, cpErr))
+					} else {
+						recordErr(cpErr)
+					}
 				}
 			} else {
 				recordErr(renErr)

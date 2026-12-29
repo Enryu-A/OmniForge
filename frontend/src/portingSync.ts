@@ -5,10 +5,10 @@ export interface PortingSaveCoordinatorHost {
   setBoards: (boards: PortingBoard[]) => void;
   getActiveBoardId: () => string;
   saveToBackend: (board: PortingBoard) => Promise<ApiResponse<PortingBoard>>;
-  onSaveError: (board: PortingBoard, error?: PublicError, notify?: boolean) => void;
+  onSaveError: (board: PortingBoard | null, error?: PublicError, notify?: boolean) => void;
   onSaveSuccess: (board: PortingBoard, notify: boolean) => void;
-  scheduleAutoSave: () => void;
-  cancelAutoSaveTimer: () => void;
+  scheduleAutoSave: (boardId: string) => void;
+  cancelAutoSaveTimer: (boardId?: string) => void;
 }
 
 interface PendingSaveEntry {
@@ -60,6 +60,10 @@ export class PortingSaveCoordinator {
     return this.dirtyBoardIds.has(boardId);
   }
 
+  public hasAnyDirty(): boolean {
+    return this.dirtyBoardIds.size > 0;
+  }
+
   public isActiveDirty(): boolean {
     return this.isBoardDirty(this.host.getActiveBoardId());
   }
@@ -87,6 +91,7 @@ export class PortingSaveCoordinator {
 
   public clearBoard(boardId: string): void {
     if (!boardId) return;
+    this.host.cancelAutoSaveTimer(boardId);
     this.dirtyBoardIds.delete(boardId);
     this.mutationSeqByBoard.delete(boardId);
     this.lastSavedVersionByBoard.delete(boardId);
@@ -98,6 +103,7 @@ export class PortingSaveCoordinator {
   }
 
   public resetAll(): void {
+    this.host.cancelAutoSaveTimer();
     this.dirtyBoardIds.clear();
     this.mutationSeqByBoard.clear();
     this.lastSavedVersionByBoard.clear();
@@ -171,7 +177,7 @@ export class PortingSaveCoordinator {
           }
         }
         this.markDirty(local.id);
-        this.host.scheduleAutoSave();
+        this.host.scheduleAutoSave(local.id);
       }
       return;
     }
@@ -205,7 +211,7 @@ export class PortingSaveCoordinator {
     const editedDuringImport = this.getBoardSeq(targetBoardId) !== seqBeforeImport || this.isBoardDirty(targetBoardId);
     if (editedDuringImport) {
       this.markDirty(targetBoardId);
-      this.host.scheduleAutoSave();
+      this.host.scheduleAutoSave(targetBoardId);
     } else {
       this.markSynced(targetBoardId);
     }
@@ -215,13 +221,24 @@ export class PortingSaveCoordinator {
   /**
    * Queues a strictly serialized save for `boardId`.
    * Resolves `true` only after a backend save covering at least the board's current `mutationSeq`
-   * succeeds, or `false` if the save fails (preserving dirty state).
+   * succeeds, or `false` if the board is missing/deleted or the save fails (preserving dirty state).
    */
   public saveBoard(boardId: string, notify = false, waitUntilClean = false): Promise<boolean> {
-    if (!boardId) return Promise.resolve(true);
+    if (!boardId) {
+      this.host.onSaveError(null, { code: 'OF-NOTFOUND', userMessage: '未指定目标移植看板，保存未执行。' }, notify);
+      return Promise.resolve(false);
+    }
     const exists = this.host.getBoards().some((b) => b.id === boardId);
-    if (!exists) return Promise.resolve(true);
-    this.host.cancelAutoSaveTimer();
+    if (!exists) {
+      this.host.onSaveError(
+        null,
+        { code: 'OF-NOTFOUND', userMessage: '目标移植看板不存在或已被删除，保存未执行。' },
+        true,
+      );
+      return Promise.resolve(false);
+    }
+    // Only cancel the auto-save timer for THIS board, never other dirty boards!
+    this.host.cancelAutoSaveTimer(boardId);
 
     const targetSeq = this.getBoardSeq(boardId);
     if (!this.isBoardBusyOrDirty(boardId) && !notify) {
@@ -239,6 +256,24 @@ export class PortingSaveCoordinator {
       entry.waiters.push({ targetSeq, waitUntilClean, resolve });
       this.ensureDrainLoop();
     });
+  }
+
+  /**
+   * Flushes all dirty boards (active and inactive) sequentially through the single-flight queue.
+   */
+  public async saveAllDirtyBoards(waitUntilClean = true): Promise<boolean> {
+    const ids = Array.from(this.dirtyBoardIds);
+    if (ids.length === 0) return true;
+    let allOk = true;
+    for (const id of ids) {
+      if (!this.host.getBoards().some((b) => b.id === id)) {
+        this.dirtyBoardIds.delete(id);
+        continue;
+      }
+      const ok = await this.saveBoard(id, false, waitUntilClean);
+      if (!ok) allOk = false;
+    }
+    return allOk;
   }
 
   private ensureDrainLoop(): void {
@@ -265,7 +300,14 @@ export class PortingSaveCoordinator {
   private async executeSingleSave(boardId: string, pending: PendingSaveEntry): Promise<void> {
     const current = this.host.getBoards().find((b) => b.id === boardId);
     if (!current) {
-      for (const w of pending.waiters) w.resolve(true);
+      // Board was removed while save was queued: never report false-positive success.
+      this.dirtyBoardIds.delete(boardId);
+      this.host.onSaveError(
+        null,
+        { code: 'OF-NOTFOUND', userMessage: '目标移植看板在排队保存期间已被删除，未保存。' },
+        true,
+      );
+      for (const w of pending.waiters) w.resolve(false);
       return;
     }
     this.inFlightBoardId = boardId;

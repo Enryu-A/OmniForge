@@ -514,7 +514,12 @@ func extractCPIOEntriesToDir(entries []CPIOEntry, rootDir, targetDir, manifestPa
 	}
 	manifest := make([]RamdiskManifestEntry, 0, len(entries))
 	seenRel := make(map[string]string, len(entries))
-	firstRegByIno := make(map[uint32]string)
+	type cpioFirstReg struct {
+		path string
+		size int
+		sha  [32]byte
+	}
+	firstRegByIno := make(map[uint32]cpioFirstReg)
 	var totalWritten int64
 	for _, e := range entries {
 		rel, sErr := sanitizeRamdiskRelPath(e.Name)
@@ -551,10 +556,14 @@ func extractCPIOEntriesToDir(entries []CPIOEntry, rootDir, targetDir, manifestPa
 				return 0, err
 			}
 			linked := false
-			if e.Ino != 0 {
-				if firstPath, ok := firstRegByIno[e.Ino]; ok {
+			dataSum := sha256.Sum256(e.Data)
+			// Only deduplicate via os.Link when the entry actually declares Nlink > 1 AND its
+			// byte length + SHA-256 match the first entry for that Ino; otherwise write independently
+			// so crafted/colliding same-Ino entries with distinct payloads never silently corrupt each other.
+			if e.Ino != 0 && e.Nlink > 1 {
+				if first, ok := firstRegByIno[e.Ino]; ok && first.size == len(e.Data) && first.sha == dataSum {
 					_ = os.Remove(targetPath)
-					if lErr := os.Link(firstPath, targetPath); lErr == nil {
+					if lErr := os.Link(first.path, targetPath); lErr == nil {
 						linked = true
 					}
 				}
@@ -568,9 +577,9 @@ func extractCPIOEntriesToDir(entries []CPIOEntry, rootDir, targetDir, manifestPa
 					return 0, err
 				}
 				totalWritten += n
-				if e.Ino != 0 {
+				if e.Ino != 0 && e.Nlink > 1 {
 					if _, exists := firstRegByIno[e.Ino]; !exists {
-						firstRegByIno[e.Ino] = targetPath
+						firstRegByIno[e.Ino] = cpioFirstReg{path: targetPath, size: len(e.Data), sha: dataSum}
 					}
 				}
 			}

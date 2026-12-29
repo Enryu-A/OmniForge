@@ -332,11 +332,19 @@ export class OmniForgeApp {
         }
       }
     },
-    scheduleAutoSave: () => this.schedulePortingAutoSave(),
-    cancelAutoSaveTimer: () => {
-      if (this.portingAutoSaveTimer !== null) {
-        window.clearTimeout(this.portingAutoSaveTimer);
-        this.portingAutoSaveTimer = null;
+    scheduleAutoSave: (boardId: string) => this.schedulePortingAutoSave(boardId),
+    cancelAutoSaveTimer: (boardId?: string) => {
+      if (boardId) {
+        const timer = this.portingAutoSaveTimers.get(boardId);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          this.portingAutoSaveTimers.delete(boardId);
+        }
+      } else {
+        for (const [, timer] of this.portingAutoSaveTimers) {
+          window.clearTimeout(timer);
+        }
+        this.portingAutoSaveTimers.clear();
       }
     },
   });
@@ -405,7 +413,7 @@ export class OmniForgeApp {
   public portingComboMenuOpen = false;
   public portingLogDrawerOpen = false;
   private portingLogs: LogEntry[] = [];
-  private portingAutoSaveTimer: number | null = null;
+  private readonly portingAutoSaveTimers = new Map<string, number>();
   public tarTool = '';
   public unpackOutputRoot = '';
   public compositeSelection = { scanId: '', indices: new Set<number>() };
@@ -1515,6 +1523,16 @@ export class OmniForgeApp {
       });
 
       Backend.onCloseRequested((ev) => {
+        if (this.portingSync.hasAnyDirty()) {
+          void this.portingSync.saveAllDirtyBoards(true).then((ok) => {
+            if (!ok) {
+              this.showError({
+                code: 'OF-SAVE',
+                userMessage: '关闭前自动保存未落盘的移植看板失败，建议取消关闭并手动保存。',
+              });
+            }
+          });
+        }
         this.closePrompt = ev;
         this.closePromptRemember = false;
         this.render();
@@ -2063,19 +2081,23 @@ export class OmniForgeApp {
     this.schedulePortingAutoSave();
   }
 
-  public schedulePortingAutoSave(): void {
-    if (this.portingAutoSaveTimer !== null) {
-      window.clearTimeout(this.portingAutoSaveTimer);
+  public schedulePortingAutoSave(boardId?: string): void {
+    const targetId = boardId || this.portingActiveBoardId;
+    if (!targetId) return;
+    const prev = this.portingAutoSaveTimers.get(targetId);
+    if (prev !== undefined) {
+      window.clearTimeout(prev);
     }
-    this.portingAutoSaveTimer = window.setTimeout(() => {
-      this.portingAutoSaveTimer = null;
-      void this.saveActivePortingBoard(false);
+    const timer = window.setTimeout(() => {
+      this.portingAutoSaveTimers.delete(targetId);
+      void this.portingSync.saveBoard(targetId, false);
     }, 450);
+    this.portingAutoSaveTimers.set(targetId, timer);
   }
 
   public async saveActivePortingBoard(notify = false, waitUntilClean = false): Promise<boolean> {
     const active = this.getActivePortingBoard();
-    if (!active) return true;
+    if (!active) return false;
     return this.portingSync.saveBoard(active.id, notify, waitUntilClean);
   }
 

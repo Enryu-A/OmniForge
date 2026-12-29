@@ -63,6 +63,22 @@ func createSafeErofsStagingDir(targetParent string) (string, error) {
 	return "", lastErr
 }
 
+// erofsRestoreRenameFn is overridable in tests to inject rollback rename failures.
+var erofsRestoreRenameFn = os.Rename
+
+func restoreWorkDirBackup(backupDir, workDir string) error {
+	if backupDir == "" {
+		return nil
+	}
+	if rmErr := os.RemoveAll(workDir); rmErr != nil && !os.IsNotExist(rmErr) {
+		return fmt.Errorf("remove partial workDir %s: %w", workDir, rmErr)
+	}
+	if rnErr := erofsRestoreRenameFn(backupDir, workDir); rnErr != nil {
+		return fmt.Errorf("rename backup %s -> %s: %w", backupDir, workDir, rnErr)
+	}
+	return nil
+}
+
 // publishExtractedTreeSafely moves extractedTree into workDir without ever deleting workDir before
 // the new tree is safely in place. If os.Rename fails (e.g. cross-volume staging fallback), it
 // copies the full tree without following host symlinks and restores the original workDir on any error.
@@ -89,13 +105,6 @@ func publishExtractedTreeSafely(ctx context.Context, extractedTree, workDir stri
 		backupDir = bak
 	}
 
-	restoreBackup := func() {
-		if backupDir != "" {
-			_ = os.RemoveAll(workDir)
-			_ = os.Rename(backupDir, workDir)
-		}
-	}
-
 	// Fast path: atomic same-volume rename.
 	if err := erofsRenameDirFn(extractedTree, workDir); err == nil {
 		if backupDir != "" {
@@ -106,8 +115,13 @@ func publishExtractedTreeSafely(ctx context.Context, extractedTree, workDir stri
 
 	// Cross-volume fallback: recursively copy without following host symlinks, verifying byte counts.
 	if cpErr := copyTreeNoFollow(ctx, extractedTree, workDir); cpErr != nil {
-		restoreBackup()
-		return fmt.Errorf("cross-volume copy failed (original workDir restored): %w", cpErr)
+		if rbErr := restoreWorkDirBackup(backupDir, workDir); rbErr != nil {
+			return fmt.Errorf("cross-volume copy failed (%w); rollback FAILED (%v) — backup directory remains at %s", cpErr, rbErr, backupDir)
+		}
+		if backupDir != "" {
+			return fmt.Errorf("cross-volume copy failed (original workDir restored): %w", cpErr)
+		}
+		return fmt.Errorf("cross-volume copy failed: %w", cpErr)
 	}
 	if backupDir != "" {
 		_ = os.RemoveAll(backupDir)
