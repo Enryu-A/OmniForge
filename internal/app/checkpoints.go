@@ -154,17 +154,18 @@ func (s *Service) ListTaskCheckpoints() Response[[]checkpoint.TaskCheckpoint] {
 }
 
 // DeleteTaskCheckpoint removes one persisted checkpoint record from disk (does not delete user output files).
+// Check and deletion happen atomically under cpMu so an active run cannot lose its checkpoint mid-flight.
 func (s *Service) DeleteTaskCheckpoint(id string) Response[bool] {
 	if s.checkpoints == nil {
 		return okResp(false)
 	}
+	cleanID := strings.TrimSpace(id)
 	s.cpMu.Lock()
-	_, active := s.activeCheckpoints[id]
-	s.cpMu.Unlock()
-	if active {
-		return errResp[bool](s.logger, "checkpoint", apperr.New(apperr.CodeBlocked, "该断点正在被运行中的任务占用，请等待任务结束或取消后再删除。", id))
+	defer s.cpMu.Unlock()
+	if _, active := s.activeCheckpoints[cleanID]; active {
+		return errResp[bool](s.logger, "checkpoint", apperr.New(apperr.CodeBlocked, "该断点正在被运行中的任务占用，请等待任务结束或取消后再删除。", cleanID))
 	}
-	if err := s.checkpoints.Delete(id); err != nil {
+	if err := s.checkpoints.Delete(cleanID); err != nil {
 		return errResp[bool](s.logger, "checkpoint", err)
 	}
 	return okResp(true)

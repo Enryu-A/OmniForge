@@ -128,9 +128,12 @@ func parseRangeSet(raw string) ([]blockRange, error) {
 	return ranges, nil
 }
 
+// sdatRenameFn allows tests to deterministically simulate rename failures on pair commit.
+var sdatRenameFn = os.Rename
+
 func parseTransferListReader(r io.Reader, label string) (*parsedTransferList, error) {
 	const (
-		maxTransferListBytes = 64 << 20 // 64 MiB safety cap
+		maxTransferListBytes = 64 << 20 // 64 MiB inclusive safety cap
 		maxTransferListLines = 500_000
 	)
 	limited := &io.LimitedReader{R: r, N: maxTransferListBytes + 1}
@@ -140,7 +143,7 @@ func parseTransferListReader(r io.Reader, label string) (*parsedTransferList, er
 
 	var lines []string
 	for scanner.Scan() {
-		if limited.N <= 0 {
+		if (maxTransferListBytes+1)-limited.N > maxTransferListBytes {
 			return nil, apperr.New(apperr.CodeCorruptedInput, "transfer.list 文件体积超过安全上限（64 MiB）。", label)
 		}
 		line := strings.TrimSpace(scanner.Text())
@@ -152,7 +155,7 @@ func parseTransferListReader(r io.Reader, label string) (*parsedTransferList, er
 		}
 		lines = append(lines, line)
 	}
-	if limited.N <= 0 {
+	if (maxTransferListBytes+1)-limited.N > maxTransferListBytes {
 		return nil, apperr.New(apperr.CodeCorruptedInput, "transfer.list 文件体积超过安全上限（64 MiB）。", label)
 	}
 	if err := scanner.Err(); err != nil {
@@ -1010,15 +1013,43 @@ func ConvertImgToSdat(ctx context.Context, req ImgToSdatRequest, progress func(p
 	if err := tmpList.Close(); err != nil {
 		return ImgToSdatResult{}, err
 	}
-	if err := os.Rename(tmpDatPath, newDatPath); err != nil {
+	// Transactional pair commit: if an existing .new.dat is present, move it aside into a temporary
+	// backup before publishing the new pair so a failure on the 2nd rename rolls back cleanly and
+	// preserves the original paired (.new.dat + .transfer.list) files intact.
+	var oldDatBak string
+	if _, statErr := os.Lstat(newDatPath); statErr == nil {
+		bakFile, bErr := os.CreateTemp(cleanOutDir, ".img2sdat-olddat-*.bak")
+		if bErr != nil {
+			return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "无法创建旧 .new.dat 回滚备份位。", cleanOutDir, bErr)
+		}
+		oldDatBak = bakFile.Name()
+		_ = bakFile.Close()
+		_ = os.Remove(oldDatBak)
+		if rErr := sdatRenameFn(newDatPath, oldDatBak); rErr != nil {
+			return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "无法暂存既有 .new.dat 以保护事务提交。", newDatPath, rErr)
+		}
+	}
+	restoreOldDat := func() {
+		if oldDatBak != "" {
+			_ = os.Remove(newDatPath)
+			_ = os.Rename(oldDatBak, newDatPath)
+		}
+	}
+
+	if err := sdatRenameFn(tmpDatPath, newDatPath); err != nil {
+		restoreOldDat()
 		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 .new.dat 失败。", newDatPath, err)
 	}
 	datCommitted = true
-	if err := os.Rename(tmpListPath, transferListPath); err != nil {
+	if err := sdatRenameFn(tmpListPath, transferListPath); err != nil {
 		_ = os.Remove(newDatPath)
-		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 transfer.list 失败。", transferListPath, err)
+		restoreOldDat()
+		return ImgToSdatResult{}, apperr.Wrap(apperr.CodeImageRepackFailed, "原子落盘 transfer.list 失败，已回滚 .new.dat 保留旧文件配对完好。", transferListPath, err)
 	}
 	listCommitted = true
+	if oldDatBak != "" {
+		_ = os.Remove(oldDatBak)
+	}
 
 	brotliPath := ""
 	if req.CompressBrotli {

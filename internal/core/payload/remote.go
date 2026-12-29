@@ -576,11 +576,7 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 				opReader = io.TeeReader(sr, shaChecker.h)
 			}
 
-			ew := &extentWriter{
-				file:      tmpFile,
-				extents:   op.DstExtents,
-				blockSize: blockSize,
-			}
+			ew := newExtentWriter(tmpFile, op.DstExtents, blockSize)
 
 			var decErr error
 			switch op.Type {
@@ -597,6 +593,9 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 			}
 			if decErr != nil {
 				return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("解码远程分区 %s 操作 #%d (%s) 失败。", pu.PartitionName, opIdx, OpTypeName(op.Type)), "", decErr)
+			}
+			if lenErr := ew.validateExactLength(declaredSize); lenErr != nil {
+				return ExtractedPartition{}, apperr.Wrap(apperr.CodeCorruptedInput, fmt.Sprintf("远程分区 %s 操作 #%d 输出长度校验失败。", pu.PartitionName, opIdx), "", lenErr)
 			}
 			if shaChecker.h != nil {
 				_, _ = io.Copy(io.Discard, opReader)

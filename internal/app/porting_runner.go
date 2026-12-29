@@ -70,6 +70,41 @@ func (s *Service) ListPortingSnapshots(boardID string) Response[[]porting.Snapsh
 	return okResp(list)
 }
 
+// collectBoardAllowedWorkRoots gathers every valid worktree root configured on a porting board
+// so snapshot restore is strictly confined to the board's own worktrees.
+func collectBoardAllowedWorkRoots(board *porting.Board) []string {
+	if board == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var roots []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		key := projectLockKey(trimmed)
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		roots = append(roots, trimmed)
+	}
+	donorRoot, baseRoot := resolveBoardRoots(board)
+	add(donorRoot)
+	add(baseRoot)
+	for i := range board.Cards {
+		c := &board.Cards[i]
+		for _, k := range []string{"targetRoot", "rootDir", "workTree", "workDir", "baseRoot", "donorRoot", "unpackedRoot", "targetDir"} {
+			add(cfgStr(c.Config, k))
+		}
+	}
+	return roots
+}
+
 // RollbackPortingSnapshot reverts all worktree files touched by snapshotID without deleting user external files.
 func (s *Service) RollbackPortingSnapshot(boardID, snapshotID string) Response[porting.Board] {
 	s.workspaceMu.Lock()
@@ -77,11 +112,12 @@ func (s *Service) RollbackPortingSnapshot(boardID, snapshotID string) Response[p
 	if s.portingSnaps == nil || s.portingStore == nil {
 		return errResp[porting.Board](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植快照服务未初始化。", ""))
 	}
-	manifest, err := s.portingSnaps.Restore(boardID, snapshotID)
+	board, err := s.portingStore.Get(boardID)
 	if err != nil {
 		return errResp[porting.Board](s.logger, "porting", err)
 	}
-	board, err := s.portingStore.Get(boardID)
+	allowedRoots := collectBoardAllowedWorkRoots(&board)
+	manifest, err := s.portingSnaps.Restore(boardID, snapshotID, allowedRoots)
 	if err != nil {
 		return errResp[porting.Board](s.logger, "porting", err)
 	}
@@ -104,10 +140,15 @@ func (s *Service) RollbackPortingSnapshot(boardID, snapshotID string) Response[p
 func (s *Service) RollbackPortingSingleFile(boardID, snapshotID, targetPath string) Response[bool] {
 	s.workspaceMu.Lock()
 	defer s.workspaceMu.Unlock()
-	if s.portingSnaps == nil {
+	if s.portingSnaps == nil || s.portingStore == nil {
 		return errResp[bool](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植快照服务未初始化。", ""))
 	}
-	if err := s.portingSnaps.RestoreSingleFile(boardID, snapshotID, targetPath); err != nil {
+	board, err := s.portingStore.Get(boardID)
+	if err != nil {
+		return errResp[bool](s.logger, "porting", err)
+	}
+	allowedRoots := collectBoardAllowedWorkRoots(&board)
+	if err := s.portingSnaps.RestoreSingleFile(boardID, snapshotID, targetPath, allowedRoots); err != nil {
 		return errResp[bool](s.logger, "porting", err)
 	}
 	s.logger.Info("porting", "已回滚单个补丁文件", targetPath)
@@ -293,7 +334,22 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 			s.emitEvent("porting:updated", saved)
 			return nil
 		}
-		_ = persistBoard("")
+		if pErr := persistBoard(""); pErr != nil {
+			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法持久化移植看板启动状态，已中止执行以免状态错乱。", boardID, pErr)
+		}
+		terminalPersisted := false
+		defer func() {
+			if !terminalPersisted && b.RunState != nil && b.RunState.Running {
+				b.RunState.Running = false
+				b.RunState.CurrentCardID = ""
+				if b.RunState.LastMessage == "" {
+					b.RunState.LastMessage = "任务异常中止"
+				}
+				if pErr := persistBoard(""); pErr != nil {
+					s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "异常退出时重置看板运行状态失败。", boardID, pErr))
+				}
+			}
+		}()
 
 		findIdx := func(id string) int {
 			for i := range b.Cards {
@@ -309,7 +365,10 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 				b.RunState.Running = false
 				b.RunState.CurrentCardID = ""
 				b.RunState.LastMessage = "任务已取消"
-				persistBoard("")
+				if pErr := persistBoard(""); pErr != nil {
+					return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "任务已取消，但持久化看板取消状态失败。", boardID, pErr)
+				}
+				terminalPersisted = true
 				return b, err
 			}
 			// Reload latest card config before executing so edits made to upcoming cards take effect.
@@ -331,7 +390,10 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 				b.RunState.Running = false
 				b.RunState.CurrentCardID = b.Cards[cIdx].ID
 				b.RunState.LastMessage = fmt.Sprintf("已在断点「%s」暂停，核对后可点击「从此卡继续执行」", b.Cards[cIdx].Title)
-				persistBoard("")
+				if pErr := persistBoard(""); pErr != nil {
+					return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "断点暂停时保存看板状态失败。", boardID, pErr)
+				}
+				terminalPersisted = true
 				rep.Report(pct, b.RunState.LastMessage)
 				return b, nil
 			}
@@ -342,7 +404,9 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 			b.Cards[cIdx].Status = porting.StatusRunning
 			b.RunState.CurrentCardID = b.Cards[cIdx].ID
 			b.RunState.FailedCardID = ""
-			persistBoard(b.Cards[cIdx].ID)
+			if pErr := persistBoard(b.Cards[cIdx].ID); pErr != nil {
+				return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "更新卡片运行中状态失败，已中止执行。", boardID, pErr)
+			}
 
 			var cardUnlock func()
 			if lockTarget := derivePortingCardWriteLockTarget(&b, &b.Cards[cIdx]); lockTarget != "" {
@@ -352,7 +416,11 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 					b.RunState.Running = false
 					b.RunState.CurrentCardID = ""
 					b.RunState.LastMessage = "任务在等待项目锁期间已取消"
-					_ = persistBoard(b.Cards[cIdx].ID)
+					if pErr := persistBoard(b.Cards[cIdx].ID); pErr != nil {
+						s.logger.LogError("porting", apperr.Wrap(apperr.CodeStateSaveFailed, "取消等待锁时保存看板状态失败。", boardID, pErr))
+					} else {
+						terminalPersisted = true
+					}
 					return nil, lErr
 				}
 			}
@@ -381,7 +449,12 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 				b.RunState.CurrentCardID = ""
 				b.RunState.FailedCardID = b.Cards[cIdx].ID
 				b.RunState.LastMessage = fmt.Sprintf("在「%s」停止：%s", b.Cards[cIdx].Title, ae.UserMessage)
-				persistBoard(b.Cards[cIdx].ID)
+				if pErr := persistBoard(b.Cards[cIdx].ID); pErr != nil {
+					return nil, apperr.Wrap(apperr.CodeStateSaveFailed,
+						fmt.Sprintf("卡片执行失败（%s），且保存看板状态失败：%s", ae.UserMessage, pErr.Error()),
+						boardID, runErr)
+				}
+				terminalPersisted = true
 				return nil, runErr
 			}
 
@@ -397,13 +470,20 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 				b.Cards[cIdx].SnapshotID = snapID
 			}
 			b.RunState.CompletedCount = stepIdx + 1
-			persistBoard(b.Cards[cIdx].ID)
+			if pErr := persistBoard(b.Cards[cIdx].ID); pErr != nil {
+				return nil, apperr.Wrap(apperr.CodeStateSaveFailed,
+					fmt.Sprintf("卡片「%s」执行后持久化看板状态失败，已中止后续步骤。", b.Cards[cIdx].Title),
+					boardID, pErr)
+			}
 		}
 
 		b.RunState.Running = false
 		b.RunState.CurrentCardID = ""
 		b.RunState.LastMessage = fmt.Sprintf("已完成 %d 张卡片", len(plan))
-		persistBoard("")
+		if pErr := persistBoard(""); pErr != nil {
+			return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "看板卡片已执行完毕，但保存最终状态失败，请检查数据目录权限。", boardID, pErr)
+		}
+		terminalPersisted = true
 		rep.Report(100, fmt.Sprintf("移植看板执行完成（%d 张卡）", len(plan)))
 		return b, nil
 	}, taskqueue.SubmitHooks{
@@ -931,7 +1011,9 @@ func (s *Service) executeSinglePortingCard(
 		if mode == "remove" {
 			snap := s.portingSnaps.Begin(board.ID, card.ID, card.Title)
 			for _, rel := range targets {
-				_ = s.portingSnaps.RecordBeforeWrite(snap, filepath.Join(wt, filepath.FromSlash(rel)))
+				if rErr := s.portingSnaps.RecordBeforeWrite(snap, filepath.Join(wt, filepath.FromSlash(rel))); rErr != nil {
+					return porting.CardRunSummary{}, "", apperr.Wrap(apperr.CodeStateSaveFailed, "记录精简删除前快照失败，已中止删除以免无法回滚。", rel, rErr)
+				}
 			}
 			rmRes, err := debloat.RemoveFromWorkTree(ctx, wt, partName, targets)
 			if err != nil {

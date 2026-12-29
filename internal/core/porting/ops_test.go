@@ -85,7 +85,7 @@ func TestFilePatchPropVintfAndSnapshotRollback(t *testing.T) {
 	}
 
 	// 3. Rollback snap2: newly created files removed, manifest restored, external user file UNTOUCHED!
-	if _, err := snaps.Restore("board-1", snap2.ID); err != nil {
+	if _, err := snaps.Restore("board-1", snap2.ID, []string{target}); err != nil {
 		t.Fatalf("Restore snap2 failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(target, "etc", "overlay.conf")); !os.IsNotExist(err) {
@@ -362,7 +362,7 @@ func TestPortingAuditRegressionFixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.RemoveAll(appDir)
-	if _, err := snaps.Restore("b1", snap.ID); err != nil {
+	if _, err := snaps.Restore("b1", snap.ID, []string{filepath.Join(tmp, "work")}); err != nil {
 		t.Fatalf("Restore dir snapshot: %v", err)
 	}
 	restored, err := os.ReadFile(apkFile)

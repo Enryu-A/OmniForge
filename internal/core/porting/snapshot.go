@@ -61,6 +61,96 @@ func (s *SnapshotStore) Begin(boardID, cardID, cardTitle string) *SnapshotManife
 	}
 }
 
+func validateSnapshotID(label, id string) error {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" || trimmed != id {
+		return apperr.New(apperr.CodeInvalidPath, fmt.Sprintf("%s 不能为空或含首尾空白。", label), id)
+	}
+	if trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, `/\:`+"\x00") || !filepath.IsLocal(trimmed) {
+		return apperr.New(apperr.CodeInvalidPath, fmt.Sprintf("%s 包含非法路径字符或目录穿越。", label), id)
+	}
+	return nil
+}
+
+func (s *SnapshotStore) snapDirChecked(boardID, snapID string) (string, error) {
+	if err := validateSnapshotID("boardID", boardID); err != nil {
+		return "", err
+	}
+	if err := validateSnapshotID("snapID", snapID); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(s.rootDir, boardID, snapID)
+	rel, err := filepath.Rel(s.rootDir, dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", apperr.New(apperr.CodeInvalidPath, "快照目录路径越界。", snapID)
+	}
+	return dir, nil
+}
+
+func resolveRealPathWithAncestors(absPath string) (string, error) {
+	if ev, err := filepath.EvalSymlinks(absPath); err == nil && ev != "" {
+		return filepath.Clean(ev), nil
+	}
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if ev, err := filepath.EvalSymlinks(cur); err == nil && ev != "" {
+			res := ev
+			for i := len(tail) - 1; i >= 0; i-- {
+				res = filepath.Join(res, tail[i])
+			}
+			return filepath.Clean(res), nil
+		}
+	}
+}
+
+func validateTargetWithinRoots(targetPath string, allowedRoots []string) (string, error) {
+	if !filepath.IsAbs(targetPath) || strings.ContainsRune(targetPath, 0) {
+		return "", apperr.New(apperr.CodeInvalidPath, "快照目标路径非法（必须为绝对路径）。", targetPath)
+	}
+	if len(allowedRoots) == 0 {
+		return "", apperr.New(apperr.CodeInvalidPath, "缺少合法的工作树根目录约束，已拒绝快照恢复。", targetPath)
+	}
+	cleanTarget, err := filepath.Abs(filepath.Clean(targetPath))
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeInvalidPath, "无法解析快照目标路径。", targetPath, err)
+	}
+	// Refuse symlink/junction target file itself.
+	if fi, lErr := os.Lstat(cleanTarget); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", apperr.New(apperr.CodeInvalidPath, "拒绝恢复或删除符号链接目标路径。", cleanTarget)
+	}
+	// Resolve any symlink/junction on existing ancestors so parent traversal cannot escape.
+	realTarget, err := resolveRealPathWithAncestors(cleanTarget)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeInvalidPath, "解析快照目标真实路径失败。", cleanTarget, err)
+	}
+	for _, rawRoot := range allowedRoots {
+		trimmed := strings.TrimSpace(rawRoot)
+		if trimmed == "" {
+			continue
+		}
+		absRoot, rErr := filepath.Abs(filepath.Clean(trimmed))
+		if rErr != nil {
+			continue
+		}
+		realRoot, rErr := resolveRealPathWithAncestors(absRoot)
+		if rErr != nil {
+			continue
+		}
+		rel, relErr := filepath.Rel(realRoot, realTarget)
+		if relErr == nil && rel != "." && filepath.IsLocal(rel) {
+			return cleanTarget, nil
+		}
+	}
+	return "", apperr.New(apperr.CodeInvalidPath, "快照目标路径超出看板工作树允许范围，已拒绝恢复。", cleanTarget)
+}
+
 func (s *SnapshotStore) snapDir(boardID, snapID string) string {
 	return filepath.Join(s.rootDir, boardID, snapID)
 }
@@ -103,7 +193,10 @@ func (s *SnapshotStore) RecordBeforeWrite(m *SnapshotManifest, targetPath string
 		})
 	}
 
-	dir := s.snapDir(m.BoardID, m.ID)
+	dir, err := s.snapDirChecked(m.BoardID, m.ID)
+	if err != nil {
+		return err
+	}
 	filesDir := filepath.Join(dir, "files")
 	if err := os.MkdirAll(filesDir, 0o755); err != nil {
 		return err
@@ -126,7 +219,10 @@ func (s *SnapshotStore) Commit(m *SnapshotManifest) error {
 	if s == nil || m == nil {
 		return nil
 	}
-	dir := s.snapDir(m.BoardID, m.ID)
+	dir, err := s.snapDirChecked(m.BoardID, m.ID)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -135,14 +231,34 @@ func (s *SnapshotStore) Commit(m *SnapshotManifest) error {
 		return err
 	}
 	dst := filepath.Join(dir, "snapshot.json")
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".snapshot-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(dst)
-		return os.Rename(tmp, dst)
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		_ = tmpFile.Close()
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		return err
 	}
+	if err := tmpFile.Sync(); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(dst)
+		if err2 := os.Rename(tmpPath, dst); err2 != nil {
+			return err2
+		}
+	}
+	committed = true
 	return nil
 }
 
@@ -150,6 +266,9 @@ func (s *SnapshotStore) Commit(m *SnapshotManifest) error {
 func (s *SnapshotStore) List(boardID string) ([]SnapshotManifest, error) {
 	if s == nil || strings.TrimSpace(boardID) == "" {
 		return []SnapshotManifest{}, nil
+	}
+	if err := validateSnapshotID("boardID", boardID); err != nil {
+		return nil, err
 	}
 	boardDir := filepath.Join(s.rootDir, boardID)
 	entries, err := os.ReadDir(boardDir)
@@ -183,13 +302,17 @@ func (s *SnapshotStore) List(boardID string) ([]SnapshotManifest, error) {
 }
 
 // Restore reverts all files recorded in snapID back to their pre-execution state.
-// Files that did not exist before execution are removed; existing files are restored from backup.
-// External user files outside recorded targets are never touched.
-func (s *SnapshotStore) Restore(boardID, snapID string) (SnapshotManifest, error) {
+// Every entry is validated upfront against allowedRoots (with parent symlink resolution) before
+// touching any file on disk; if a mid-restore I/O failure occurs, already-restored files are
+// rolled back to their pre-restore state (or an explicit per-file failure breakdown is returned).
+func (s *SnapshotStore) Restore(boardID, snapID string, allowedRoots []string) (SnapshotManifest, error) {
 	if s == nil {
 		return SnapshotManifest{}, apperr.New(apperr.CodeInternalError, "快照服务未初始化。", "")
 	}
-	dir := s.snapDir(boardID, snapID)
+	dir, err := s.snapDirChecked(boardID, snapID)
+	if err != nil {
+		return SnapshotManifest{}, err
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, "snapshot.json"))
 	if err != nil {
 		return SnapshotManifest{}, apperr.Wrap(apperr.CodeFileNotFound, "找不到指定的卡片执行快照。", snapID, err)
@@ -198,45 +321,151 @@ func (s *SnapshotStore) Restore(boardID, snapID string) (SnapshotManifest, error
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return SnapshotManifest{}, apperr.Wrap(apperr.CodeConfigParseFailed, "快照清单损坏。", snapID, err)
 	}
+	realSnapDir, err := resolveRealPathWithAncestors(dir)
+	if err != nil {
+		return m, apperr.Wrap(apperr.CodeInvalidPath, "无法解析快照目录真实路径。", snapID, err)
+	}
 
+	type validatedRestoreOp struct {
+		targetPath    string
+		existedBefore bool
+		bakPath       string
+	}
+	ops := make([]validatedRestoreOp, 0, len(m.Entries))
+
+	// Phase 1: Full pre-validation of EVERY entry BEFORE mutating anything on disk.
 	for i := len(m.Entries) - 1; i >= 0; i-- {
 		ent := m.Entries[i]
-		if !filepath.IsAbs(ent.TargetPath) || strings.ContainsRune(ent.TargetPath, 0) {
-			return m, apperr.New(apperr.CodeInvalidPath, "快照记录的目标路径非法，已阻止回滚。", ent.TargetPath)
+		cleanTarget, vErr := validateTargetWithinRoots(ent.TargetPath, allowedRoots)
+		if vErr != nil {
+			return m, vErr
 		}
-		if !ent.ExistedBefore {
-			if fi, lErr := os.Lstat(ent.TargetPath); lErr == nil && fi.Mode()&os.ModeSymlink == 0 {
-				_ = os.Remove(ent.TargetPath)
+		op := validatedRestoreOp{
+			targetPath:    cleanTarget,
+			existedBefore: ent.ExistedBefore,
+		}
+		if ent.ExistedBefore {
+			cleanBakRel := filepath.Clean(filepath.FromSlash(ent.BackupRelPath))
+			if cleanBakRel == "" || !filepath.IsLocal(cleanBakRel) {
+				return m, apperr.New(apperr.CodeInvalidPath, "快照备份相对路径越界，已阻止回滚。", ent.BackupRelPath)
 			}
+			bakPath := filepath.Join(dir, cleanBakRel)
+			realBak, bErr := resolveRealPathWithAncestors(bakPath)
+			if bErr != nil {
+				return m, apperr.Wrap(apperr.CodeInvalidPath, "无法解析快照备份文件路径。", ent.BackupRelPath, bErr)
+			}
+			if relCheck, rErr := filepath.Rel(realSnapDir, realBak); rErr != nil || !filepath.IsLocal(relCheck) {
+				return m, apperr.New(apperr.CodeInvalidPath, "快照备份路径超出快照目录。", ent.BackupRelPath)
+			}
+			st, stErr := os.Lstat(bakPath)
+			if stErr != nil || !st.Mode().IsRegular() {
+				return m, apperr.Wrap(apperr.CodeFileNotFound, "快照备份文件缺失或类型非法，已阻止回滚。", ent.BackupRelPath, stErr)
+			}
+			op.bakPath = bakPath
+		}
+		ops = append(ops, op)
+	}
+
+	// Phase 2: Transactional apply with undo staging so mid-restore failure never leaves silent half-rollback.
+	undoDir, err := os.MkdirTemp(dir, ".restore-undo-*")
+	if err != nil {
+		return m, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建快照回滚保护暂存目录。", dir, err)
+	}
+	defer os.RemoveAll(undoDir)
+
+	type undoRecord struct {
+		targetPath    string
+		existedBefore bool
+		undoFile      string
+	}
+	applied := make([]undoRecord, 0, len(ops))
+
+	rollbackApplied := func(causeErr error, failedTarget string) error {
+		var undoFailed []string
+		var undoSucceeded []string
+		for j := len(applied) - 1; j >= 0; j-- {
+			u := applied[j]
+			if !u.existedBefore {
+				if rmErr := os.Remove(u.targetPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					undoFailed = append(undoFailed, u.targetPath)
+				} else {
+					undoSucceeded = append(undoSucceeded, u.targetPath)
+				}
+			} else {
+				if cpErr := copyFileSimple(u.undoFile, u.targetPath); cpErr != nil {
+					undoFailed = append(undoFailed, u.targetPath)
+				} else {
+					undoSucceeded = append(undoSucceeded, u.targetPath)
+				}
+			}
+		}
+		if len(undoFailed) == 0 {
+			return apperr.Wrap(apperr.CodeStateSaveFailed,
+				fmt.Sprintf("回滚文件 %s 失败，已自动撤销前面 %d 项恢复操作，工作树状态未损坏。", failedTarget, len(undoSucceeded)),
+				failedTarget, causeErr)
+		}
+		return apperr.Wrap(apperr.CodeStateSaveFailed,
+			fmt.Sprintf("回滚文件 %s 失败且部分撤销失败（已撤销 %d 项，未能撤销 %d 项：%s）。",
+				failedTarget, len(undoSucceeded), len(undoFailed), strings.Join(undoFailed, ", ")),
+			failedTarget, causeErr)
+	}
+
+	for idx, op := range ops {
+		uRec := undoRecord{targetPath: op.targetPath}
+		if st, sErr := os.Lstat(op.targetPath); sErr == nil {
+			if st.Mode()&os.ModeSymlink != 0 || st.IsDir() {
+				return m, rollbackApplied(apperr.New(apperr.CodeInvalidPath, "目标路径在恢复时变为符号链接或目录。", op.targetPath), op.targetPath)
+			}
+			uFile := filepath.Join(undoDir, fmt.Sprintf("undo_%04d", idx))
+			if cpErr := copyFileSimple(op.targetPath, uFile); cpErr != nil {
+				return m, rollbackApplied(cpErr, op.targetPath)
+			}
+			uRec.existedBefore = true
+			uRec.undoFile = uFile
+		} else if !os.IsNotExist(sErr) {
+			return m, rollbackApplied(sErr, op.targetPath)
+		}
+
+		if !op.existedBefore {
+			if rmErr := os.Remove(op.targetPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return m, rollbackApplied(rmErr, op.targetPath)
+			}
+			applied = append(applied, uRec)
 			continue
 		}
-		cleanBakRel := filepath.Clean(filepath.FromSlash(ent.BackupRelPath))
-		if cleanBakRel == "" || !filepath.IsLocal(cleanBakRel) {
-			return m, apperr.New(apperr.CodeInvalidPath, "快照备份相对路径越界，已阻止回滚。", ent.BackupRelPath)
+		if mkErr := os.MkdirAll(filepath.Dir(op.targetPath), 0o755); mkErr != nil {
+			return m, rollbackApplied(mkErr, op.targetPath)
 		}
-		bakPath := filepath.Join(dir, cleanBakRel)
-		if relCheck, rErr := filepath.Rel(dir, bakPath); rErr != nil || !filepath.IsLocal(relCheck) {
-			return m, apperr.New(apperr.CodeInvalidPath, "快照备份路径超出快照目录。", ent.BackupRelPath)
+		// Re-verify parent directory symlinks after MkdirAll before writing.
+		if _, vErr := validateTargetWithinRoots(op.targetPath, allowedRoots); vErr != nil {
+			return m, rollbackApplied(vErr, op.targetPath)
 		}
-		if err := os.MkdirAll(filepath.Dir(ent.TargetPath), 0o755); err != nil {
-			return m, apperr.Wrap(apperr.CodeStateSaveFailed, "回滚快照时无法创建目标目录。", ent.TargetPath, err)
+		if cpErr := copyFileSimple(op.bakPath, op.targetPath); cpErr != nil {
+			return m, rollbackApplied(cpErr, op.targetPath)
 		}
-		if err := copyFileSimple(bakPath, ent.TargetPath); err != nil {
-			return m, apperr.Wrap(apperr.CodeStateSaveFailed, "回滚快照文件失败。", ent.TargetPath, err)
-		}
+		applied = append(applied, uRec)
 	}
 
 	m.RestoredAt = time.Now().Format("2006-01-02 15:04:05")
-	_ = s.Commit(&m)
+	if cErr := s.Commit(&m); cErr != nil {
+		return m, apperr.Wrap(apperr.CodeStateSaveFailed, "文件已回滚，但更新快照清单失败。", snapID, cErr)
+	}
 	return m, nil
 }
 
 // RestoreSingleFile reverts just one file inside snapID (for single-item rollback in File Patch card).
-func (s *SnapshotStore) RestoreSingleFile(boardID, snapID, targetPath string) error {
+func (s *SnapshotStore) RestoreSingleFile(boardID, snapID, targetPath string, allowedRoots []string) error {
 	if s == nil {
 		return apperr.New(apperr.CodeInternalError, "快照服务未初始化。", "")
 	}
-	dir := s.snapDir(boardID, snapID)
+	dir, err := s.snapDirChecked(boardID, snapID)
+	if err != nil {
+		return err
+	}
+	cleanTarget, err := validateTargetWithinRoots(targetPath, allowedRoots)
+	if err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, "snapshot.json"))
 	if err != nil {
 		return apperr.Wrap(apperr.CodeFileNotFound, "找不到指定的快照。", snapID, err)
@@ -245,20 +474,37 @@ func (s *SnapshotStore) RestoreSingleFile(boardID, snapID, targetPath string) er
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return err
 	}
-	absTarget, _ := filepath.Abs(filepath.Clean(targetPath))
+	realSnapDir, err := resolveRealPathWithAncestors(dir)
+	if err != nil {
+		return err
+	}
 	for _, ent := range m.Entries {
-		if strings.EqualFold(ent.TargetPath, absTarget) {
+		if strings.EqualFold(ent.TargetPath, cleanTarget) {
+			if _, vErr := validateTargetWithinRoots(ent.TargetPath, allowedRoots); vErr != nil {
+				return vErr
+			}
 			if !ent.ExistedBefore {
-				if fi, lErr := os.Lstat(ent.TargetPath); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-					return apperr.New(apperr.CodeInvalidPath, "拒绝删除符号链接。", ent.TargetPath)
+				if fi, lErr := os.Lstat(cleanTarget); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+					return apperr.New(apperr.CodeInvalidPath, "拒绝删除符号链接。", cleanTarget)
 				}
-				return os.Remove(ent.TargetPath)
+				return os.Remove(cleanTarget)
 			}
 			cleanBakRel := filepath.Clean(filepath.FromSlash(ent.BackupRelPath))
 			if cleanBakRel == "" || !filepath.IsLocal(cleanBakRel) {
 				return apperr.New(apperr.CodeInvalidPath, "快照备份相对路径非法。", ent.BackupRelPath)
 			}
-			return copyFileSimple(filepath.Join(dir, cleanBakRel), ent.TargetPath)
+			bakPath := filepath.Join(dir, cleanBakRel)
+			realBak, bErr := resolveRealPathWithAncestors(bakPath)
+			if bErr != nil {
+				return bErr
+			}
+			if relCheck, rErr := filepath.Rel(realSnapDir, realBak); rErr != nil || !filepath.IsLocal(relCheck) {
+				return apperr.New(apperr.CodeInvalidPath, "快照备份路径超出快照目录。", ent.BackupRelPath)
+			}
+			if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
+				return err
+			}
+			return copyFileSimple(bakPath, cleanTarget)
 		}
 	}
 	return apperr.New(apperr.CodeFileNotFound, "该快照中未记录指定文件。", targetPath)
@@ -273,19 +519,22 @@ func copyFileSimple(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.CreateTemp(filepath.Dir(dst), ".snap-copy-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	_, cpErr := io.Copy(out, in)
+	syncErr := out.Sync()
 	clErr := out.Close()
-	if cpErr != nil {
+	if cpErr != nil || syncErr != nil || clErr != nil {
 		_ = os.Remove(tmp)
-		return cpErr
-	}
-	if clErr != nil {
-		_ = os.Remove(tmp)
+		if cpErr != nil {
+			return cpErr
+		}
+		if syncErr != nil {
+			return syncErr
+		}
 		return clErr
 	}
 	if err := os.Rename(tmp, dst); err != nil {

@@ -431,21 +431,9 @@ func (e *Engine) unpackErofs(
 	// 1. Chinese + spaces work cleanly with relative -i/-o and LC_ALL=C.UTF-8.
 	// 2. When LongPathsEnabled=0 on Windows, deep project paths (>80 chars) plus nested
 	//    kernel module trees exceed MAX_PATH (260 chars), causing silent partial failure.
-	//    Stage extraction in a short temp directory when the target path is long.
-	stagingParent := filepath.Dir(workDir)
-	if len(stagingParent) > 80 {
-		if vol := filepath.VolumeName(stagingParent); vol != "" {
-			shortRoot := vol + string(filepath.Separator) + "of-etmp"
-			if mkErr := os.MkdirAll(shortRoot, 0o755); mkErr == nil {
-				stagingParent = shortRoot
-			} else if tmpDir := os.TempDir(); len(tmpDir) < len(stagingParent) {
-				stagingParent = tmpDir
-			}
-		} else if tmpDir := os.TempDir(); len(tmpDir) < len(stagingParent) {
-			stagingParent = tmpDir
-		}
-	}
-	stagingFull, err := os.MkdirTemp(stagingParent, "e*")
+	//    Stage extraction in a unique randomized short directory (never a fixed hijackable name),
+	//    verifying no symlink/junction hijacking and safely falling back to copy on cross-volume move.
+	stagingFull, err := createSafeErofsStagingDir(filepath.Dir(workDir))
 	if err != nil {
 		return UnpackResult{}, err
 	}
@@ -481,11 +469,9 @@ func (e *Engine) unpackErofs(
 	extractedTree := filepath.Join(stagingFull, imgStem)
 	configFolder := filepath.Join(stagingFull, "config")
 
-	// Move extracted directory tree into canonical work/<partName>
-	if err := os.Remove(workDir); err != nil {
-		return UnpackResult{}, err
-	}
-	if err := os.Rename(extractedTree, workDir); err != nil {
+	// Safely publish extracted directory tree into canonical work/<partName> without ever
+	// deleting workDir before extractedTree is confirmed in place (handles cross-volume move too).
+	if err := publishExtractedTreeSafely(ctx, extractedTree, workDir); err != nil {
 		return UnpackResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "整理 EROFS 解包目录树失败。", fmt.Sprintf("%s -> %s: %s", extractedTree, workDir, extResult.CombinedOutput()), err)
 	}
 

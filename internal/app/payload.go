@@ -125,6 +125,12 @@ func (s *Service) ExtractPayloadPartitions(inputPath string, partitions []string
 
 		// Create resumable checkpoint record before extraction begins (Spec Section 5 & 9).
 		var cpID string
+		var cpTok uint64
+		defer func() {
+			if cpID != "" && cpTok != 0 {
+				s.releaseCheckpoint(cpID, cpTok)
+			}
+		}()
 		if s.checkpoints != nil {
 			if insp, iErr := payload.Inspect(ctx, inputPath); iErr == nil {
 				wantSet := make(map[string]struct{}, len(partitions))
@@ -147,6 +153,10 @@ func (s *Service) ExtractPayloadPartitions(inputPath string, partitions []string
 					})
 				}
 				cpID = fmt.Sprintf("cp-payload-%d", time.Now().UnixNano())
+				if tok, ok := s.claimCheckpoint(cpID); ok {
+					cpTok = tok
+					s.markCheckpointStarted(cpID, cpTok)
+				}
 				if sErr := s.checkpoints.Save(&checkpoint.TaskCheckpoint{
 					SchemaVersion: checkpoint.SchemaVersion,
 					ID:            cpID,

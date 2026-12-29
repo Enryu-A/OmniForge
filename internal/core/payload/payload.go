@@ -664,11 +664,7 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 				opReader = io.TeeReader(sr, shaChecker.h)
 			}
 
-			ew := &extentWriter{
-				file:      f,
-				extents:   op.DstExtents,
-				blockSize: blockSize,
-			}
+			ew := newExtentWriter(f, op.DstExtents, blockSize)
 
 			var decErr error
 			switch op.Type {
@@ -685,6 +681,9 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 			}
 			if decErr != nil {
 				return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("解码分区 %s 操作 #%d (%s) 失败。", pu.PartitionName, opIdx, OpTypeName(op.Type)), "", decErr)
+			}
+			if lenErr := ew.validateExactLength(declaredSize); lenErr != nil {
+				return ExtractedPartition{}, apperr.Wrap(apperr.CodeCorruptedInput, fmt.Sprintf("分区 %s 操作 #%d 输出长度校验失败。", pu.PartitionName, opIdx), "", lenErr)
 			}
 			if shaChecker.h != nil {
 				// Drain any trailing stream padding bytes so data_sha256_hash matches exact DataLength.
@@ -776,24 +775,41 @@ func zeroExtents(f *os.File, extents []Extent, blockSize int64) error {
 	return nil
 }
 
-// extentWriter streams sequential decoded bytes across one or more non-contiguous DstExtents.
+// extentWriter streams sequential decoded bytes across one or more non-contiguous DstExtents,
+// tracking cumulative bytes written and excess bytes so both multi-chunk overflow and short
+// truncated output are caught deterministically.
 type extentWriter struct {
-	file      *os.File
-	extents   []Extent
-	blockSize int64
-	extIdx    int
-	extOff    int64
+	file          *os.File
+	extents       []Extent
+	blockSize     int64
+	extIdx        int
+	extOff        int64
+	written       int64
+	excess        int64
+	totalCapacity int64
+}
+
+func newExtentWriter(f *os.File, extents []Extent, blockSize int64) *extentWriter {
+	var capBytes int64
+	for _, ext := range extents {
+		capBytes += int64(ext.NumBlocks) * blockSize
+	}
+	return &extentWriter{
+		file:          f,
+		extents:       extents,
+		blockSize:     blockSize,
+		totalCapacity: capBytes,
+	}
 }
 
 func (ew *extentWriter) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
 		if ew.extIdx >= len(ew.extents) {
-			if int64(len(p)) > ew.blockSize {
-				return total, apperr.New(apperr.CodeCorruptedInput, "payload 操作解压输出长度超出目标 extent 容量。", "")
-			}
-			// AOSP allows trailing sub-block padding at the end of the last extent.
-			return total + len(p), nil
+			ew.excess += int64(len(p))
+			return total, apperr.New(apperr.CodeCorruptedInput,
+				fmt.Sprintf("payload 操作解压输出长度超出目标 extent 容量（容量 %d 字节，超出 %d 字节）。", ew.totalCapacity, ew.excess),
+				"")
 		}
 		ext := ew.extents[ew.extIdx]
 		extBytes := int64(ext.NumBlocks) * ew.blockSize
@@ -810,6 +826,7 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 		fileOff := int64(ext.StartBlock)*ew.blockSize + ew.extOff
 		n, err := ew.file.WriteAt(p[:step], fileOff)
 		total += n
+		ew.written += int64(n)
 		ew.extOff += int64(n)
 		p = p[n:]
 		if err != nil {
@@ -821,6 +838,40 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// validateExactLength verifies after an op finishes that neither overflow nor premature
+// truncation occurred (accounting for a non-block-aligned final partition extent when
+// declaredPartSize > 0).
+func (ew *extentWriter) validateExactLength(declaredPartSize int64) error {
+	if ew.excess > 0 || ew.written > ew.totalCapacity {
+		return apperr.New(apperr.CodeCorruptedInput,
+			fmt.Sprintf("payload 操作输出超出目标 extent 容量（容量 %d，已写 %d，溢出 %d）。", ew.totalCapacity, ew.written, ew.excess),
+			"")
+	}
+	minExpected := ew.totalCapacity
+	if declaredPartSize > 0 {
+		var clipped int64
+		for _, ext := range ew.extents {
+			extStart := int64(ext.StartBlock) * ew.blockSize
+			extBytes := int64(ext.NumBlocks) * ew.blockSize
+			extEnd := extStart + extBytes
+			if extEnd <= declaredPartSize {
+				clipped += extBytes
+			} else if extStart < declaredPartSize {
+				clipped += declaredPartSize - extStart
+			}
+		}
+		if clipped < minExpected {
+			minExpected = clipped
+		}
+	}
+	if ew.written < minExpected {
+		return apperr.New(apperr.CodeCorruptedInput,
+			fmt.Sprintf("payload 操作输出长度不足（至少需要 %d 字节，实际仅产出 %d 字节）。", minExpected, ew.written),
+			"")
+	}
+	return nil
 }
 
 type cappedBuffer struct {
@@ -867,6 +918,23 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 	if err := os.MkdirAll(cleanOutDir, 0o755); err != nil {
 		return nil, apperr.Wrap(apperr.CodeImageRepackFailed, "无法创建 payload 结构输出目录。", cleanOutDir, err)
 	}
+	defaultOutPath := filepath.Join(cleanOutDir, "payload.bin")
+	absDefaultOut, _ := filepath.Abs(defaultOutPath)
+	for _, rawPath := range partitionPaths {
+		if absIn, aErr := filepath.Abs(filepath.Clean(rawPath)); aErr == nil && strings.EqualFold(absIn, absDefaultOut) {
+			return nil, apperr.New(apperr.CodeInvalidPath, "输出 payload.bin 路径不能与源输入文件相同，已阻止覆盖原文件。", defaultOutPath)
+		}
+	}
+	outPath, err := reserveUniquePayloadOutput(cleanOutDir, "payload", ".bin")
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeImageRepackFailed, "无法原子分配唯一 payload.bin 输出路径。", cleanOutDir, err)
+	}
+	outReserved := true
+	defer func() {
+		if outReserved {
+			_ = os.Remove(outPath)
+		}
+	}()
 
 	const maxOpBytes = 2 << 20 // 2 MiB per REPLACE operation for clean streaming chunks
 	manifest := &DeltaArchiveManifest{
@@ -983,12 +1051,11 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 	}
 
 	manifestRaw := MarshalManifest(manifest)
-	outPath := filepath.Join(cleanOutDir, "payload.bin")
-	tmpPath := outPath + ".tmp"
-	outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	outFile, err := os.CreateTemp(cleanOutDir, ".payload-build-*.tmp")
 	if err != nil {
-		return nil, apperr.Wrap(apperr.CodeImageRepackFailed, "无法创建临时 payload.bin。", tmpPath, err)
+		return nil, apperr.Wrap(apperr.CodeImageRepackFailed, "无法创建临时 payload.bin。", cleanOutDir, err)
 	}
+	tmpPath := outFile.Name()
 	committed := false
 	defer func() {
 		_ = outFile.Close()
@@ -1052,6 +1119,9 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 		_ = curFile.Close()
 		curFile = nil
 	}
+	if err := outFile.Sync(); err != nil {
+		return nil, err
+	}
 	if err := outFile.Close(); err != nil {
 		return nil, err
 	}
@@ -1081,6 +1151,7 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 		return nil, err
 	}
 	committed = true
+	outReserved = false
 
 	res := &StructuralBuildResult{
 		OutputPath:        outPath,
@@ -1094,7 +1165,8 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 		Verified:          true,
 		CompletedAt:       time.Now().Format(time.RFC3339),
 	}
-	reportPath := filepath.Join(cleanOutDir, "payload-structure-report.json")
+	stem := strings.TrimSuffix(filepath.Base(outPath), filepath.Ext(outPath))
+	reportPath := filepath.Join(cleanOutDir, stem+"-structure-report.json")
 	res.ReportJSONPath = reportPath
 	if raw, jErr := json.MarshalIndent(res, "", "  "); jErr == nil {
 		_ = os.WriteFile(reportPath, raw, 0o644)
@@ -1103,6 +1175,31 @@ func BuildStructuralPayload(ctx context.Context, partitionPaths []string, outDir
 		progress(100, "payload.bin 结构生成与回读校验完成（无厂商签名）")
 	}
 	return res, nil
+}
+
+func reserveUniquePayloadOutput(dir, stem, ext string) (string, error) {
+	tryClaim := func(name string) (string, bool, error) {
+		cand := filepath.Join(dir, name)
+		f, err := os.OpenFile(cand, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_ = f.Close()
+			return cand, true, nil
+		}
+		if os.IsExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if p, ok, err := tryClaim(stem + ext); err != nil || ok {
+		return p, err
+	}
+	for n := 2; n < 10000; n++ {
+		if p, ok, err := tryClaim(fmt.Sprintf("%s_%d%s", stem, n, ext)); err != nil || ok {
+			return p, err
+		}
+	}
+	p, _, err := tryClaim(fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext))
+	return p, err
 }
 
 func renderExtractMarkdown(rep *ExtractReport) string {

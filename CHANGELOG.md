@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.6] - 2026-12-29
+
+### Fixed
+- **v2.0.4 修复任务单第二批（2.1–2.11：防数据丢失 / 删错文件 / 假成功）**：
+  - **2.1 快照恢复目标路径越界与半回滚防护（条目20 / 新8）**：`SnapshotStore.Restore` / `RestoreSingleFile` 强制由调用方传入看板工作树根目录白名单 `allowedRoots`；拒绝 `boardID`/`snapID` 目录穿越；全量预检所有条目的目标路径（含父目录符号链接解析）与备份文件后才落盘；执行期先暂存撤销备份，任一步失败自动回滚已恢复文件并明确报告结果。
+  - **2.2 导出脚本全量转义防注入（条目22 / 新7）**：`ExportFastbootFolderWithOptions` 生成的全部 6 份脚本（`flash_all` / `flash_inactive_slot` / `rollback_original` `.bat` & `.sh`）统一对分区名与镜像文件名做完整引用与转义（sh 单引号转义、bat 移除 `EnableDelayedExpansion` 并双写 `%` + 引号包裹）。
+  - **2.3 `persistBoard` 保存失败显式中止与报错（条目27 残留）**：`submitPortingExecution` 全部 8 处 `persistBoard` 调用点均处理返回值，初始/中间/最终保存失败立即中止并报失败，附加 `defer` 兜底避免磁盘残留 `Running=true`。
+  - **2.4 精简删除卡快照记录失败中止删除（条目23 残留）**：`CardModifyDebloat` 删本体模式不再用 `_ =` 吞掉 `RecordBeforeWrite` 错误，`SnapshotStore.Restore` 不再吞 `Commit` 错误。
+  - **2.5 新建运行中断点受保护且删除原子化（条目28 残留）**：新建 `scheme_run` 与 `payload_extract` 检查点时立即登记 `activeCheckpoints` 并在结束时释放；`DeleteTaskCheckpoint` 在同一把 `cpMu` 锁内原子完成检查与删除。
+  - **2.6 断点续做目录产物清单完整性校验（条目32）**：新增 `dirInventoryDigest` 记录目录全部文件清单、体积与首尾哈希摘要（`dir:<sha256>`）写入检查点，续做时不再因目录仅非空而误跳过残缺工作树。
+  - **2.7 `payload` 操作输出过短与分块溢出校验（条目35 / 新11）**：`extentWriter` 累计追踪已写与溢出字节并在 op 结束后调用 `validateExactLength`（本地与远程提取路径同步接入），过短或分块小写溢出立即中止且清理残缺镜像。
+  - **2.8 `sdat` 双文件事务落盘与 64 MiB 边界修正（条目37 残留）**：`ConvertImgToSdat` 覆盖既有 `.new.dat` 前先暂存旧文件，第二步重命名 `transfer.list` 失败时自动回滚恢复旧 `.new.dat` 保持配对完好；`parseTransferListReader` 精确支持恰好 64 MiB 上限。
+  - **2.9 结构 `payload.bin` 拒绝覆盖输入与防并发临时文件碰撞（条目44 残留）**：`BuildStructuralPayload` 拒绝输出路径与输入相同，改用 `os.CreateTemp` 与 `O_CREATE|O_EXCL` 原子分配唯一输出路径，并发构建同目录互不干扰。
+  - **2.10 移除非原子 `allocateUniquePath`（条目26 残留）**：`scheme_runner.go` 全部 4 处剩余调用点（`fastboot_script`、`fastboot_tgz`、`sign_avb` footer/vbmeta）统一改用 `allocateUniqueDir` 与 `reserveUniqueFilePath`（`O_CREATE|O_EXCL`），并删除旧 `allocateUniquePath`。
+  - **2.11 EROFS 暂存防固定名劫持与跨卷安全迁移（新18）**：新增 [erofs_staging.go](internal/core/imgengine/erofs_staging.go)，改用同盘随机暂存目录（不再使用固定 `C:\of-etmp`）并校验非符号链接/联接点；迁移前先将原 `workDir` 备份移位，跨卷 `Rename` 失败自动回退安全递归复制，复制失败自动恢复原 `workDir`。
+
 ## [2.0.5] - 2026-12-29
 
 ### Fixed

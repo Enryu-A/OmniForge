@@ -1197,29 +1197,51 @@ func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName 
 		base string
 	}
 	entries := make([]partImg, 0, len(imagePaths))
-	escapeBatArg := func(s string) string {
+	escapeBatQuoted := func(s string) string {
+		// Inside double-quoted Windows .bat arguments (with delayed expansion OFF), doubling '%'
+		// prevents %VAR% expansion while double quotes neutralize spaces, ';', '&', '|', '<', '>', '^', '(', ')'.
 		s = strings.ReplaceAll(s, "%", "%%")
 		s = strings.ReplaceAll(s, "\r", "")
 		s = strings.ReplaceAll(s, "\n", "")
 		return s
 	}
+	isSimpleBatToken := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for _, r := range s {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	formatBatPartWithSuffix := func(part, suffix string) string {
+		if isSimpleBatToken(part) {
+			return part + suffix
+		}
+		return `"` + escapeBatQuoted(part) + suffix + `"`
+	}
 	hasSuper := false
 	for _, img := range imagePaths {
 		base := filepath.Base(img)
-		if strings.ContainsAny(base, "&|<>^\"`$") {
-			return "", apperr.New(apperr.CodeInvalidPath, "导出镜像文件名包含不安全的 Shell 特殊字符，已阻止生成脚本。", base)
+		if base == "" || base == "." || base == ".." || !filepath.IsLocal(base) || strings.ContainsAny(base, "\"\r\n\x00/\\") {
+			return "", apperr.New(apperr.CodeInvalidPath, "导出镜像文件名包含非法控制字符或引号，已阻止生成脚本。", base)
 		}
 		part := normalizePartName(base)
+		if strings.ContainsAny(part, "\"\r\n\x00/\\") {
+			return "", apperr.New(apperr.CodeInvalidPath, "导出分区名称包含非法控制字符或引号，已阻止生成脚本。", part)
+		}
 		if err := copyFileSimple(img, filepath.Join(imgDir, base)); err != nil {
 			return "", err
 		}
 		entries = append(entries, partImg{part: part, base: base})
-		safeBase := escapeBatArg(base)
+		safeBase := escapeBatQuoted(base)
 		if part == "super" {
 			hasSuper = true
 			fmt.Fprintf(&bat, "fastboot flash super \"%%~dp0images\\%s\" || exit /b 1\r\n", safeBase)
 		} else {
-			fmt.Fprintf(&bat, "fastboot %%SLOT_FLAG%%flash %s%%SLOT_SUFFIX%% \"%%~dp0images\\%s\" || exit /b 1\r\n", part, safeBase)
+			fmt.Fprintf(&bat, "fastboot %%SLOT_FLAG%%flash %s \"%%~dp0images\\%s\" || exit /b 1\r\n", formatBatPartWithSuffix(part, "%SLOT_SUFFIX%"), safeBase)
 		}
 		fmt.Fprintf(&sh, "flash_fb %s %s\n", shellSingleQuote(part), shellSingleQuote(base))
 	}
@@ -1238,7 +1260,7 @@ func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName 
 		var inBat, inSh, rbBat, rbSh strings.Builder
 
 		inBat.WriteString("@echo off\r\n")
-		inBat.WriteString("setlocal EnableDelayedExpansion\r\n")
+		inBat.WriteString("setlocal\r\n")
 		fmt.Fprintf(&inBat, "rem OmniForge A/B Inactive-Slot Safe Flasher: %s\r\n", safeBatBoard)
 		inBat.WriteString("rem Detects current active slot and flashes ONLY the opposite slot so your working slot remains intact.\r\n")
 		if hasSuper {
@@ -1257,10 +1279,11 @@ func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName 
 		inBat.WriteString(")\r\n")
 		inBat.WriteString("echo Current active slot: _%CUR_SLOT%  ^|  Safe target (inactive) slot: _%TARGET_SLOT%\r\n")
 		for _, e := range entries {
+			safeBase := escapeBatQuoted(e.base)
 			if e.part == "super" {
-				fmt.Fprintf(&inBat, "fastboot flash super \"%%~dp0images\\%s\" || exit /b 1\r\n", e.base)
+				fmt.Fprintf(&inBat, "fastboot flash super \"%%~dp0images\\%s\" || exit /b 1\r\n", safeBase)
 			} else {
-				fmt.Fprintf(&inBat, "fastboot flash %s_%%TARGET_SLOT%% \"%%~dp0images\\%s\" || exit /b 1\r\n", e.part, e.base)
+				fmt.Fprintf(&inBat, "fastboot flash %s \"%%~dp0images\\%s\" || exit /b 1\r\n", formatBatPartWithSuffix(e.part, "_%TARGET_SLOT%"), safeBase)
 			}
 		}
 		inBat.WriteString("fastboot set_active %TARGET_SLOT% || exit /b 1\r\n")
@@ -1288,7 +1311,7 @@ func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName 
 			if e.part == "super" {
 				fmt.Fprintf(&inSh, "fastboot flash super \"$SCRIPT_DIR/images/\"%s || exit 1\n", shellSingleQuote(e.base))
 			} else {
-				fmt.Fprintf(&inSh, "fastboot flash %s_${TARGET_SLOT} \"$SCRIPT_DIR/images/\"%s || exit 1\n", e.part, shellSingleQuote(e.base))
+				fmt.Fprintf(&inSh, "fastboot flash %s\"_${TARGET_SLOT}\" \"$SCRIPT_DIR/images/\"%s || exit 1\n", shellSingleQuote(e.part), shellSingleQuote(e.base))
 			}
 		}
 		inSh.WriteString("fastboot set_active \"$TARGET_SLOT\" || exit 1\n")
@@ -1317,7 +1340,8 @@ func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName 
 		rbBat.WriteString("  exit /b 1\r\n")
 		rbBat.WriteString(")\r\n")
 		for _, e := range entries {
-			fmt.Fprintf(&rbBat, "if exist \"%%~dp0backup_images\\%s\" fastboot flash %s \"%%~dp0backup_images\\%s\" || exit /b 1\r\n", e.base, e.part, e.base)
+			safeBase := escapeBatQuoted(e.base)
+			fmt.Fprintf(&rbBat, "if exist \"%%~dp0backup_images\\%s\" fastboot flash %s \"%%~dp0backup_images\\%s\" || exit /b 1\r\n", safeBase, formatBatPartWithSuffix(e.part, ""), safeBase)
 		}
 		rbBat.WriteString("fastboot reboot\r\n")
 		rbBat.WriteString("endlocal\r\n")

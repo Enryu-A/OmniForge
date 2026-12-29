@@ -439,7 +439,9 @@ pipeline:
 	}
 
 	// Test multi-step same-file resume verification (resolveVerifiedSchemeSteps):
-	propFile := filepath.Join(root, "build.prop")
+	workDir := filepath.Join(root, "work")
+	_ = os.MkdirAll(workDir, 0o755)
+	propFile := filepath.Join(workDir, "build.prop")
 	v1 := []byte("ro.a=1\n")
 	v2 := []byte("ro.a=1\nro.b=2\n")
 	_ = os.WriteFile(propFile, v2, 0o644)
@@ -448,8 +450,10 @@ pipeline:
 	h1 := hex.EncodeToString(sum1[:])
 	h2 := hex.EncodeToString(sum2[:])
 
+	dirBytes, dirDigest, _ := dirInventoryDigest(workDir)
+	dirSHA := "dir:" + dirDigest
 	stepsIntact := []checkpoint.StepRecord{
-		{Key: "step-01-unpack_image", Status: checkpoint.StepCompleted, OutputPath: root},
+		{Key: "step-01-unpack_image", Status: checkpoint.StepCompleted, OutputPath: workDir, BytesWritten: dirBytes, SHA256: dirSHA},
 		{Key: "step-02-edit_prop", Status: checkpoint.StepCompleted, OutputPath: propFile, BytesWritten: int64(len(v1)), SHA256: h1},
 		{Key: "step-03-edit_prop", Status: checkpoint.StepCompleted, OutputPath: propFile, BytesWritten: int64(len(v2)), SHA256: h2},
 		{Key: "step-04-repack_image", Status: checkpoint.StepFailed},
@@ -465,7 +469,7 @@ pipeline:
 	// Now corrupt build.prop externally -> BOTH step-02 and step-03 (and any subsequent completed step) must be invalidated!
 	_ = os.WriteFile(propFile, []byte("TAMPERED\n"), 0o644)
 	stepsTampered := []checkpoint.StepRecord{
-		{Key: "step-01-unpack_image", Status: checkpoint.StepCompleted, OutputPath: root},
+		{Key: "step-01-unpack_image", Status: checkpoint.StepCompleted, OutputPath: workDir, BytesWritten: dirBytes, SHA256: dirSHA},
 		{Key: "step-02-edit_prop", Status: checkpoint.StepCompleted, OutputPath: propFile, BytesWritten: int64(len(v1)), SHA256: h1},
 		{Key: "step-03-edit_prop", Status: checkpoint.StepCompleted, OutputPath: propFile, BytesWritten: int64(len(v2)), SHA256: h2},
 		{Key: "step-04-run_command", Status: checkpoint.StepCompleted},

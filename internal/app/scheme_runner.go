@@ -270,6 +270,7 @@ func (s *Service) executeSchemePipelineInline(ctx context.Context, rep taskqueue
 	var (
 		runOutDir         string
 		cpID              = resumeCPID
+		ownedCPTok        = resumeTok
 		initialState      *scheme.PipelineState
 		verifiedCompleted = make(map[string]checkpoint.StepRecord)
 		finished          = false
@@ -278,8 +279,8 @@ func (s *Service) executeSchemePipelineInline(ctx context.Context, rep taskqueue
 		if !finished && cpID != "" {
 			s.rollbackCheckpointToInterrupted(cpID, "方案管线任务中断，已恢复为可续做状态")
 		}
-		if resumeCPID != "" {
-			s.releaseCheckpoint(resumeCPID, resumeTok)
+		if cpID != "" && ownedCPTok != 0 {
+			s.releaseCheckpoint(cpID, ownedCPTok)
 		}
 	}()
 
@@ -354,6 +355,10 @@ func (s *Service) executeSchemePipelineInline(ctx context.Context, rep taskqueue
 		if s.checkpoints != nil {
 			initSteps := initialSchemeCheckpointSteps(doc.Pipeline, partitions)
 			cpID = fmt.Sprintf("cp-scheme-%d", time.Now().UnixNano())
+			if tok, ok := s.claimCheckpoint(cpID); ok {
+				ownedCPTok = tok
+				s.markCheckpointStarted(cpID, ownedCPTok)
+			}
 			cp := &checkpoint.TaskCheckpoint{
 				SchemaVersion: checkpoint.SchemaVersion,
 				ID:            cpID,
@@ -435,10 +440,17 @@ func (s *Service) executeSchemePipelineInline(ctx context.Context, rep taskqueue
 						st.ErrorMessage = ""
 						if len(artifacts) > 0 {
 							st.OutputPath = artifacts[0]
-							if fi, sErr := os.Stat(artifacts[0]); sErr == nil && !fi.IsDir() {
-								st.BytesWritten = fi.Size()
-								if sum, hOk := fileSHA256(artifacts[0]); hOk {
-									st.SHA256 = sum
+							if fi, sErr := os.Stat(artifacts[0]); sErr == nil {
+								if fi.IsDir() {
+									if totalBytes, dirHash, dOk := dirInventoryDigest(artifacts[0]); dOk {
+										st.BytesWritten = totalBytes
+										st.SHA256 = "dir:" + dirHash
+									}
+								} else {
+									st.BytesWritten = fi.Size()
+									if sum, hOk := fileSHA256(artifacts[0]); hOk {
+										st.SHA256 = sum
+									}
 								}
 							}
 						}
@@ -446,6 +458,31 @@ func (s *Service) executeSchemePipelineInline(ctx context.Context, rep taskqueue
 				})
 				if mErr != nil {
 					s.logger.Warn("checkpoint", apperr.CodeStateSaveFailed, "更新方案管线步骤检查点失败", mErr.Error())
+				} else if hErr == nil && len(artifacts) > 0 {
+					// If this completed step legitimately mutated a file inside an earlier completed
+					// directory artifact (e.g. edit_prop modifying build.prop inside unpack_image's workDir),
+					// refresh the parent directory's completion inventory digest so resume stays accurate.
+					if cpCur, gErr := s.checkpoints.Get(cpID); gErr == nil && cpCur != nil {
+						artNorm := pathIdentity(artifacts[0])
+						updatedParent := false
+						for idx := range cpCur.Steps {
+							prev := &cpCur.Steps[idx]
+							if prev.Key == stepKey || prev.Status != checkpoint.StepCompleted || !strings.HasPrefix(prev.SHA256, "dir:") {
+								continue
+							}
+							dirNorm := pathIdentity(prev.OutputPath)
+							if dirNorm != "" && strings.HasPrefix(artNorm, dirNorm+string(filepath.Separator)) {
+								if totalBytes, dirHash, dOk := dirInventoryDigest(prev.OutputPath); dOk {
+									prev.BytesWritten = totalBytes
+									prev.SHA256 = "dir:" + dirHash
+									updatedParent = true
+								}
+							}
+						}
+						if updatedParent {
+							_ = s.checkpoints.Save(cpCur)
+						}
+					}
 				}
 			}
 		},
@@ -1101,18 +1138,28 @@ func (s *Service) execSchemeRepackPackage(ctx context.Context, cfg settings.Glob
 			Format:       "script",
 			FallbackStem: filepath.Base(pkgPath),
 		}, time.Now())
-		pkgDir := allocateUniquePath(pkgBaseDir, stem, "")
-		stageDir := pkgDir + ".stage"
-		_ = os.RemoveAll(stageDir)
-		res, rErr := fastboot.ExportScriptPackage(ctx, preview, replacements, stageDir, anchor, nil)
+		pkgDir, aErr := allocateUniqueDir(pkgBaseDir, stem)
+		if aErr != nil {
+			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法原子分配唯一 fastboot 导出目录。", pkgBaseDir, aErr)
+		}
+		stageTmp, stErr := os.MkdirTemp(pkgBaseDir, ".fb-stage-*")
+		if stErr != nil {
+			_ = os.RemoveAll(pkgDir)
+			return "", nil, stErr
+		}
+		_ = os.Remove(stageTmp)
+		res, rErr := fastboot.ExportScriptPackage(ctx, preview, replacements, stageTmp, anchor, nil)
 		if rErr != nil {
-			_ = os.RemoveAll(stageDir)
+			_ = os.RemoveAll(stageTmp)
+			_ = os.RemoveAll(pkgDir)
 			return "", nil, rErr
 		}
-		if err := os.Rename(stageDir, pkgDir); err != nil {
-			_ = os.RemoveAll(stageDir)
-			return "", nil, err
+		if mvErr := moveDirEntriesInto(stageTmp, pkgDir); mvErr != nil {
+			_ = os.RemoveAll(stageTmp)
+			_ = os.RemoveAll(pkgDir)
+			return "", nil, mvErr
 		}
+		_ = os.RemoveAll(stageTmp)
 		sctx.State.RepackedPackagePath = pkgDir
 		sctx.State.RepackedPackageFormat = "fastboot_script"
 		return fmt.Sprintf("整包 fastboot 脚本包回打包通过回读校验（替换 %d 分区 · 保留 %d 脚本 · 核验 %d 成员）",
@@ -1126,16 +1173,27 @@ func (s *Service) execSchemeRepackPackage(ctx context.Context, cfg settings.Glob
 			Format:       "tgz",
 			FallbackStem: filepath.Base(pkgPath),
 		}, time.Now())
-		outTgz := allocateUniquePath(pkgBaseDir, stem, ".tgz")
-		stageTgz := outTgz + ".tmp"
+		outTgz, aErr := reserveUniqueFilePath(pkgBaseDir, stem, ".tgz")
+		if aErr != nil {
+			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法原子分配唯一 fastboot tgz 输出路径。", pkgBaseDir, aErr)
+		}
+		stageFile, sErr := os.CreateTemp(pkgBaseDir, ".fb-tgz-*.tmp")
+		if sErr != nil {
+			_ = os.Remove(outTgz)
+			return "", nil, sErr
+		}
+		stageTgz := stageFile.Name()
+		_ = stageFile.Close()
 		_ = os.Remove(stageTgz)
 		res, rErr := fastboot.Repack(ctx, preview, replacements, stageTgz, compression, anchor, nil)
 		if rErr != nil {
 			_ = os.Remove(stageTgz)
+			_ = os.Remove(outTgz)
 			return "", nil, rErr
 		}
 		if err := os.Rename(stageTgz, outTgz); err != nil {
 			_ = os.Remove(stageTgz)
+			_ = os.Remove(outTgz)
 			return "", nil, err
 		}
 		sctx.State.RepackedPackagePath = outTgz
@@ -1791,7 +1849,15 @@ func (s *Service) execSchemeSignAVB(ctx context.Context, sctx *scheme.StepContex
 			if templatePath == "" {
 				return "", nil, apperr.New(apperr.CodeFileNotFound, fmt.Sprintf("sign_avb 缺少分区 %s 的原始 AVB Footer 模板镜像。", slot.Partition), slot.Partition)
 			}
-			outImg := allocateUniquePath(outDir, slot.Partition+"-signed", ".img")
+			outImg, aErr := reserveUniqueFilePath(outDir, slot.Partition+"-signed", ".img")
+			if aErr != nil {
+				return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法原子分配签名输出路径。", outDir, aErr)
+			}
+			stageImg, stErr := makeUnclaimedStagePath(outDir, ".avb-stage-*.img")
+			if stErr != nil {
+				_ = os.Remove(outImg)
+				return "", nil, stErr
+			}
 			wantSparse := strings.EqualFold(strings.TrimSpace(sctx.ResolvedParams["sparse"]), "true")
 			if !wantSparse {
 				if insp, iErr := avb.InspectImage(ctx, templatePath); iErr == nil && insp.Sparse {
@@ -1800,12 +1866,19 @@ func (s *Service) execSchemeSignAVB(ctx context.Context, sctx *scheme.StepContex
 			}
 			var signErr error
 			if wantSparse {
-				_, signErr = avb.SignSparseFooter(ctx, templatePath, slot.RepackedImage, keyPath, keySHA, outImg, nil)
+				_, signErr = avb.SignSparseFooter(ctx, templatePath, slot.RepackedImage, keyPath, keySHA, stageImg, nil)
 			} else {
-				_, signErr = avb.SignHashFooter(ctx, templatePath, slot.RepackedImage, keyPath, keySHA, outImg, nil)
+				_, signErr = avb.SignHashFooter(ctx, templatePath, slot.RepackedImage, keyPath, keySHA, stageImg, nil)
 			}
 			if signErr != nil {
+				_ = os.Remove(stageImg)
+				_ = os.Remove(outImg)
 				return "", nil, signErr
+			}
+			if mvErr := os.Rename(stageImg, outImg); mvErr != nil {
+				_ = os.Remove(stageImg)
+				_ = os.Remove(outImg)
+				return "", nil, mvErr
 			}
 			// Update slot RepackedImage so downstream repack_package / export uses the signed image.
 			oldRepacked := slot.RepackedImage
@@ -1850,7 +1923,15 @@ func (s *Service) execSchemeSignAVB(ctx context.Context, sctx *scheme.StepContex
 		if partName == "" {
 			partName = "vbmeta"
 		}
-		outImg := allocateUniquePath(outDir, partName, ".img")
+		outImg, aErr := reserveUniqueFilePath(outDir, partName, ".img")
+		if aErr != nil {
+			return "", nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法原子分配 vbmeta 签名输出路径。", outDir, aErr)
+		}
+		stageImg, stErr := makeUnclaimedStagePath(outDir, ".avb-stage-*.img")
+		if stErr != nil {
+			_ = os.Remove(outImg)
+			return "", nil, stErr
+		}
 
 		var (
 			signRes avb.SignResult
@@ -1858,7 +1939,7 @@ func (s *Service) execSchemeSignAVB(ctx context.Context, sctx *scheme.StepContex
 		)
 		targetPart := strings.TrimSpace(sctx.ResolvedParams["partition"])
 		if hasFlags {
-			signRes, signErr = avb.SignStandaloneWithFlags(ctx, vbSource, keyPath, keySHA, flagsVal, outImg, nil)
+			signRes, signErr = avb.SignStandaloneWithFlags(ctx, vbSource, keyPath, keySHA, flagsVal, stageImg, nil)
 		} else if targetPart != "" {
 			var replImg string
 			if slot, ok := sctx.State.PartitionSlots[targetPart]; ok && strings.TrimSpace(slot.RepackedImage) != "" {
@@ -1867,14 +1948,23 @@ func (s *Service) execSchemeSignAVB(ctx context.Context, sctx *scheme.StepContex
 				replImg = p
 			}
 			if replImg == "" {
+				_ = os.Remove(stageImg)
+				_ = os.Remove(outImg)
 				return "", nil, apperr.New(apperr.CodeFileNotFound, fmt.Sprintf("sign_avb 未找到分区 %s 的替换镜像以更新 vbmeta 摘要。", targetPart), targetPart)
 			}
-			signRes, signErr = avb.SignWithPartitionHash(ctx, vbSource, targetPart, replImg, keyPath, keySHA, outImg, nil)
+			signRes, signErr = avb.SignWithPartitionHash(ctx, vbSource, targetPart, replImg, keyPath, keySHA, stageImg, nil)
 		} else {
-			signRes, signErr = avb.SignStandalone(ctx, vbSource, keyPath, keySHA, outImg, nil)
+			signRes, signErr = avb.SignStandalone(ctx, vbSource, keyPath, keySHA, stageImg, nil)
 		}
 		if signErr != nil {
+			_ = os.Remove(stageImg)
+			_ = os.Remove(outImg)
 			return "", nil, signErr
+		}
+		if mvErr := os.Rename(stageImg, outImg); mvErr != nil {
+			_ = os.Remove(stageImg)
+			_ = os.Remove(outImg)
+			return "", nil, mvErr
 		}
 
 		if sctx.State.PackageImages == nil {
@@ -2192,14 +2282,91 @@ func stepProducesPipelineState(stepKey string) bool {
 		strings.Contains(stepKey, "-inject_root")
 }
 
+func dirInventoryDigest(dir string) (int64, string, bool) {
+	cleanDir := filepath.Clean(dir)
+	type fileRec struct {
+		rel  string
+		size int64
+		hash string
+	}
+	var recs []fileRec
+	var totalBytes int64
+	err := filepath.WalkDir(cleanDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rErr := filepath.Rel(cleanDir, p)
+		if rErr != nil {
+			return rErr
+		}
+		rel = filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(p)
+			recs = append(recs, fileRec{rel: rel, size: -1, hash: "sym:" + target})
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return iErr
+		}
+		sz := info.Size()
+		totalBytes += sz
+		var edgeHash string
+		if f, oErr := os.Open(p); oErr == nil {
+			h := sha256.New()
+			if sz <= 64<<10 {
+				_, _ = io.Copy(h, io.LimitReader(f, 64<<10))
+			} else {
+				var buf [4096]byte
+				if n, _ := f.ReadAt(buf[:], 0); n > 0 {
+					_, _ = h.Write(buf[:n])
+				}
+				if n, _ := f.ReadAt(buf[:], sz-int64(len(buf))); n > 0 {
+					_, _ = h.Write(buf[:n])
+				}
+			}
+			_ = f.Close()
+			edgeHash = hex.EncodeToString(h.Sum(nil)[:8])
+		}
+		recs = append(recs, fileRec{rel: rel, size: sz, hash: edgeHash})
+		return nil
+	})
+	if err != nil || len(recs) == 0 {
+		return 0, "", false
+	}
+	slices.SortFunc(recs, func(a, b fileRec) int {
+		return strings.Compare(a.rel, b.rel)
+	})
+	h := sha256.New()
+	fmt.Fprintf(h, "count=%d\n", len(recs))
+	for _, r := range recs {
+		fmt.Fprintf(h, "%s|%d|%s\n", r.rel, r.size, r.hash)
+	}
+	return totalBytes, hex.EncodeToString(h.Sum(nil)), true
+}
+
 func schemeArtifactIntact(path string, expectedSize int64, expectedSHA string) bool {
 	fi, err := os.Stat(filepath.Clean(path))
 	if err != nil {
 		return false
 	}
 	if fi.IsDir() {
-		entries, rErr := os.ReadDir(filepath.Clean(path))
-		return rErr == nil && len(entries) > 0
+		// Directory artifacts must have a verified completion inventory digest recorded on completion;
+		// merely checking non-empty would falsely skip truncated/partial worktrees.
+		if !strings.HasPrefix(expectedSHA, "dir:") {
+			return false
+		}
+		actualBytes, actualHash, ok := dirInventoryDigest(path)
+		if !ok {
+			return false
+		}
+		if expectedSize > 0 && actualBytes != expectedSize {
+			return false
+		}
+		return strings.EqualFold("dir:"+actualHash, expectedSHA)
 	}
 	if expectedSize > 0 && fi.Size() != expectedSize {
 		return false
@@ -2373,20 +2540,42 @@ func resolveScriptPackageMemberPath(pkgPath string, state *scheme.PipelineState,
 	return found
 }
 
-// allocateUniquePath returns a collision-free file or directory path inside dir so multi-partition
-// or repeated exports never silently overwrite existing files.
-func allocateUniquePath(dir, stem, ext string) string {
-	candidate := filepath.Join(dir, stem+ext)
-	if _, err := os.Lstat(candidate); os.IsNotExist(err) {
-		return candidate
+// reserveUniqueFilePath atomically claims a unique file path using O_CREATE|O_EXCL so concurrent
+// repack/sign/export tasks can never race and overwrite each other's output.
+func reserveUniqueFilePath(dir, stem, ext string) (string, error) {
+	f, path, err := createUniqueFile(dir, stem, ext)
+	if err != nil {
+		return "", err
 	}
-	for n := 2; n < 10000; n++ {
-		next := filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, n, ext))
-		if _, err := os.Lstat(next); os.IsNotExist(err) {
-			return next
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func makeUnclaimedStagePath(dir, pattern string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	p := f.Name()
+	_ = f.Close()
+	_ = os.Remove(p)
+	return p, nil
+}
+
+func moveDirEntriesInto(srcDir, dstDir string) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if err := os.Rename(filepath.Join(srcDir, ent.Name()), filepath.Join(dstDir, ent.Name())); err != nil {
+			return err
 		}
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext))
+	return nil
 }
 
 func copyDirRecursive(ctx context.Context, srcDir, dstDir string) (int, error) {
