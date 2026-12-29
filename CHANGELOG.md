@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.14] - 2026-12-29
+
+### Fixed
+- **v2.0.9 下一轮修复任务单第五批（5.1–5.2：缓存诚实性与未落盘需求收口）**：
+  - **5.1 线刷包预览缓存升级为全文件流式 SHA-256 指纹**：`internal/core/fastboot/archive.go` 的 `computeArchiveFingerprint` 移除 >64 MiB 32 点抽样，统一对任意大小归档做可取消（1 MiB 分块响应 `ctx.Err()`）的全文件流式 SHA-256 校验，彻底消除抽样间隙盲区；冷 `Inspect`（无同路径/大小/mtime 缓存候选时）跳过前置哈希避免重复读盘，命中候选时通过全文件 SHA-256 精确判定命中或失效。
+  - **5.2 刷机教程文档未内嵌说明**：按用户在本会话早先明确指示（“教程中心就算了，功能全部加上”），未将 `OmniForge-刷机教程提炼.md` 内嵌为界面教程中心；仅落地其中提取的实用工具能力，并在验收报告中明确说明而非静默搁置。
+
 ## [2.0.13] - 2026-12-29
 
 ### Fixed

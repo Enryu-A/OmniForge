@@ -85,23 +85,19 @@ func TestBatch5_1_PreviewCacheInvalidatesOnMiddleByteEditSameSizeMtime(t *testin
 		t.Fatalf("preview cache returned stale SHA256 %s after middle-byte modification with identical size+mtime", prev2.SHA256)
 	}
 
-	// Also verify multi-point stratified sampling mode (> fullHashCacheThresholdBytes) catches middle-byte changes.
-	origThresh := fullHashCacheThresholdBytes
-	fullHashCacheThresholdBytes = 1024
-	defer func() { fullHashCacheThresholdBytes = origThresh }()
-
-	fpB, okB := computeArchiveFingerprint(archivePath, int64(len(bytesB)))
+	// Also verify full streaming fingerprint catches middle-byte changes regardless of threshold.
+	fpB, okB := computeArchiveFingerprint(context.Background(), archivePath, int64(len(bytesB)))
 	if !okB {
 		t.Fatal("computeArchiveFingerprint failed on B")
 	}
 	if err := os.WriteFile(archivePath, bytesA, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fpA, okA := computeArchiveFingerprint(archivePath, int64(len(bytesA)))
+	fpA, okA := computeArchiveFingerprint(context.Background(), archivePath, int64(len(bytesA)))
 	if !okA {
 		t.Fatal("computeArchiveFingerprint failed on A")
 	}
 	if fpA == fpB {
-		t.Fatalf("32-point stratified fingerprint failed to detect middle-byte change")
+		t.Fatalf("full streaming fingerprint failed to detect middle-byte change")
 	}
 }

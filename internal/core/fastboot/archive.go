@@ -34,9 +34,10 @@ const (
 	maxPreviewCacheEntries   = 8
 )
 
-// fullHashCacheThresholdBytes bounds synchronous full-file SHA-256 fingerprinting for preview cache hits;
-// archives above this size use 32-point stratified sampling (head + 30 interior strata + tail, 128 KiB total).
-var fullHashCacheThresholdBytes int64 = 64 << 20
+// fullHashCacheThresholdBytes is retained as a legacy no-op knob for test compatibility;
+// computeArchiveFingerprint always computes a full streaming SHA-256 over the entire archive
+// so no interior byte modification in any sampling gap can ever serve a stale cached preview.
+var fullHashCacheThresholdBytes int64 = 0
 
 var errStopScan = errors.New("stop scan early")
 
@@ -47,8 +48,14 @@ type previewCacheKey struct {
 	fingerprint [32]byte
 }
 
-func computeArchiveFingerprint(path string, size int64) ([32]byte, bool) {
+// computeArchiveFingerprint computes the full streaming SHA-256 of the archive file.
+// Checking ctx cancellation between 1 MiB reads keeps large-file validation responsive while
+// completely eliminating sampling gaps (any single-byte change anywhere in the file invalidates cache).
+func computeArchiveFingerprint(ctx context.Context, path string, size int64) ([32]byte, bool) {
 	var zero [32]byte
+	if ctx != nil && ctx.Err() != nil {
+		return zero, false
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return zero, false
@@ -56,41 +63,41 @@ func computeArchiveFingerprint(path string, size int64) ([32]byte, bool) {
 	defer f.Close()
 
 	h := sha256.New()
-	var sizeBuf [8]byte
-	binary.LittleEndian.PutUint64(sizeBuf[:], uint64(size))
-	_, _ = h.Write(sizeBuf[:])
-
-	if size <= fullHashCacheThresholdBytes {
-		if _, err := io.CopyBuffer(h, f, make([]byte, 256<<10)); err != nil {
+	buf := make([]byte, 1<<20)
+	var readTotal int64
+	for {
+		if ctx != nil && ctx.Err() != nil {
 			return zero, false
 		}
-		var out [32]byte
-		copy(out[:], h.Sum(nil))
-		return out, true
-	}
-
-	const (
-		samplePoints = 32
-		windowBytes  = 4096
-	)
-	var buf [windowBytes]byte
-	maxOff := size - windowBytes
-	if maxOff < 0 {
-		maxOff = 0
-	}
-	for i := 0; i < samplePoints; i++ {
-		off := (maxOff * int64(i)) / int64(samplePoints-1)
-		n, rErr := f.ReadAt(buf[:], off)
-		if rErr != nil && !errors.Is(rErr, io.EOF) {
+		n, rErr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			readTotal += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
 			return zero, false
 		}
-		binary.LittleEndian.PutUint64(sizeBuf[:], uint64(off))
-		_, _ = h.Write(sizeBuf[:])
-		_, _ = h.Write(buf[:n])
+	}
+	if size >= 0 && readTotal != size {
+		return zero, false
 	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out, true
+}
+
+func hasCachedPreviewMeta(path string, size, modNano int64) bool {
+	previewCacheMu.Lock()
+	defer previewCacheMu.Unlock()
+	for _, entry := range previewCache {
+		if entry.key.path == path && entry.key.size == size && entry.key.modNano == modNano {
+			return true
+		}
+	}
+	return false
 }
 
 type previewCacheEntry struct {
@@ -288,16 +295,15 @@ func inspectArchive(ctx context.Context, source, scratch string, progress func(i
 	var preKey previewCacheKey
 	var hasPreStat bool
 	if st, stErr := os.Stat(abs); stErr == nil && st.Mode().IsRegular() {
-		fp, fpOK := computeArchiveFingerprint(abs, st.Size())
-		if fpOK {
-			preKey = previewCacheKey{
-				path:        abs,
-				size:        st.Size(),
-				modNano:     st.ModTime().UnixNano(),
-				fingerprint: fp,
-			}
-			hasPreStat = true
-			if inventory == nil {
+		preKey = previewCacheKey{
+			path:    abs,
+			size:    st.Size(),
+			modNano: st.ModTime().UnixNano(),
+		}
+		hasPreStat = true
+		if inventory == nil && hasCachedPreviewMeta(abs, preKey.size, preKey.modNano) {
+			if fp, fpOK := computeArchiveFingerprint(ctx, abs, preKey.size); fpOK {
+				preKey.fingerprint = fp
 				if cached, hit := getCachedPreview(preKey); hit {
 					if progress != nil {
 						progress(100)
@@ -493,12 +499,16 @@ func inspectArchive(ctx context.Context, source, scratch string, progress func(i
 	if hasPreStat {
 		if postSt, stErr := os.Stat(abs); stErr == nil && postSt.Mode().IsRegular() &&
 			postSt.Size() == preKey.size && postSt.ModTime().UnixNano() == preKey.modNano {
-			if postFP, fpOK := computeArchiveFingerprint(abs, postSt.Size()); fpOK &&
-				postFP == preKey.fingerprint {
-				preview.sourceSize = postSt.Size()
-				preview.sourceModNano = postSt.ModTime().UnixNano()
-				if inventory == nil {
-					putCachedPreview(preKey, preview)
+			if digestBytes, decErr := hex.DecodeString(digest); decErr == nil && len(digestBytes) == 32 {
+				var scannedFP [32]byte
+				copy(scannedFP[:], digestBytes)
+				if postFP, fpOK := computeArchiveFingerprint(ctx, abs, postSt.Size()); fpOK && postFP == scannedFP {
+					preKey.fingerprint = postFP
+					preview.sourceSize = postSt.Size()
+					preview.sourceModNano = postSt.ModTime().UnixNano()
+					if inventory == nil {
+						putCachedPreview(preKey, preview)
+					}
 				}
 			}
 		}
