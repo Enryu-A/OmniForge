@@ -417,17 +417,41 @@ func resolveBrotliBinary(configuredPath string) (string, error) {
 	)
 }
 
+type sdatCappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *sdatCappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len() < c.max {
+		rem := c.max - c.buf.Len()
+		if len(p) <= rem {
+			c.buf.Write(p)
+		} else {
+			c.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func (c *sdatCappedBuffer) String() string {
+	return c.buf.String()
+}
+
 type brotliStreamReader struct {
 	cmd    *exec.Cmd
 	stdout io.ReadCloser
-	stderr bytes.Buffer
+	stderr sdatCappedBuffer
 	closed bool
 }
 
 func startBrotliDecompressStream(ctx context.Context, brotliBin string, src io.Reader) (*brotliStreamReader, error) {
 	cmd := exec.CommandContext(ctx, brotliBin, "-dc")
 	configureHiddenCmd(cmd)
-	bsr := &brotliStreamReader{cmd: cmd}
+	bsr := &brotliStreamReader{
+		cmd:    cmd,
+		stderr: sdatCappedBuffer{max: 16 * 1024},
+	}
 	cmd.Stdin = src
 	cmd.Stderr = &bsr.stderr
 	stdout, err := cmd.StdoutPipe()
@@ -450,8 +474,13 @@ func (b *brotliStreamReader) Close() error {
 		return nil
 	}
 	b.closed = true
-	_, _ = io.Copy(io.Discard, b.stdout)
+	// Bounded drain (64 KiB max) to let clean EOF finish without unbounded memory/CPU waste on malformed streams.
+	const maxDrainBytes = 64 << 10
+	n, _ := io.CopyN(io.Discard, b.stdout, maxDrainBytes+1)
 	_ = b.stdout.Close()
+	if n > maxDrainBytes && b.cmd.Process != nil {
+		_ = b.cmd.Process.Kill()
+	}
 	if err := b.cmd.Wait(); err != nil {
 		return apperr.NewToolError(
 			apperr.CodeToolNonZeroExit,
@@ -835,8 +864,8 @@ func compressFileWithBrotli(ctx context.Context, brotliBin, srcPath, dstPath str
 	configureHiddenCmd(cmd)
 	cmd.Stdin = srcFile
 	cmd.Stdout = tmpFile
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &sdatCappedBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return apperr.NewToolError(apperr.CodeToolNonZeroExit, filepath.Base(brotliBin), nil, "brotli 压缩 .new.dat.br 失败。", stderr.String(), err)
 	}

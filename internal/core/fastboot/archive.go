@@ -567,10 +567,25 @@ func changedArchive(source string) error {
 	return apperr.New(apperr.CodeCorruptedInput, "原线刷包已变化，请重新预览后再操作。", source)
 }
 
+func isSparseTarHeader(hdr *tar.Header) bool {
+	if hdr == nil {
+		return false
+	}
+	if hdr.Typeflag == tar.TypeGNUSparse || hdr.Typeflag == 'S' {
+		return true
+	}
+	for k := range hdr.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return true
+		}
+	}
+	return false
+}
+
 // Archive paths are only identifiers. No directory or link from the archive is created.
 func regularMember(hdr *tar.Header) (string, bool) {
 	name := hdr.Name
-	if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA && hdr.Typeflag != tar.TypeGNUSparse ||
+	if isSparseTarHeader(hdr) || (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA) ||
 		path.IsAbs(name) || strings.ContainsAny(name, "\\:") || slices.Contains(strings.Split(name, "/"), "..") {
 		return "", false
 	}
@@ -762,6 +777,8 @@ func (p *pipelinedHashReader) Digest() string {
 	return p.digest
 }
 
+var maxFastbootTarEntries = 100_000
+
 func scan(ctx context.Context, source string, progress func(int), visit func(*tar.Header, io.Reader) error) (string, error) {
 	file, err := os.Open(source)
 	if err != nil {
@@ -784,6 +801,7 @@ func scan(ctx context.Context, source string, progress func(int), visit func(*ta
 	defer stream.Close()
 	raw := &scanReader{ctx: ctx, source: stream}
 	reader := tar.NewReader(raw)
+	entryCount := 0
 	for {
 		header, err := reader.Next()
 		if err == io.EOF {
@@ -794,6 +812,13 @@ func scan(ctx context.Context, source string, progress func(int), visit func(*ta
 				return "", ctx.Err()
 			}
 			return "", apperr.Wrap(apperr.CodeCorruptedInput, "线刷包的 tar 数据不完整。", source, err)
+		}
+		entryCount++
+		if entryCount > maxFastbootTarEntries {
+			return "", apperr.New(apperr.CodeCorruptedInput, "线刷包 tar 条目数超过安全上限（100000）。", source)
+		}
+		if isSparseTarHeader(header) {
+			return "", apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员，已拦截潜在膨胀攻击。", header.Name)
 		}
 		if err := visit(header, reader); err != nil {
 			if errors.Is(err, errStopScan) {

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
 
 const opsPageSize int64 = 0x200
@@ -93,11 +94,18 @@ func decryptOPSXML(f *os.File, footer *opsFooter, opts KeyOptions) ([]byte, opsM
 	return nil, opsMBox{}, apperr.New(apperr.CodeUnsupportedFormat, "无法使用 OPS MBOX 解密索引 XML（该文件可能不是 OPS 格式）。", "")
 }
 
-func parseOPSXML(xmlBytes []byte) (*ofpXMLDoc, error) {
+func parseOPSXML(ctx context.Context, xmlBytes []byte) (*ofpXMLDoc, error) {
 	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
 	doc := &ofpXMLDoc{}
 	var sectionStack []string
+	var tokenCount int
 	for {
+		tokenCount++
+		if tokenCount&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		tok, err := dec.Token()
 		if err == io.EOF {
 			break
@@ -143,6 +151,9 @@ func parseOPSXML(xmlBytes []byte) (*ofpXMLDoc, error) {
 			if len(sectionStack) >= 2 {
 				section = sectionStack[len(sectionStack)-2]
 			}
+			if len(doc.Entries) >= maxOPPOEntries {
+				return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OPS settings.xml 条目数超过安全上限（%d）。", maxOPPOEntries), "")
+			}
 			doc.Entries = append(doc.Entries, EntryInfo{
 				Section:        section,
 				Label:          attrs["label"],
@@ -187,7 +198,7 @@ func InspectOPS(ctx context.Context, path string, opts KeyOptions) (*InspectResu
 	if err != nil {
 		return nil, err
 	}
-	doc, err := parseOPSXML(xmlBytes)
+	doc, err := parseOPSXML(ctx, xmlBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -233,8 +244,11 @@ func UnpackOPS(ctx context.Context, inputPath, outDir string, opts KeyOptions, p
 	if err != nil {
 		return nil, err
 	}
-	doc, err := parseOPSXML(xmlBytes)
+	doc, err := parseOPSXML(ctx, xmlBytes)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateEntrySpans(ctx, doc.Entries, footer.XMLOffset, "OPS"); err != nil {
 		return nil, err
 	}
 
@@ -243,16 +257,17 @@ func UnpackOPS(ctx context.Context, inputPath, outDir string, opts KeyOptions, p
 		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建 OPS 输出目录。", imagesDir, err)
 	}
 	xmlPath := filepath.Join(cleanOut, "settings.xml")
-	if err := os.WriteFile(xmlPath, xmlBytes, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, xmlPath, xmlBytes, 0o644); err != nil {
 		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法保存解密后的 OPS settings.xml。", xmlPath, err)
 	}
 
 	seenRel := make(map[string]bool, len(doc.Entries))
-	type byteSpan struct{ start, end int64 }
-	var seenSpans []byteSpan
 	var totalBytes int64
 	const maxExtractBytes int64 = 128 * 1024 * 1024 * 1024
 	for i := range doc.Entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		e := &doc.Entries[i]
 		if progress != nil {
 			pct := 10 + 85*float64(i)/float64(max(1, len(doc.Entries)))
@@ -263,27 +278,12 @@ func UnpackOPS(ctx context.Context, inputPath, outDir string, opts KeyOptions, p
 			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OPS 成员存在大小写冲突的重复路径：%s", e.RelativePath), e.RelativePath)
 		}
 		seenRel[lowRel] = true
-		if e.Offset < 0 || e.FileSize < 0 || e.Offset > footer.XMLOffset || e.FileSize > footer.XMLOffset-e.Offset {
-			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OPS 成员 %s 偏移越界。", e.RelativePath), "")
-		}
-		if e.FileSize > 0 {
-			sp := byteSpan{start: e.Offset, end: e.Offset + e.FileSize}
-			for _, prev := range seenSpans {
-				if sp.start < prev.end && prev.start < sp.end {
-					return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OPS 成员 %s 与其他条目区间重叠。", e.RelativePath), e.RelativePath)
-				}
-			}
-			seenSpans = append(seenSpans, sp)
-		}
 		if totalBytes > maxExtractBytes-e.FileSize {
 			return nil, apperr.New(apperr.CodeCorruptedInput, "OPS 解压总大小超过安全上限（128 GiB）。", e.RelativePath)
 		}
 		totalBytes += e.FileSize
 		dest := filepath.Join(imagesDir, filepath.FromSlash(e.RelativePath))
-		if fi, lErr := os.Lstat(dest); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", dest)
-		}
-		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, 0, nil, nil, dest)
+		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, 0, nil, nil, imagesDir, dest)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -319,7 +319,7 @@ func UnpackOPS(ctx context.Context, inputPath, outDir string, opts KeyOptions, p
 		Entries:         doc.Entries,
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, manifestPath, raw, 0o600); err != nil {
 		return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存 OPS 解包清单。", manifestPath, err)
 	}
 	if progress != nil {

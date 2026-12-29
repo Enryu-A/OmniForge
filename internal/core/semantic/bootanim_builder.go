@@ -3,6 +3,7 @@ package semantic
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/draw"
@@ -134,6 +135,10 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 			return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeFileNotFound, "无法读取素材文件。", sp, rErr)
 		}
 		if strings.HasSuffix(strings.ToLower(sp), ".gif") {
+			if vErr := validateGIFBeforeDecode(raw, 4096, 12_000_000, maxFrames); vErr != nil {
+				_ = zw.Close()
+				return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeCorruptedInput, vErr.Error(), sp, vErr)
+			}
 			gCfg, gCfgErr := gif.DecodeConfig(bytes.NewReader(raw))
 			if gCfgErr != nil || gCfg.Width <= 0 || gCfg.Height <= 0 || gCfg.Width > 4096 || gCfg.Height > 4096 || int64(gCfg.Width)*int64(gCfg.Height) > 12_000_000 {
 				_ = zw.Close()
@@ -270,4 +275,107 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 		Summary: fmt.Sprintf("已生成标准 STORE 无压缩 bootanimation.zip（%dx%d @ %dfps，共 %d 帧，%s）%s",
 			width, height, req.FPS, frameCount, sysinfo.FormatBytesHuman(uint64(st.Size())), truncNote),
 	}, nil
+}
+
+// validateGIFBeforeDecode scans the GIF binary structure (Logical Screen Descriptor and every
+// Image Descriptor) with zero pixel allocation to reject crafted oversized frames or frame-count
+// bombs before gif.DecodeAll allocates frame buffers.
+func validateGIFBeforeDecode(raw []byte, maxDim int, maxPixels int64, maxFrameCap int) error {
+	if len(raw) < 13 {
+		return fmt.Errorf("GIF 文件头不完整（长度 %d）", len(raw))
+	}
+	sig := string(raw[:6])
+	if sig != "GIF87a" && sig != "GIF89a" {
+		return fmt.Errorf("无效的 GIF 文件魔数：%q", sig)
+	}
+	screenW := int(binary.LittleEndian.Uint16(raw[6:8]))
+	screenH := int(binary.LittleEndian.Uint16(raw[8:10]))
+	if screenW <= 0 || screenH <= 0 || screenW > maxDim || screenH > maxDim || int64(screenW)*int64(screenH) > maxPixels {
+		return fmt.Errorf("GIF 逻辑屏尺寸异常或超出安全上限（%dx%d，最大 %dx%d）", screenW, screenH, maxDim, maxDim)
+	}
+	pos := 13
+	packed := raw[10]
+	if packed&0x80 != 0 {
+		gctEntries := 1 << ((packed & 0x07) + 1)
+		pos += 3 * gctEntries
+		if pos > len(raw) {
+			return fmt.Errorf("GIF 全局调色板越界")
+		}
+	}
+
+	skipSubBlocks := func() error {
+		for {
+			if pos >= len(raw) {
+				return fmt.Errorf("GIF 子块意外截断")
+			}
+			sz := int(raw[pos])
+			pos++
+			if sz == 0 {
+				return nil
+			}
+			if pos+sz > len(raw) {
+				return fmt.Errorf("GIF 子块长度越界")
+			}
+			pos += sz
+		}
+	}
+
+	frames := 0
+	for pos < len(raw) {
+		introducer := raw[pos]
+		pos++
+		switch introducer {
+		case 0x3B: // Trailer
+			if frames == 0 {
+				return fmt.Errorf("GIF 中不包含任何图像帧")
+			}
+			return nil
+		case 0x21: // Extension block
+			if pos >= len(raw) {
+				return fmt.Errorf("GIF 扩展块意外截断")
+			}
+			pos++ // extension label
+			if err := skipSubBlocks(); err != nil {
+				return err
+			}
+		case 0x2C: // Image Descriptor
+			if pos+9 > len(raw) {
+				return fmt.Errorf("GIF 图像描述符意外截断")
+			}
+			frameW := int(binary.LittleEndian.Uint16(raw[pos+4 : pos+6]))
+			frameH := int(binary.LittleEndian.Uint16(raw[pos+6 : pos+8]))
+			imgPacked := raw[pos+8]
+			pos += 9
+			if frameW <= 0 || frameH <= 0 || frameW > maxDim || frameH > maxDim || int64(frameW)*int64(frameH) > maxPixels {
+				return fmt.Errorf("GIF 第 %d 帧尺寸异常或超出安全上限（%dx%d，最大 %dx%d）", frames+1, frameW, frameH, maxDim, maxDim)
+			}
+			frames++
+			if frames > maxFrameCap {
+				return fmt.Errorf("GIF 帧数超出安全上限（最大 %d 帧）", maxFrameCap)
+			}
+			if imgPacked&0x80 != 0 {
+				lctEntries := 1 << ((imgPacked & 0x07) + 1)
+				pos += 3 * lctEntries
+				if pos > len(raw) {
+					return fmt.Errorf("GIF 局部调色板越界")
+				}
+			}
+			if pos >= len(raw) {
+				return fmt.Errorf("GIF 帧数据缺少 LZW 最小码长")
+			}
+			pos++ // LZW minimum code size
+			if err := skipSubBlocks(); err != nil {
+				return err
+			}
+		case 0x00:
+			// Tolerate stray zero padding bytes between blocks.
+			continue
+		default:
+			return fmt.Errorf("GIF 包含未知块标识 0x%02x", introducer)
+		}
+	}
+	if frames == 0 {
+		return fmt.Errorf("GIF 中不包含任何图像帧")
+	}
+	return nil
 }

@@ -13,7 +13,12 @@ import (
 	"strings"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
+
+// maxRamdiskDiskExtractBytes caps total bytes written to disk when extracting a CPIO ramdisk
+// (hardlinks deduplicated via os.Link do not count twice; fallback copies do).
+var maxRamdiskDiskExtractBytes int64 = 1 << 30 // 1 GiB (overridable in tests)
 
 const (
 	BootMetaFileName       = "boot-meta.json"
@@ -182,7 +187,7 @@ func UnpackToDir(imagePath, outputDir string) (UnpackDirResult, error) {
 		if len(data) == 0 {
 			return nil
 		}
-		if err := os.WriteFile(filepath.Join(cleanOut, name), data, 0o644); err != nil {
+		if err := safepath.WriteFileInRoot(cleanOut, filepath.Join(cleanOut, name), data, 0o644); err != nil {
 			return apperr.Wrap(apperr.CodeImageUnpackFailed, "写入 Boot 分段文件失败。", name, err)
 		}
 		sum := sha256.Sum256(data)
@@ -215,64 +220,13 @@ func UnpackToDir(imagePath, outputDir string) (UnpackDirResult, error) {
 		entries, decErr := DecodeRamdiskEntries(pb.Ramdisk)
 		if decErr == nil && len(entries) > 0 {
 			rdDir := filepath.Join(cleanOut, RamdiskExtractedDir)
-			if err := os.MkdirAll(rdDir, 0o755); err != nil {
-				return UnpackDirResult{}, err
-			}
-			manifest := make([]RamdiskManifestEntry, 0, len(entries))
-			cleanRdDir := filepath.Clean(rdDir)
-			for _, e := range entries {
-				rel, sErr := sanitizeRamdiskRelPath(e.Name)
-				if sErr != nil {
-					return UnpackDirResult{}, sErr
-				}
-				if rel == "" {
-					continue
-				}
-				ftype := e.Mode & cpioModeType
-				targetPath := filepath.Join(cleanRdDir, filepath.FromSlash(rel))
-				if relCheck, rErr := filepath.Rel(cleanRdDir, targetPath); rErr != nil || !filepath.IsLocal(relCheck) {
-					return UnpackDirResult{}, apperr.New(apperr.CodeInvalidPath, "Ramdisk 条目目标路径越出解包目录。", e.Name)
-				}
-				switch ftype {
-				case cpioModeDir:
-					if err := os.MkdirAll(targetPath, 0o755); err != nil {
-						return UnpackDirResult{}, err
-					}
-					manifest = append(manifest, RamdiskManifestEntry{
-						Name: rel, Kind: "dir", Mode: e.Mode, UID: e.UID, GID: e.GID, Ino: e.Ino, Nlink: e.Nlink,
-					})
-				case cpioModeReg:
-					if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-						return UnpackDirResult{}, err
-					}
-					if fi, lErr := os.Lstat(targetPath); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-						return UnpackDirResult{}, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", targetPath)
-					}
-					if err := os.WriteFile(targetPath, e.Data, 0o644); err != nil {
-						return UnpackDirResult{}, err
-					}
-					manifest = append(manifest, RamdiskManifestEntry{
-						Name: rel, Kind: "file", Mode: e.Mode, UID: e.UID, GID: e.GID, Ino: e.Ino, Nlink: e.Nlink,
-					})
-				case cpioModeSymlink:
-					manifest = append(manifest, RamdiskManifestEntry{
-						Name: rel, Kind: "symlink", Mode: e.Mode, UID: e.UID, GID: e.GID, Ino: e.Ino, Nlink: e.Nlink, LinkTarget: string(e.Data),
-					})
-				default:
-					manifest = append(manifest, RamdiskManifestEntry{
-						Name: rel, Kind: "special", Mode: e.Mode, UID: e.UID, GID: e.GID, Ino: e.Ino, Nlink: e.Nlink, RdevMajor: e.RdevMajor, RdevMinor: e.RdevMinor,
-					})
-				}
-			}
-			mBytes, err := json.MarshalIndent(manifest, "", "  ")
-			if err != nil {
-				return UnpackDirResult{}, err
-			}
-			if err := os.WriteFile(filepath.Join(cleanOut, RamdiskManifestName), mBytes, 0o644); err != nil {
-				return UnpackDirResult{}, err
+			manPath := filepath.Join(cleanOut, RamdiskManifestName)
+			cnt, eErr := extractCPIOEntriesToDir(entries, cleanOut, rdDir, manPath)
+			if eErr != nil {
+				return UnpackDirResult{}, eErr
 			}
 			meta.RamdiskExtracted = true
-			meta.RamdiskEntryCount = len(manifest)
+			meta.RamdiskEntryCount = cnt
 			ramdiskDir = rdDir
 		}
 	}
@@ -281,7 +235,7 @@ func UnpackToDir(imagePath, outputDir string) (UnpackDirResult, error) {
 	if err != nil {
 		return UnpackDirResult{}, err
 	}
-	if err := os.WriteFile(filepath.Join(cleanOut, BootMetaFileName), metaBytes, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, filepath.Join(cleanOut, BootMetaFileName), metaBytes, 0o644); err != nil {
 		return UnpackDirResult{}, err
 	}
 	return UnpackDirResult{WorkDir: cleanOut, RamdiskDir: ramdiskDir, Meta: meta}, nil

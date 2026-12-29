@@ -15,11 +15,62 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
+
+// maxOPPOEntries bounds parsed XML/footer entries to prevent memory/CPU amplification on crafted packages.
+var maxOPPOEntries = 50_000
+
+type oppoByteSpan struct {
+	start int64
+	end   int64
+	rel   string
+}
+
+// validateEntrySpans checks entry bounds and detects overlapping byte spans in O(n log n) time
+// while honoring ctx cancellation.
+func validateEntrySpans(ctx context.Context, entries []EntryInfo, maxEnd int64, label string) error {
+	spans := make([]oppoByteSpan, 0, len(entries))
+	for i := range entries {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		e := &entries[i]
+		if e.Offset < 0 || e.FileSize < 0 || (maxEnd >= 0 && (e.Offset > maxEnd || e.FileSize > maxEnd-e.Offset)) {
+			return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("%s 成员 %s 偏移越界。", label, e.RelativePath), fmt.Sprintf("off=%d size=%d max=%d", e.Offset, e.FileSize, maxEnd))
+		}
+		if e.FileSize > 0 {
+			spans = append(spans, oppoByteSpan{start: e.Offset, end: e.Offset + e.FileSize, rel: e.RelativePath})
+		}
+	}
+	if len(spans) <= 1 {
+		return nil
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end < spans[j].end
+	})
+	for i := 1; i < len(spans); i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if spans[i].start < spans[i-1].end {
+			return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("%s 成员 %s 与 %s 数据区间重叠。", label, spans[i].rel, spans[i-1].rel), spans[i].rel)
+		}
+	}
+	return nil
+}
 
 // Format constants for OPPO / OnePlus packages.
 const (
@@ -263,13 +314,20 @@ type ofpXMLDoc struct {
 	Entries     []EntryInfo
 }
 
-func parseOFPQCXML(xmlBytes []byte, pageSize int64) (*ofpXMLDoc, error) {
+func parseOFPQCXML(ctx context.Context, xmlBytes []byte, pageSize int64) (*ofpXMLDoc, error) {
 	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
 	doc := &ofpXMLDoc{}
 	var sectionStack []string
 	seen := make(map[string]int)
+	var tokenCount int
 
 	for {
+		tokenCount++
+		if tokenCount&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		tok, err := dec.Token()
 		if err == io.EOF {
 			break
@@ -346,6 +404,9 @@ func parseOFPQCXML(xmlBytes []byte, pageSize int64) (*ofpXMLDoc, error) {
 			if _, exists := seen[dedupKey]; exists {
 				continue
 			}
+			if len(doc.Entries) >= maxOPPOEntries {
+				return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("ProFile.xml 条目数超过安全上限（%d）。", maxOPPOEntries), "")
+			}
 			seen[dedupKey] = len(doc.Entries)
 			section := "Program"
 			if len(sectionStack) >= 2 {
@@ -413,7 +474,7 @@ func InspectOFPQC(ctx context.Context, path string, opts KeyOptions) (*InspectRe
 	if err != nil {
 		return nil, err
 	}
-	doc, err := parseOFPQCXML(xmlBytes, footer.PageSize)
+	doc, err := parseOFPQCXML(ctx, xmlBytes, footer.PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -440,13 +501,11 @@ func InspectOFPQC(ctx context.Context, path string, opts KeyOptions) (*InspectRe
 
 // streamDecryptEntry extracts one entry from r at [offset, offset+fileSize), decrypting the
 // leading encryptLen bytes with AES-128-CFB and streaming the remainder in fixed 1 MiB chunks.
-func streamDecryptEntry(ctx context.Context, r io.ReaderAt, offset, fileSize, encryptLen int64, key, iv []byte, outPath string) (shaHex, md5Hex string, err error) {
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return "", "", apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建提取目标目录。", outPath, err)
-	}
-	outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+// rootDir confines all parent directory creation and file writes against symlink/junction escapes.
+func streamDecryptEntry(ctx context.Context, r io.ReaderAt, offset, fileSize, encryptLen int64, key, iv []byte, rootDir, outPath string) (shaHex, md5Hex string, err error) {
+	outFile, err := safepath.OpenWriteFileInRoot(rootDir, outPath, 0o644)
 	if err != nil {
-		return "", "", apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建提取输出文件。", outPath, err)
+		return "", "", apperr.Wrap(apperr.CodeInvalidPath, "无法安全创建提取输出文件（目标或其父目录非法）。", outPath, err)
 	}
 	ok := false
 	defer func() {
@@ -533,8 +592,11 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 	if err != nil {
 		return nil, err
 	}
-	doc, err := parseOFPQCXML(xmlBytes, footer.PageSize)
+	doc, err := parseOFPQCXML(ctx, xmlBytes, footer.PageSize)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateEntrySpans(ctx, doc.Entries, footer.XMLOffset, "OFP"); err != nil {
 		return nil, err
 	}
 
@@ -543,17 +605,18 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建解包输出目录。", imagesDir, err)
 	}
 	xmlPath := filepath.Join(cleanOut, "ProFile.xml")
-	if err := os.WriteFile(xmlPath, xmlBytes, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, xmlPath, xmlBytes, 0o644); err != nil {
 		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法保存解密后的 ProFile.xml。", xmlPath, err)
 	}
 
 	hasSuperMap := false
 	seenRel := make(map[string]bool, len(doc.Entries))
-	type byteSpan struct{ start, end int64 }
-	var seenSpans []byteSpan
 	var totalBytes int64
 	const maxExtractBytes int64 = 128 * 1024 * 1024 * 1024 // 128 GiB hard cap
 	for i := range doc.Entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		e := &doc.Entries[i]
 		if progress != nil {
 			pct := 10 + 85*float64(i)/float64(max(1, len(doc.Entries)))
@@ -564,27 +627,12 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OFP 成员存在大小写冲突的重复路径：%s", e.RelativePath), e.RelativePath)
 		}
 		seenRel[lowRel] = true
-		if e.Offset < 0 || e.FileSize < 0 || e.Offset > footer.XMLOffset || e.FileSize > footer.XMLOffset-e.Offset {
-			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OFP 成员 %s 偏移越界。", e.RelativePath), fmt.Sprintf("off=%d size=%d xmlOff=%d", e.Offset, e.FileSize, footer.XMLOffset))
-		}
-		if e.FileSize > 0 {
-			sp := byteSpan{start: e.Offset, end: e.Offset + e.FileSize}
-			for _, prev := range seenSpans {
-				if sp.start < prev.end && prev.start < sp.end {
-					return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("OFP 成员 %s 与其他条目数据区间重叠。", e.RelativePath), e.RelativePath)
-				}
-			}
-			seenSpans = append(seenSpans, sp)
-		}
 		if totalBytes > maxExtractBytes-e.FileSize {
 			return nil, apperr.New(apperr.CodeCorruptedInput, "OFP 解压总大小超过安全上限（128 GiB）。", e.RelativePath)
 		}
 		totalBytes += e.FileSize
 		destPath := filepath.Join(imagesDir, filepath.FromSlash(e.RelativePath))
-		if fi, lErr := os.Lstat(destPath); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", destPath)
-		}
-		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, e.EncryptLength, prof.Key, prof.IV, destPath)
+		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, e.EncryptLength, prof.Key, prof.IV, imagesDir, destPath)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -604,6 +652,13 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 	}
 
 	manifestPath := filepath.Join(cleanOut, "ofp-manifest.json")
+	// Avoid persisting built-in AES keys on disk; only custom user-supplied keys are stored (0600;
+	// note: on Windows NTFS, Unix mode bits do not rewrite DACLs, so built-in keys are omitted entirely).
+	var persistKeyHex, persistIVHex string
+	if strings.EqualFold(prof.Name, "custom") {
+		persistKeyHex = hex.EncodeToString(prof.Key)
+		persistIVHex = hex.EncodeToString(prof.IV)
+	}
 	manifest := &UnpackManifest{
 		SchemaVersion:   1,
 		Format:          FormatOFPQC,
@@ -612,8 +667,8 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 		SourceSHA256:    containerHash,
 		PageSize:        footer.PageSize,
 		KeyProfile:      prof.Name,
-		AESKeyHex:       hex.EncodeToString(prof.Key),
-		AESIVHex:        hex.EncodeToString(prof.IV),
+		AESKeyHex:       persistKeyHex,
+		AESIVHex:        persistIVHex,
 		ProjectName:     doc.ProjectName,
 		XMLRelativePath: "ProFile.xml",
 		ImagesDir:       imagesDir,
@@ -622,7 +677,7 @@ func UnpackOFPQC(ctx context.Context, inputPath, outDir string, opts KeyOptions,
 		Entries:         doc.Entries,
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, manifestPath, raw, 0o600); err != nil {
 		return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存 OFP 解包清单。", manifestPath, err)
 	}
 	if progress != nil {
@@ -855,13 +910,27 @@ func WriteOFPQC(ctx context.Context, projectName string, pageSize int64, prof QC
 
 // RepackOFPQCFromManifest repacks an unpacked Qualcomm OFP directory into a new verified `.ofp`.
 func RepackOFPQCFromManifest(ctx context.Context, unpackedDir string, manifest *UnpackManifest, outDir, outName string, progress ProgressFunc) (*RepackResult, error) {
-	key, err := hex.DecodeString(manifest.AESKeyHex)
-	if err != nil || len(key) == 0 {
-		return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少有效的 AES Key。", manifest.ManifestPath)
-	}
-	iv, err := hex.DecodeString(manifest.AESIVHex)
-	if err != nil || len(iv) != aes.BlockSize {
-		return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少有效的 AES IV。", manifest.ManifestPath)
+	var key, iv []byte
+	if manifest.AESKeyHex != "" || manifest.AESIVHex != "" {
+		var err error
+		key, err = hex.DecodeString(manifest.AESKeyHex)
+		if err != nil || len(key) == 0 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少有效的 AES Key。", manifest.ManifestPath)
+		}
+		iv, err = hex.DecodeString(manifest.AESIVHex)
+		if err != nil || len(iv) != aes.BlockSize {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少有效的 AES IV。", manifest.ManifestPath)
+		}
+	} else {
+		for _, p := range builtinQCProfiles() {
+			if strings.EqualFold(p.Name, manifest.KeyProfile) {
+				key, iv = p.Key, p.IV
+				break
+			}
+		}
+		if len(key) == 0 || len(iv) != aes.BlockSize {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少有效的内置或自定义 AES 密钥。", manifest.ManifestPath)
+		}
 	}
 	imagesDir, err := resolveContainedImagesDir(unpackedDir, manifest.ImagesDir)
 	if err != nil {

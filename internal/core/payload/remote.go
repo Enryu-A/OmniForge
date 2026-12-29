@@ -31,8 +31,9 @@ import (
 const (
 	remoteChunkSize       = 64 << 10 // 64 KiB read-ahead cache block
 	remoteMaxCachedBlocks = 64       // 4 MiB LRU metadata/block cache
-	defaultRemoteTimeout  = 60 * time.Second
 )
+
+var defaultRemoteTimeout = 60 * time.Second
 
 // RemoteExtractRequest configures extracting one or more partitions directly from a remote
 // HTTP/HTTPS OTA ZIP or raw payload.bin URL via HTTP Range requests.
@@ -70,12 +71,13 @@ type cacheBlockEntry struct {
 // httpRangeReaderAt implements io.ReaderAt over an HTTP/HTTPS resource supporting
 // `Range: bytes=start-end`, backed by a thread-safe 64 KiB LRU chunk cache.
 type httpRangeReaderAt struct {
-	ctx          context.Context
-	client       *http.Client
-	rawURL       string
-	size         int64
-	bytesFetched atomic.Int64
-	reqCount     atomic.Int64
+	ctx             context.Context
+	client          *http.Client
+	rawURL          string
+	size            int64
+	readIdleTimeout time.Duration
+	bytesFetched    atomic.Int64
+	reqCount        atomic.Int64
 
 	mu       sync.Mutex
 	lruList  *list.List
@@ -195,16 +197,93 @@ func newHTTPRangeReaderAt(ctx context.Context, rawURL string, timeout time.Durat
 	nProbe, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 16))
 
 	ra := &httpRangeReaderAt{
-		ctx:      ctx,
-		client:   client,
-		rawURL:   validURL,
-		size:     totalSize,
-		lruList:  list.New(),
-		lruItems: make(map[int64]*list.Element, remoteMaxCachedBlocks),
+		ctx:             ctx,
+		client:          client,
+		rawURL:          validURL,
+		size:            totalSize,
+		readIdleTimeout: timeout,
+		lruList:         list.New(),
+		lruItems:        make(map[int64]*list.Element, remoteMaxCachedBlocks),
 	}
 	ra.reqCount.Add(1)
 	ra.bytesFetched.Add(nProbe)
 	return ra, nil
+}
+
+func readFullWithIdleTimeout(ctx context.Context, body io.ReadCloser, buf []byte, idleTimeout time.Duration, cancelReq context.CancelFunc) (int, error) {
+	if idleTimeout <= 0 {
+		idleTimeout = defaultRemoteTimeout
+	}
+	// Cap both per-read idle stall AND overall single-chunk (<=4 MiB) duration so a slow-drip
+	// server sending 1 byte per tick cannot hang extraction indefinitely.
+	maxTotal := idleTimeout * 4
+	if maxTotal < idleTimeout {
+		maxTotal = idleTimeout
+	}
+
+	var timedOut atomic.Bool
+	activityCh := make(chan struct{}, 1)
+	doneCh := make(chan struct{})
+	go func() {
+		idleTimer := time.NewTimer(idleTimeout)
+		totalTimer := time.NewTimer(maxTotal)
+		defer idleTimer.Stop()
+		defer totalTimer.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-ctx.Done():
+				cancelReq()
+				_ = body.Close()
+				return
+			case <-activityCh:
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+				idleTimer.Reset(idleTimeout)
+			case <-idleTimer.C:
+				timedOut.Store(true)
+				cancelReq()
+				_ = body.Close()
+				return
+			case <-totalTimer.C:
+				timedOut.Store(true)
+				cancelReq()
+				_ = body.Close()
+				return
+			}
+		}
+	}()
+	defer close(doneCh)
+
+	total := 0
+	for total < len(buf) {
+		n, err := body.Read(buf[total:])
+		if n > 0 {
+			total += n
+			select {
+			case activityCh <- struct{}{}:
+			default:
+			}
+		}
+		if err != nil {
+			if timedOut.Load() {
+				return total, apperr.New(apperr.CodeCorruptedInput, "远程服务器分段读取空闲超时或慢速滴流，已中止提取。", "")
+			}
+			if err == io.EOF && total == len(buf) {
+				return total, nil
+			}
+			if err == io.EOF {
+				return total, io.ErrUnexpectedEOF
+			}
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
@@ -218,7 +297,10 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 		return nil, io.EOF
 	}
 	wantLen := end - start + 1
-	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.rawURL, nil)
+	reqCtx, cancelReq := context.WithCancel(r.ctx)
+	defer cancelReq()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, r.rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -236,14 +318,23 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 			fmt.Sprintf("range=%d-%d", start, end),
 		)
 	}
-	if cr := strings.TrimSpace(resp.Header.Get("Content-Range")); cr != "" {
-		wantPrefix := fmt.Sprintf("bytes %d-%d/", start, end)
-		if !strings.HasPrefix(strings.ToLower(cr), wantPrefix) {
-			return nil, apperr.New(apperr.CodeCorruptedInput, "远程服务器返回的 Content-Range 与请求区间不符，已中止提取以防镜像损坏。", fmt.Sprintf("want=%s got=%s", wantPrefix, cr))
+	cr := strings.TrimSpace(resp.Header.Get("Content-Range"))
+	if cr == "" {
+		return nil, apperr.New(apperr.CodeCorruptedInput, "远程服务器响应缺少 Content-Range 响应头，已中止提取以防镜像损坏。", fmt.Sprintf("range=%d-%d", start, end))
+	}
+	wantPrefix := fmt.Sprintf("bytes %d-%d/", start, end)
+	lowerCR := strings.ToLower(cr)
+	if !strings.HasPrefix(lowerCR, wantPrefix) {
+		return nil, apperr.New(apperr.CodeCorruptedInput, "远程服务器返回的 Content-Range 与请求区间不符，已中止提取以防镜像损坏。", fmt.Sprintf("want=%s got=%s", wantPrefix, cr))
+	}
+	if totalSuffix := strings.TrimSpace(cr[len(wantPrefix):]); totalSuffix != "*" {
+		if gotTotal, pErr := strconv.ParseInt(totalSuffix, 10, 64); pErr != nil || gotTotal != r.size {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "远程服务器返回的 Content-Range 总大小与探测值不一致，已中止提取。", fmt.Sprintf("wantTotal=%d got=%s", r.size, cr))
 		}
 	}
+
 	buf := make([]byte, wantLen)
-	n, rErr := io.ReadFull(resp.Body, buf)
+	n, rErr := readFullWithIdleTimeout(reqCtx, resp.Body, buf, r.readIdleTimeout, cancelReq)
 	r.reqCount.Add(1)
 	r.bytesFetched.Add(int64(n))
 	if rErr != nil {
@@ -499,7 +590,7 @@ func InspectRemotePayload(ctx context.Context, rawURL string) (PayloadInspection
 	return buildInspectionFromHeader(ra.rawURL, src, ph), nil
 }
 
-func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDataOffset, blockSize int64, pu PartitionUpdate, safeName, imagesDir, xzBin string) (ExtractedPartition, error) {
+func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDataOffset, blockSize int64, pu PartitionUpdate, safeName, imagesDir, xzBin string, budget *payloadWriteBudget) (ExtractedPartition, error) {
 	pStart := time.Now()
 	if blockSize <= 0 {
 		return ExtractedPartition{}, apperr.New(apperr.CodeCorruptedInput, "payload.bin 块大小无效。", "")
@@ -532,6 +623,9 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 	}()
 
 	if declaredSize > 0 {
+		if budget != nil && declaredSize > budget.limit {
+			return ExtractedPartition{}, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("远程分区 %s 声明的体积超过安全上限。", pu.PartitionName), "")
+		}
 		if err := tmpFile.Truncate(declaredSize); err != nil {
 			return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "预分配分区镜像空间失败。", tmpPath, err)
 		}
@@ -552,7 +646,7 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 		}
 		switch op.Type {
 		case OpZero, OpDiscard:
-			if err := zeroExtents(tmpFile, op.DstExtents, blockSize); err != nil {
+			if err := zeroExtents(tmpFile, op.DstExtents, blockSize, budget); err != nil {
 				return ExtractedPartition{}, err
 			}
 			continue
@@ -576,7 +670,7 @@ func extractRemoteSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, 
 				opReader = io.TeeReader(sr, shaChecker.h)
 			}
 
-			ew := newExtentWriter(tmpFile, op.DstExtents, blockSize)
+			ew := newExtentWriter(tmpFile, op.DstExtents, blockSize, budget)
 
 			var decErr error
 			switch op.Type {
@@ -733,11 +827,16 @@ func ExtractRemotePayload(ctx context.Context, req RemoteExtractRequest, progres
 		safeNames[i] = sn
 	}
 
+	if _, err := estimateSelectedPayloadBytes(selected, ph.manifest.BlockSize); err != nil {
+		return ExtractResult{}, err
+	}
+
 	cleanOut := filepath.Clean(req.OutputDir)
 	imagesDir := filepath.Join(cleanOut, "images")
 	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
 		return ExtractResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建远程提取输出目录。", imagesDir, err)
 	}
+	budget := newPayloadWriteBudget(maxTotalPayloadExtractBytes)
 
 	workers := req.Workers
 	if workers <= 0 {
@@ -791,7 +890,7 @@ func ExtractRemotePayload(ctx context.Context, req RemoteExtractRequest, progres
 					return
 				}
 				pu := selected[idx]
-				res, eErr := extractRemoteSinglePartition(runCtx, src.ra, src.size, ph.dataOffset, int64(ph.manifest.BlockSize), pu, safeNames[idx], imagesDir, xzBin)
+				res, eErr := extractRemoteSinglePartition(runCtx, src.ra, src.size, ph.dataOffset, int64(ph.manifest.BlockSize), pu, safeNames[idx], imagesDir, xzBin, budget)
 				if eErr != nil {
 					errOnce.Do(func() {
 						firstErr = eErr

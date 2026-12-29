@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
 
 const (
@@ -218,9 +219,9 @@ func ExtractUpdateApp(
 
 		outFileName := uniqueSafeImageName(entry.Name, usedNames)
 		destPath := filepath.Join(imagesDir, outFileName)
-		outF, err := os.Create(destPath)
+		outF, err := safepath.OpenWriteFileInRoot(imagesDir, destPath, 0o644)
 		if err != nil {
-			return ExtractResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建提取输出文件。", destPath, err)
+			return ExtractResult{}, apperr.Wrap(apperr.CodeInvalidPath, "无法安全创建提取输出文件。", destPath, err)
 		}
 
 		outSHA := sha256.New()
@@ -255,7 +256,7 @@ func ExtractUpdateApp(
 	if err != nil {
 		return ExtractResult{}, err
 	}
-	if err := os.WriteFile(manifestPath, raw, 0644); err != nil {
+	if err := safepath.WriteFileInRoot(absOut, manifestPath, raw, 0o644); err != nil {
 		return ExtractResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存华为提取清单。", manifestPath, err)
 	}
 	if onProgress != nil {

@@ -18,6 +18,7 @@ import (
 	"unicode/utf16"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 	"omniforge/internal/core/sparse"
 )
 
@@ -924,7 +925,7 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 
 			switch childInode.mode & modeTypeMask {
 			case modeDir:
-				if err := os.MkdirAll(targetPath, 0o755); err != nil {
+				if err := safepath.MkdirAllInRoot(cleanOut, targetPath, 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建 F2FS 解包目录失败。", targetPath, err)
 				}
 				res.DirsExtracted++
@@ -933,8 +934,11 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 				}
 
 			case modeReg:
-				if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+				if err := safepath.MkdirAllInRoot(cleanOut, filepath.Dir(targetPath), 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建父目录失败。", targetPath, err)
+				}
+				if err := safepath.EnsureSafeTarget(cleanOut, targetPath); err != nil {
+					return err
 				}
 				if firstHost, isHardLink := extractedRegByIno[ch.ino]; isHardLink {
 					_ = os.Remove(targetPath)
@@ -946,9 +950,9 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 				if res.BytesExtracted+int64(childInode.size) > maxTotalF2FSExtractBytes {
 					return apperr.New(apperr.CodeCorruptedInput, "F2FS 累计解包体积超过安全上限（64 GiB）。", childRel)
 				}
-				outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+				outFile, err := safepath.OpenWriteFileInRoot(cleanOut, targetPath, 0o644)
 				if err != nil {
-					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建解包文件失败。", targetPath, err)
+					return apperr.Wrap(apperr.CodeInvalidPath, "创建解包文件失败（目标或其父目录非法）。", targetPath, err)
 				}
 				n, wErr := fs.writeInodeDataTo(ctx, childInode, outFile)
 				cErr := outFile.Close()
@@ -993,7 +997,7 @@ func ExtractF2FS(ctx context.Context, srcPath, outDir string, progress func(pct 
 			return F2FSExtractResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "序列化 F2FS 符号链接清单失败。", cleanOut, err)
 		}
 		symPath := filepath.Join(cleanOut, "f2fs-symlinks.json")
-		if err := os.WriteFile(symPath, symBytes, 0o644); err != nil {
+		if err := safepath.WriteFileInRoot(cleanOut, symPath, symBytes, 0o644); err != nil {
 			return F2FSExtractResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "写入 F2FS 符号链接清单失败。", symPath, err)
 		}
 	}

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.7] - 2026-12-29
+
+### Fixed
+- **v2.0.4 修复任务单第三批（3.1–3.13：可绕过的检查 / 上限 / 路径防护）**：
+  - **3.1 `payload` 远程无上限与本地求和回绕（条目14 / 新9）**：提取预估统一使用溢出安全的 `addUint64Checked` / `mulUint64Checked` 拦截 `uint64` 回绕；本地与远程提取共享流式累计写入配额 `payloadWriteBudget`（128 GiB），在 `extentWriter.Write` 与 `zeroExtents` 写入过程中实时拦截并自动清理残缺文件。
+  - **3.2 `manifest` 条目与 extents 上限解析期拦截（条目18 / 新12）**：`UnmarshalManifest` 新增流式解码配额 `manifestDecodeBudget`（分区 ≤ 256、操作 ≤ 500,000、src+dst extents ≤ 2,000,000），解析期超限立即中止，阻止内存放大。
+  - **3.3 Odin LZ4 流式单成员与全包累计上限（条目43 / 新10）**：`odinLimitWriter` 在 LZ4 流式解压和 tar 拷贝过程中实时拦截单成员 64 GiB 与全包 128 GiB 上限，超限立即中止并删除半成品。
+  - **3.4 统一父目录符号链接/联接点防护（新14 / 条目16、57 残留）**：新增公共安全路径包 `internal/core/safepath`（逐级 `Lstat` + Windows `FILE_ATTRIBUTE_REPARSE_POINT` 联接点检测 + `EvalSymlinks` 双重校验），全量覆盖 OPPO（QC/MTK/OPS/OZIP）、Odin、`bootimg`（含 `vendor_boot`、分段文件与大小写不敏感重复条目拦截）、EROFS safehost、ext4、F2FS、华为 `UPDATE.APP`。
+  - **3.5 OPPO 重叠检查 O(n log n) 与条目上限（条目16 / 新15）**：XML 解析期强制条目上限（50,000）并周期检查 `ctx.Err()`；QC/MTK/OPS 统一改用 `validateEntrySpans` 排序后相邻比对（O(n log n)）取代 O(n²) 双重循环。
+  - **3.6 `cpio` 硬链接落盘去重（条目17 残留）**：`bootimg` 与 `vendor_boot` 解包同一 `Ino` 常规条目复用首个文件并通过 `os.Link` 创建硬链接，失败回退复制并计入总磁盘写入上限。
+  - **3.7 PAX sparse 拦截与全量 tar 计数（条目38 / 新13）**：`fastboot`（覆盖 `Inspect`/`ExtractSelection`/`Repack`/`ExportScriptPackage`）、`samsung/odin`、`romdiff` 全部 6 处 `tar.NewReader` 入口统一拦截 GNU 与 PAX (`GNU.sparse.*`) sparse 头并强制 100,000 条目上限。
+  - **3.8 `ext4` 提取累计体积与目录深度上限（条目39 / 新17）**：`unpackExt4` 与 EROFS 对齐，增加 64 层目录深度与 128 GiB 流式累计写入上限，超限中止并删半成品。
+  - **3.9 GIF 帧级尺寸与总帧数解码前校验（条目19 / 新16）**：新增 `validateGIFBeforeDecode` 零像素分配预扫全部 `0x2C` 图像描述符与扩展子块，拒绝单帧超 4096×4096 / 1200 万像素或总帧数超 600 的畸形 GIF。
+  - **3.10 远程 Range 强制校验 `Content-Range` 与读空闲超时（条目41 残留）**：缺失、区间不符或总长不符的 `Content-Range` 均拒绝；新增 `readFullWithIdleTimeout` 拦截慢速滴流与卡死连接。
+  - **3.11 `sdat` brotli `stderr` 与 `Close` 排空上限（条目45 残留）**：`sdatCappedBuffer` 限制 `stderr` 为 16 KiB；`brotliStreamReader.Close` 限制尾流排空 64 KiB，超出立即终止子进程。
+  - **3.12 OPPO 清单密钥权限与内置密钥去落盘（条目59 残留）**：OZIP 永不落盘 `AESKeyHex`；QC/MTK 使用内置配置时省略明文密钥并在回打包时按配置名解析；全部 OPPO 清单统一按 `0600` 写入并补充 Windows NTFS ACL 说明。
+  - **3.13 `go-diskfs` inode128 补丁下限与写路径加固**：`inodeFromBytes` 严格校验 `sb.inodeSize >= 128` 且 `<= sb.blockSize`，`toBytes` 兼容 128B inode 防止越界 panic；重生成并校验 [go-diskfs-v1.9.6-inode128.patch](patches/go-diskfs-v1.9.6-inode128.patch)，实测真实 128B inode ext4 镜像解包 → 编辑 → 回打包 → 回读往返通过。
+
 ## [2.0.6] - 2026-12-29
 
 ### Fixed

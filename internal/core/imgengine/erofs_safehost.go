@@ -16,6 +16,7 @@ import (
 	"omniforge/internal/core/apperr"
 	"omniforge/internal/core/cygsymlink"
 	"omniforge/internal/core/fsctx"
+	"omniforge/internal/core/safepath"
 )
 
 // erofsHasWindowsHostileNames probes an EROFS image in pure Go (metadata only) and reports
@@ -195,7 +196,7 @@ func (e *Engine) unpackErofsSafeHost(
 
 			if info.IsDir() {
 				dirCount++
-				if err := os.MkdirAll(hostDest, 0o755); err != nil {
+				if err := safepath.MkdirAllInRoot(workDir, hostDest, 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地子目录失败。", hostDest, err)
 				}
 				if err := walk(childPath, depth+1); err != nil {
@@ -212,8 +213,11 @@ func (e *Engine) unpackErofsSafeHost(
 					_ = rc.Close()
 					target = strings.TrimRight(string(b), "\x00")
 				}
-				if err := os.MkdirAll(filepath.Dir(hostDest), 0o755); err != nil {
+				if err := safepath.MkdirAllInRoot(workDir, filepath.Dir(hostDest), 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建符号链接父目录失败。", hostDest, err)
+				}
+				if err := safepath.EnsureSafeTarget(workDir, hostDest); err != nil {
+					return err
 				}
 				if err := cygsymlink.Write(hostDest, target); err != nil {
 					return err
@@ -227,8 +231,11 @@ func (e *Engine) unpackErofsSafeHost(
 			}
 
 			fileCount++
-			if err := os.MkdirAll(filepath.Dir(hostDest), 0o755); err != nil {
+			if err := safepath.MkdirAllInRoot(workDir, filepath.Dir(hostDest), 0o755); err != nil {
 				return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建文件父目录失败。", hostDest, err)
+			}
+			if err := safepath.EnsureSafeTarget(workDir, hostDest); err != nil {
+				return err
 			}
 			srcF, err := efs.Open(childPath)
 			if err != nil {

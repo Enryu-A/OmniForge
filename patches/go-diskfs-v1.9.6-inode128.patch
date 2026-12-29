@@ -1,7 +1,7 @@
 diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go
 --- a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go
 +++ b/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go
-@@ -225,12 +225,16 @@ func (i *inode) equal(a *inode) bool {
+@@ -225,12 +225,26 @@ func (i *inode) equal(a *inode) bool {
  
  // inodeFromBytes create an inode struct from bytes
  func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
@@ -11,17 +11,28 @@ diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendo
 +	// Accept both classic 128-byte ext2/ext4 inodes (e.g. Android persist.img) and >=160-byte ext4 inodes.
 +	if len(b) < int(ext2InodeSize) {
 +		return nil, fmt.Errorf("inode data too short: %d bytes, must be min %d bytes", len(b), ext2InodeSize)
- 	}
- 	// only work with the amount of data that is the size of the inode, even if more was passed in
++	}
++	// Validate superblock inode size lower/upper bounds before slicing so crafted 0/64-byte inodeSize cannot panic.
++	if sb == nil || int(sb.inodeSize) < int(ext2InodeSize) {
++		var got uint16
++		if sb != nil {
++			got = sb.inodeSize
++		}
++		return nil, fmt.Errorf("invalid superblock inode size %d: must be at least %d bytes", got, ext2InodeSize)
++	}
++	if sb.blockSize > 0 && uint32(sb.inodeSize) > sb.blockSize {
++		return nil, fmt.Errorf("invalid superblock inode size %d: exceeds block size %d", sb.inodeSize, sb.blockSize)
++	}
 +	if int(sb.inodeSize) > len(b) {
 +		return nil, fmt.Errorf("inode data too short: %d bytes, superblock expects %d bytes", len(b), sb.inodeSize)
-+	}
+ 	}
+-	// only work with the amount of data that is the size of the inode, even if more was passed in
  	b = b[:sb.inodeSize]
 +	hasExt4Extra := len(b) >= int(minInodeSize)
  
  	// block count, reserved block count and free blocks depends on whether the fs is 64-bit or not
  	owner := make([]byte, 4)
-@@ -247,7 +251,9 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+@@ -247,7 +261,9 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
  	copy(fileSize[0:4], b[0x4:0x8])
  	copy(fileSize[4:8], b[0x6c:0x70])
  	copy(version[0:4], b[0x24:0x28])
@@ -32,7 +43,7 @@ diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendo
  
  	// i_generation (nfs file version)
  	iGeneration := binary.LittleEndian.Uint32(b[0x64:0x68])
-@@ -255,26 +261,18 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+@@ -255,26 +271,18 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
  	fileACLHi := uint32(binary.LittleEndian.Uint16(b[0x76:0x78]))
  	extendedAttributeBlock := (uint64(fileACLHi) << 32) | uint64(fileACLLo)
  
@@ -68,7 +79,7 @@ diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendo
  
  	decodeTimestamp := func(seconds int32, extra uint32) (int64, int64) {
  		// The formula derived from the kernel documentation table is:
-@@ -347,6 +345,12 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+@@ -347,6 +355,12 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
  		}
  	}
  
@@ -81,7 +92,7 @@ diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendo
  	i := inode{
  		number:                 number,
  		permissionsGroup:       parseGroupPermissions(mode),
-@@ -362,26 +366,28 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+@@ -362,26 +376,28 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
  		flags:                  &flags,
  		nfsFileVersion:         iGeneration,
  		version:                binary.LittleEndian.Uint64(version),
@@ -116,3 +127,52 @@ diff --git a/vendor/github.com/diskfs/go-diskfs/filesystem/ext4/inode.go b/vendo
  		actualChecksum := inodeChecksum(b, sb.checksumSeed, number, i.nfsFileVersion)
  		if actualChecksum != checksum {
  			return nil, fmt.Errorf("checksum mismatch, on-disk %x vs calculated %x", checksum, actualChecksum)
+@@ -396,6 +412,9 @@ func inodeFromBytes(b []byte, sb *superblock, number uint32) (*inode, error) {
+ //nolint:unused // will be used in the future, not yet
+ func (i *inode) toBytes(sb *superblock) []byte {
+ 	iSize := sb.inodeSize
++	if iSize < ext2InodeSize {
++		iSize = ext2InodeSize
++	}
+ 
+ 	b := make([]byte, iSize)
+ 
+@@ -479,21 +498,29 @@ func (i *inode) toBytes(sb *superblock) []byte {
+ 	copy(b[0x76:0x78], extendedAttributeBlock[4:6])
+ 	copy(b[0x78:0x7a], owner[2:4])
+ 	copy(b[0x7a:0x7c], group[2:4])
+-	// b[0x7c:0x7e] is for checkeum
++	// b[0x7c:0x7e] is for checksum
+ 	// b[0x7e:0x80] is unused
+-	binary.LittleEndian.PutUint16(b[0x80:0x82], i.inodeSize-minInodeSize)
+-	// b[0x82:0x84] is for checkeum
+-	copy(b[0x84:0x88], changeTime[4:8])
+-	copy(b[0x88:0x8c], modifyTime[4:8])
+-	copy(b[0x8c:0x90], accessTime[4:8])
+-	copy(b[0x90:0x94], createTime[0:4])
+-	copy(b[0x94:0x98], createTime[4:8])
++	if len(b) >= int(minInodeSize) {
++		var extraSize uint16
++		if i.inodeSize > minInodeSize {
++			extraSize = i.inodeSize - minInodeSize
++		}
++		binary.LittleEndian.PutUint16(b[0x80:0x82], extraSize)
++		// b[0x82:0x84] is for checksum
++		copy(b[0x84:0x88], changeTime[4:8])
++		copy(b[0x88:0x8c], modifyTime[4:8])
++		copy(b[0x8c:0x90], accessTime[4:8])
++		copy(b[0x90:0x94], createTime[0:4])
++		copy(b[0x94:0x98], createTime[4:8])
++	}
+ 
+ 	actualChecksum := inodeChecksum(b, sb.checksumSeed, i.number, i.nfsFileVersion)
+ 	checksum := make([]byte, 4)
+ 	binary.LittleEndian.PutUint32(checksum, actualChecksum)
+ 	copy(b[0x7c:0x7e], checksum[0:2])
+-	copy(b[0x82:0x84], checksum[2:4])
++	if len(b) >= 0x84 {
++		copy(b[0x82:0x84], checksum[2:4])
++	}
+ 
+ 	return b
+ }

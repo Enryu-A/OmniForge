@@ -369,21 +369,9 @@ func ExtractPartitions(ctx context.Context, inputPath string, partitionNames []s
 	}
 
 	cleanOut := filepath.Clean(outDir)
-	var estimatedBytes uint64
-	const maxTotalPayloadOut uint64 = 128 * 1024 * 1024 * 1024 // 128 GiB hard cap
-	for _, pu := range selected {
-		if pu.NewPartitionInfo != nil {
-			estimatedBytes += pu.NewPartitionInfo.Size
-		} else {
-			for _, op := range pu.Operations {
-				for _, ext := range op.DstExtents {
-					estimatedBytes += ext.NumBlocks * uint64(ph.manifest.BlockSize)
-				}
-			}
-		}
-		if estimatedBytes > maxTotalPayloadOut {
-			return nil, apperr.New(apperr.CodeCorruptedInput, "payload.bin 待提取分区总大小超过安全上限（128 GiB）。", pu.PartitionName)
-		}
+	estimatedBytes, err := estimateSelectedPayloadBytes(selected, ph.manifest.BlockSize)
+	if err != nil {
+		return nil, err
 	}
 	if err := sysinfo.CheckRequiredDiskSpace(cleanOut, estimatedBytes, "提取 payload.bin 分区"); err != nil {
 		return nil, err
@@ -392,6 +380,7 @@ func ExtractPartitions(ctx context.Context, inputPath string, partitionNames []s
 	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
 		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建 payload 提取输出目录。", imagesDir, err)
 	}
+	budget := newPayloadWriteBudget(maxTotalPayloadExtractBytes)
 
 	workers := opts.Workers
 	if workers <= 0 {
@@ -445,7 +434,7 @@ func ExtractPartitions(ctx context.Context, inputPath string, partitionNames []s
 					return
 				}
 				pu := selected[idx]
-				res, eErr := extractSinglePartition(runCtx, src.ra, src.size, ph.dataOffset, int64(ph.manifest.BlockSize), pu, safeNames[idx], imagesDir, xzBin)
+				res, eErr := extractSinglePartition(runCtx, src.ra, src.size, ph.dataOffset, int64(ph.manifest.BlockSize), pu, safeNames[idx], imagesDir, xzBin, budget)
 				if eErr != nil {
 					errOnce.Do(func() {
 						firstErr = eErr
@@ -576,7 +565,83 @@ func validateExtentBounds(ext Extent, blockSize, declaredSize int64) error {
 	return nil
 }
 
-func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDataOffset, blockSize int64, pu PartitionUpdate, safeName, imagesDir, xzBin string) (ExtractedPartition, error) {
+var maxTotalPayloadExtractBytes int64 = 128 * 1024 * 1024 * 1024 // 128 GiB hard cap (overridable in tests)
+
+func addUint64Checked(a, b uint64) (uint64, bool) {
+	if a > math.MaxUint64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func mulUint64Checked(a, b uint64) (uint64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxUint64/b {
+		return 0, false
+	}
+	return a * b, true
+}
+
+type payloadWriteBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func newPayloadWriteBudget(limit int64) *payloadWriteBudget {
+	if limit <= 0 {
+		limit = maxTotalPayloadExtractBytes
+	}
+	return &payloadWriteBudget{limit: limit}
+}
+
+func (b *payloadWriteBudget) consume(n int64) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	cur := b.used.Add(n)
+	if cur < 0 || cur > b.limit {
+		return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 提取累计写入体积超过安全上限（%d 字节），已立即中止。", b.limit), "")
+	}
+	return nil
+}
+
+func estimateSelectedPayloadBytes(selected []PartitionUpdate, blockSize uint32) (uint64, error) {
+	if blockSize == 0 {
+		return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 块大小无效（0）。", "")
+	}
+	limit := uint64(maxTotalPayloadExtractBytes)
+	bs := uint64(blockSize)
+	var total uint64
+	for _, pu := range selected {
+		var extentSum uint64
+		for _, op := range pu.Operations {
+			for _, ext := range op.DstExtents {
+				extBytes, ok := mulUint64Checked(ext.NumBlocks, bs)
+				if !ok {
+					return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 分区区段大小计算溢出。", pu.PartitionName)
+				}
+				extentSum, ok = addUint64Checked(extentSum, extBytes)
+				if !ok || extentSum > limit {
+					return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 分区区段累计体积溢出或超过安全上限。", pu.PartitionName)
+				}
+			}
+		}
+		partBytes := extentSum
+		if pu.NewPartitionInfo != nil && pu.NewPartitionInfo.Size > partBytes {
+			partBytes = pu.NewPartitionInfo.Size
+		}
+		var ok bool
+		total, ok = addUint64Checked(total, partBytes)
+		if !ok || total > limit {
+			return 0, apperr.New(apperr.CodeCorruptedInput, "payload.bin 待提取分区总大小溢出或超过安全上限（128 GiB）。", pu.PartitionName)
+		}
+	}
+	return total, nil
+}
+
+func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDataOffset, blockSize int64, pu PartitionUpdate, safeName, imagesDir, xzBin string, budget *payloadWriteBudget) (ExtractedPartition, error) {
 	pStart := time.Now()
 	if safeName == "" {
 		var sErr error
@@ -619,6 +684,9 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 	}()
 
 	if declaredSize > 0 {
+		if budget != nil && declaredSize > budget.limit {
+			return ExtractedPartition{}, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("分区 %s 声明的体积超过安全上限。", pu.PartitionName), "")
+		}
 		if err := f.Truncate(declaredSize); err != nil {
 			return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "预分配分区镜像空间失败。", outPath, err)
 		}
@@ -640,7 +708,7 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 		switch op.Type {
 		case OpZero, OpDiscard:
 			// Target extents are already zero-filled (or explicitly zeroed for reused regions).
-			if err := zeroExtents(f, op.DstExtents, blockSize); err != nil {
+			if err := zeroExtents(f, op.DstExtents, blockSize, budget); err != nil {
 				return ExtractedPartition{}, err
 			}
 			continue
@@ -664,7 +732,7 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 				opReader = io.TeeReader(sr, shaChecker.h)
 			}
 
-			ew := newExtentWriter(f, op.DstExtents, blockSize)
+			ew := newExtentWriter(f, op.DstExtents, blockSize, budget)
 
 			var decErr error
 			switch op.Type {
@@ -755,7 +823,7 @@ type hashWrapper struct {
 	}
 }
 
-func zeroExtents(f *os.File, extents []Extent, blockSize int64) error {
+func zeroExtents(f *os.File, extents []Extent, blockSize int64, budget *payloadWriteBudget) error {
 	zeroBuf := make([]byte, 256<<10)
 	for _, ext := range extents {
 		off := int64(ext.StartBlock) * blockSize
@@ -764,6 +832,9 @@ func zeroExtents(f *os.File, extents []Extent, blockSize int64) error {
 			step := int64(len(zeroBuf))
 			if rem < step {
 				step = rem
+			}
+			if err := budget.consume(step); err != nil {
+				return err
 			}
 			if _, err := f.WriteAt(zeroBuf[:step], off); err != nil {
 				return err
@@ -782,6 +853,7 @@ type extentWriter struct {
 	file          *os.File
 	extents       []Extent
 	blockSize     int64
+	budget        *payloadWriteBudget
 	extIdx        int
 	extOff        int64
 	written       int64
@@ -789,7 +861,7 @@ type extentWriter struct {
 	totalCapacity int64
 }
 
-func newExtentWriter(f *os.File, extents []Extent, blockSize int64) *extentWriter {
+func newExtentWriter(f *os.File, extents []Extent, blockSize int64, budget *payloadWriteBudget) *extentWriter {
 	var capBytes int64
 	for _, ext := range extents {
 		capBytes += int64(ext.NumBlocks) * blockSize
@@ -798,6 +870,7 @@ func newExtentWriter(f *os.File, extents []Extent, blockSize int64) *extentWrite
 		file:          f,
 		extents:       extents,
 		blockSize:     blockSize,
+		budget:        budget,
 		totalCapacity: capBytes,
 	}
 }
@@ -822,6 +895,9 @@ func (ew *extentWriter) Write(p []byte) (int, error) {
 		step := int64(len(p))
 		if step > avail {
 			step = avail
+		}
+		if err := ew.budget.consume(step); err != nil {
+			return total, err
 		}
 		fileOff := int64(ext.StartBlock)*ew.blockSize + ew.extOff
 		n, err := ew.file.WriteAt(p[:step], fileOff)

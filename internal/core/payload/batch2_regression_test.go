@@ -18,7 +18,7 @@ func TestBatch2_7_ExtentWriterShortAndMultiChunkOverflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	ew := newExtentWriter(f, []Extent{{StartBlock: 0, NumBlocks: 1}}, 4096)
+	ew := newExtentWriter(f, []Extent{{StartBlock: 0, NumBlocks: 1}}, 4096, nil)
 	if _, err := ew.Write(make([]byte, 4096)); err != nil {
 		t.Fatalf("filling exact capacity should succeed: %v", err)
 	}

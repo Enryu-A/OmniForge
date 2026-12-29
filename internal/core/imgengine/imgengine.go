@@ -34,6 +34,7 @@ import (
 	"omniforge/internal/core/cygsymlink"
 	"omniforge/internal/core/executil"
 	"omniforge/internal/core/fsctx"
+	"omniforge/internal/core/safepath"
 	"omniforge/internal/core/sparse"
 	"omniforge/internal/core/sysinfo"
 	"omniforge/internal/core/toolset"
@@ -44,6 +45,11 @@ const (
 	ext4SuperMagic       uint16 = 0xEF53
 	ext4RoCompatShared   uint32 = 0x4000 // AOSP EXT4_FEATURE_RO_COMPAT_SHARED_BLOCKS
 	superblockOff        int64  = 1024
+)
+
+var (
+	maxExt4ExtractBytes int64 = 128 * 1024 * 1024 * 1024 // 128 GiB cumulative extraction cap (overridable in tests)
+	maxExt4ExtractDepth       = 64                       // Directory nesting depth cap (overridable in tests)
 )
 
 // ImageSummary describes the detected container and filesystem properties of a partition .img file.
@@ -638,13 +644,17 @@ func (e *Engine) unpackExt4(
 
 	copyBuf := make([]byte, 256*1024)
 	var fileCount, dirCount, linkCount int
+	var totalCopied int64
 	hostMapper := fsctx.NewHostPathMapper()
 	seenDirs := map[uint32]struct{}{rootStat.Ino: {}}
 	firstHostByInode := make(map[uint32]string)
 
 	report(60, "正在流式提取 ext4 目录树、权限与 SELinux xattr...")
-	var walkExt4 func(extPath string) error
-	walkExt4 = func(extPath string) error {
+	var walkExt4 func(extPath string, depth int) error
+	walkExt4 = func(extPath string, depth int) error {
+		if depth > maxExt4ExtractDepth {
+			return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("ext4 目录嵌套深度超过安全上限（%d 层）。", maxExt4ExtractDepth), extPath)
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -711,7 +721,7 @@ func (e *Engine) unpackExt4(
 					seenDirs[stT.Ino] = struct{}{}
 				}
 				dirCount++
-				if err := os.MkdirAll(hostDest, 0o755); err != nil {
+				if err := safepath.MkdirAllInRoot(workDir, hostDest, 0o755); err != nil {
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地子目录失败。", hostDest, err)
 				}
 				fsCfgMap[relPosix] = fsctx.FsConfigEntry{
@@ -721,7 +731,7 @@ func (e *Engine) unpackExt4(
 					Mode:         modeOctal,
 					Capabilities: caps,
 				}
-				if err := walkExt4(childExtPath); err != nil {
+				if err := walkExt4(childExtPath, depth+1); err != nil {
 					return err
 				}
 				continue
@@ -733,6 +743,12 @@ func (e *Engine) unpackExt4(
 					if lt, lErr := fsys.ReadLink(childExtPath); lErr == nil {
 						linkTarget = lt
 					}
+				}
+				if err := safepath.MkdirAllInRoot(workDir, filepath.Dir(hostDest), 0o755); err != nil {
+					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建符号链接父目录失败。", hostDest, err)
+				}
+				if err := safepath.EnsureSafeTarget(workDir, hostDest); err != nil {
+					return err
 				}
 				if err := cygsymlink.Write(hostDest, linkTarget); err != nil {
 					return err
@@ -772,8 +788,11 @@ func (e *Engine) unpackExt4(
 				}
 			}
 			fileCount++
-			if err := os.MkdirAll(filepath.Dir(hostDest), 0o755); err != nil {
+			if err := safepath.MkdirAllInRoot(workDir, filepath.Dir(hostDest), 0o755); err != nil {
 				return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建文件父目录失败。", hostDest, err)
+			}
+			if err := safepath.EnsureSafeTarget(workDir, hostDest); err != nil {
+				return err
 			}
 			linkedOnHost := false
 			if ext4HardLinkFirstHost != "" {
@@ -791,13 +810,24 @@ func (e *Engine) unpackExt4(
 					_ = srcF.Close()
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, "创建本地输出文件失败。", hostDest, err)
 				}
-				_, cpErr := io.CopyBuffer(dstF, srcF, copyBuf)
+				remaining := maxExt4ExtractBytes - totalCopied
+				if remaining < 0 {
+					remaining = 0
+				}
+				nCopied, cpErr := io.CopyBuffer(dstF, io.LimitReader(srcF, remaining+1), copyBuf)
 				closeDstErr := dstF.Close()
 				_ = srcF.Close()
+				totalCopied += nCopied
+				if totalCopied > maxExt4ExtractBytes {
+					_ = os.Remove(hostDest)
+					return apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("ext4 解压累计体积超过安全上限（%d 字节）。", maxExt4ExtractBytes), relPosix)
+				}
 				if cpErr != nil {
+					_ = os.Remove(hostDest)
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("流式写出文件失败: %s", childExtPath), "", cpErr)
 				}
 				if closeDstErr != nil {
+					_ = os.Remove(hostDest)
 					return apperr.Wrap(apperr.CodeImageUnpackFailed, fmt.Sprintf("关闭输出文件失败: %s", childExtPath), "", closeDstErr)
 				}
 			}
@@ -816,7 +846,7 @@ func (e *Engine) unpackExt4(
 		return nil
 	}
 
-	if err := walkExt4("."); err != nil {
+	if err := walkExt4(".", 0); err != nil {
 		return UnpackResult{}, err
 	}
 

@@ -177,10 +177,24 @@ func (r *pbReader) skipField(wireType uint64) error {
 	}
 }
 
-// UnmarshalManifest decodes an AOSP DeltaArchiveManifest protobuf binary.
+const (
+	maxManifestPartitions   = 256
+	maxManifestOperations   = 500_000
+	maxManifestTotalExtents = 2_000_000
+)
+
+type manifestDecodeBudget struct {
+	partitions int
+	ops        int
+	extents    int
+}
+
+// UnmarshalManifest decodes an AOSP DeltaArchiveManifest protobuf binary while enforcing
+// strict partition, operation, and extent count caps DURING decoding (before memory amplification).
 func UnmarshalManifest(raw []byte) (*DeltaArchiveManifest, error) {
 	m := &DeltaArchiveManifest{BlockSize: 4096}
 	r := &pbReader{buf: raw}
+	var budget manifestDecodeBudget
 	for !r.eof() {
 		tag, err := r.readVarint()
 		if err != nil {
@@ -214,11 +228,15 @@ func UnmarshalManifest(raw []byte) (*DeltaArchiveManifest, error) {
 			}
 			m.MinorVersion = uint32(v)
 		case 13: // repeated PartitionUpdate partitions
+			budget.partitions++
+			if budget.partitions > maxManifestPartitions {
+				return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 分区条目数超过安全上限（%d），已在解析期中止。", maxManifestPartitions), "")
+			}
 			sub, err := r.readBytes()
 			if err != nil {
 				return nil, err
 			}
-			pu, err := unmarshalPartitionUpdate(sub)
+			pu, err := unmarshalPartitionUpdate(sub, &budget)
 			if err != nil {
 				return nil, err
 			}
@@ -251,7 +269,7 @@ func UnmarshalManifest(raw []byte) (*DeltaArchiveManifest, error) {
 	return m, nil
 }
 
-func unmarshalPartitionUpdate(raw []byte) (PartitionUpdate, error) {
+func unmarshalPartitionUpdate(raw []byte, budget *manifestDecodeBudget) (PartitionUpdate, error) {
 	var pu PartitionUpdate
 	r := &pbReader{buf: raw}
 	for !r.eof() {
@@ -289,11 +307,17 @@ func unmarshalPartitionUpdate(raw []byte) (PartitionUpdate, error) {
 			}
 			pu.NewPartitionInfo = &pi
 		case 8: // repeated InstallOperation operations
+			if budget != nil {
+				budget.ops++
+				if budget.ops > maxManifestOperations {
+					return pu, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin 操作条目总数超过安全上限（%d），已在解析期中止。", maxManifestOperations), pu.PartitionName)
+				}
+			}
 			sub, err := r.readBytes()
 			if err != nil {
 				return pu, err
 			}
-			op, err := unmarshalInstallOperation(sub)
+			op, err := unmarshalInstallOperation(sub, budget)
 			if err != nil {
 				return pu, err
 			}
@@ -337,7 +361,7 @@ func unmarshalPartitionInfo(raw []byte) (PartitionInfoMeta, error) {
 	return pi, nil
 }
 
-func unmarshalInstallOperation(raw []byte) (InstallOperation, error) {
+func unmarshalInstallOperation(raw []byte, budget *manifestDecodeBudget) (InstallOperation, error) {
 	var op InstallOperation
 	r := &pbReader{buf: raw}
 	for !r.eof() {
@@ -364,7 +388,23 @@ func unmarshalInstallOperation(raw []byte) (InstallOperation, error) {
 				return op, err
 			}
 			op.DataLength = v
+		case 4: // repeated Extent src_extents (count toward extent budget even when skipped)
+			if budget != nil {
+				budget.extents++
+				if budget.extents > maxManifestTotalExtents {
+					return op, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin Extent 总数超过安全上限（%d），已在解析期中止。", maxManifestTotalExtents), "")
+				}
+			}
+			if _, err := r.readBytes(); err != nil {
+				return op, err
+			}
 		case 6: // repeated Extent dst_extents
+			if budget != nil {
+				budget.extents++
+				if budget.extents > maxManifestTotalExtents {
+					return op, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("payload.bin Extent 总数超过安全上限（%d），已在解析期中止。", maxManifestTotalExtents), "")
+				}
+			}
 			sub, err := r.readBytes()
 			if err != nil {
 				return op, err

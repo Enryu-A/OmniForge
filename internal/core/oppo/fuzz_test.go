@@ -17,8 +17,8 @@ func FuzzParseOFPAndOPS(f *testing.F) {
 		if len(data) > 64<<10 {
 			return
 		}
-		_, _ = parseOFPQCXML(data, 0x200)
-		_, _ = parseOPSXML(data)
+		_, _ = parseOFPQCXML(context.Background(), data, 0x200)
+		_, _ = parseOPSXML(context.Background(), data)
 
 		if len(data) >= 32 {
 			tmpPath := filepath.Join(t.TempDir(), "fuzz.ofp")

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
 
 func isOZIPFile(f *os.File) bool {
@@ -146,9 +147,9 @@ func UnpackOZIP(ctx context.Context, inputPath, outDir string, opts KeyOptions, 
 	}
 	zipName := strings.TrimSuffix(filepath.Base(cleanIn), filepath.Ext(cleanIn)) + ".zip"
 	zipOutPath := filepath.Join(imagesDir, zipName)
-	outFile, err := os.OpenFile(zipOutPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	outFile, err := safepath.OpenWriteFileInRoot(imagesDir, zipOutPath, 0o644)
 	if err != nil {
-		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建解密后的 ZIP 输出文件。", zipOutPath, err)
+		return nil, apperr.Wrap(apperr.CodeInvalidPath, "无法安全创建解密后的 ZIP 输出文件。", zipOutPath, err)
 	}
 	ok := false
 	defer func() {
@@ -235,6 +236,7 @@ func UnpackOZIP(ctx context.Context, inputPath, outDir string, opts KeyOptions, 
 
 	zipSHA := hex.EncodeToString(hSHA.Sum(nil))
 	manifestPath := filepath.Join(cleanOut, "ozip-manifest.json")
+	// OZIP is strictly read-only decryption; never persist plaintext AESKeyHex to disk (mode 0600).
 	manifest := &UnpackManifest{
 		SchemaVersion: 1,
 		Format:        FormatOZIP,
@@ -242,7 +244,6 @@ func UnpackOZIP(ctx context.Context, inputPath, outDir string, opts KeyOptions, 
 		SourceName:    filepath.Base(cleanIn),
 		SourceSHA256:  containerHash,
 		KeyProfile:    prof.Name,
-		AESKeyHex:     hex.EncodeToString(prof.Key),
 		ImagesDir:     imagesDir,
 		ManifestPath:  manifestPath,
 		Entries: []EntryInfo{
@@ -260,7 +261,7 @@ func UnpackOZIP(ctx context.Context, inputPath, outDir string, opts KeyOptions, 
 		},
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, manifestPath, raw, 0o600); err != nil {
 		return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存 OZIP 解包清单。", manifestPath, err)
 	}
 	if progress != nil {

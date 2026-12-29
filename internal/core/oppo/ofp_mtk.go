@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
 
 const (
@@ -215,17 +216,21 @@ func UnpackOFPMTK(ctx context.Context, inputPath, outDir string, opts KeyOptions
 	if err != nil {
 		return nil, err
 	}
+	if err := validateEntrySpans(ctx, entries, -1, "联发科 OFP"); err != nil {
+		return nil, err
+	}
 	imagesDir := filepath.Join(cleanOut, "images")
 	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
 		return nil, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建输出目录。", imagesDir, err)
 	}
 	hasSuperMap := false
 	seenRel := make(map[string]bool, len(entries))
-	type byteSpan struct{ start, end int64 }
-	var seenSpans []byteSpan
 	var totalBytes int64
 	const maxExtractBytes int64 = 128 * 1024 * 1024 * 1024
 	for i := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		e := &entries[i]
 		if progress != nil {
 			pct := 10 + 85*float64(i)/float64(max(1, len(entries)))
@@ -236,27 +241,12 @@ func UnpackOFPMTK(ctx context.Context, inputPath, outDir string, opts KeyOptions
 			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("联发科 OFP 成员存在大小写冲突的重复路径：%s", e.RelativePath), e.RelativePath)
 		}
 		seenRel[lowRel] = true
-		if e.Offset < 0 || e.FileSize < 0 {
-			return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("联发科 OFP 成员 %s 偏移或大小非法。", e.RelativePath), e.RelativePath)
-		}
-		if e.FileSize > 0 {
-			sp := byteSpan{start: e.Offset, end: e.Offset + e.FileSize}
-			for _, prev := range seenSpans {
-				if sp.start < prev.end && prev.start < sp.end {
-					return nil, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("联发科 OFP 成员 %s 与其他条目区间重叠。", e.RelativePath), e.RelativePath)
-				}
-			}
-			seenSpans = append(seenSpans, sp)
-		}
 		if totalBytes > maxExtractBytes-e.FileSize {
 			return nil, apperr.New(apperr.CodeCorruptedInput, "联发科 OFP 解压总大小超过安全上限（128 GiB）。", e.RelativePath)
 		}
 		totalBytes += e.FileSize
 		dest := filepath.Join(imagesDir, filepath.FromSlash(e.RelativePath))
-		if fi, lErr := os.Lstat(dest); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, apperr.New(apperr.CodeInvalidPath, "目标目录存在预存符号链接，已拒绝覆盖。", dest)
-		}
-		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, e.EncryptLength, prof.AESKey, prof.AESIV, dest)
+		shaHex, md5Hex, sErr := streamDecryptEntry(ctx, f, e.Offset, e.FileSize, e.EncryptLength, prof.AESKey, prof.AESIV, imagesDir, dest)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -278,6 +268,14 @@ func UnpackOFPMTK(ctx context.Context, inputPath, outDir string, opts KeyOptions
 	}
 
 	manifestPath := filepath.Join(cleanOut, "ofp-manifest.json")
+	// Omit built-in keys from disk; only custom user-supplied keys are written (0600; on Windows
+	// Unix perm bits do not alter NTFS ACLs, so built-in profiles resolve by name at repack time).
+	var persistKeyHex, persistIVHex, persistShufHex string
+	if strings.HasPrefix(strings.ToLower(prof.Name), "custom-") || strings.EqualFold(prof.Name, "custom") {
+		persistKeyHex = hex.EncodeToString(prof.AESKey)
+		persistIVHex = hex.EncodeToString(prof.AESIV)
+		persistShufHex = hex.EncodeToString(prof.ShuffleKey)
+	}
 	manifest := &UnpackManifest{
 		SchemaVersion: 1,
 		Format:        FormatOFPMTK,
@@ -285,9 +283,9 @@ func UnpackOFPMTK(ctx context.Context, inputPath, outDir string, opts KeyOptions
 		SourceName:    filepath.Base(cleanIn),
 		SourceSHA256:  containerHash,
 		KeyProfile:    prof.Name,
-		AESKeyHex:     hex.EncodeToString(prof.AESKey),
-		AESIVHex:      hex.EncodeToString(prof.AESIV),
-		ShuffleKeyHex: hex.EncodeToString(prof.ShuffleKey),
+		AESKeyHex:     persistKeyHex,
+		AESIVHex:      persistIVHex,
+		ShuffleKeyHex: persistShufHex,
 		ProjectName:   hdr.ProjectName,
 		ImagesDir:     imagesDir,
 		ManifestPath:  manifestPath,
@@ -295,7 +293,7 @@ func UnpackOFPMTK(ctx context.Context, inputPath, outDir string, opts KeyOptions
 		Entries:       entries,
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, manifestPath, raw, 0o600); err != nil {
 		return nil, apperr.Wrap(apperr.CodeStateSaveFailed, "无法保存联发科 OFP 解包清单。", manifestPath, err)
 	}
 	if progress != nil {
@@ -442,17 +440,31 @@ func WriteOFPMTK(ctx context.Context, projectName string, prof MTKKeyProfile, en
 
 // RepackOFPMTKFromManifest repacks an unpacked MediaTek OFP directory into a new verified `.ofp`.
 func RepackOFPMTKFromManifest(ctx context.Context, unpackedDir string, manifest *UnpackManifest, outDir, outName string, progress ProgressFunc) (*RepackResult, error) {
-	key, err := hex.DecodeString(manifest.AESKeyHex)
-	if err != nil || len(key) == 0 {
-		return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少联发科 AES Key。", manifest.ManifestPath)
-	}
-	iv, err := hex.DecodeString(manifest.AESIVHex)
-	if err != nil || len(iv) != aes.BlockSize {
-		return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少联发科 AES IV。", manifest.ManifestPath)
-	}
-	shuf, err := hex.DecodeString(manifest.ShuffleKeyHex)
-	if err != nil || len(shuf) == 0 {
-		return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少联发科头部混淆密钥。", manifest.ManifestPath)
+	var key, iv, shuf []byte
+	if manifest.AESKeyHex != "" || manifest.AESIVHex != "" || manifest.ShuffleKeyHex != "" {
+		var err error
+		key, err = hex.DecodeString(manifest.AESKeyHex)
+		if err != nil || len(key) == 0 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少联发科 AES Key。", manifest.ManifestPath)
+		}
+		iv, err = hex.DecodeString(manifest.AESIVHex)
+		if err != nil || len(iv) != aes.BlockSize {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少联发科 AES IV。", manifest.ManifestPath)
+		}
+		shuf, err = hex.DecodeString(manifest.ShuffleKeyHex)
+		if err != nil || len(shuf) == 0 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少联发科头部混淆密钥。", manifest.ManifestPath)
+		}
+	} else {
+		for _, p := range builtinMTKProfiles() {
+			if strings.EqualFold(p.Name, manifest.KeyProfile) {
+				key, iv, shuf = p.AESKey, p.AESIV, p.ShuffleKey
+				break
+			}
+		}
+		if len(key) == 0 || len(iv) != aes.BlockSize || len(shuf) == 0 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "解包清单中缺少有效的内置或自定义联发科密钥。", manifest.ManifestPath)
+		}
 	}
 	imagesDir, err := resolveContainedImagesDir(unpackedDir, manifest.ImagesDir)
 	if err != nil {

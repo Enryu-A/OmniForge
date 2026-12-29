@@ -22,7 +22,52 @@ import (
 	"time"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
+
+var (
+	// Overridable in unit tests to verify streaming limit enforcement without allocating 64 GiB.
+	odinMaxMemberBytes int64 = 64 * 1024 * 1024 * 1024
+	odinMaxTotalBytes  int64 = 128 * 1024 * 1024 * 1024
+	odinMaxTarEntries        = 100_000
+)
+
+func isSparseTarHeader(hdr *tar.Header) bool {
+	if hdr == nil {
+		return false
+	}
+	if hdr.Typeflag == tar.TypeGNUSparse || hdr.Typeflag == 'S' {
+		return true
+	}
+	for k := range hdr.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return true
+		}
+	}
+	return false
+}
+
+type odinLimitWriter struct {
+	w          io.Writer
+	memberRem  int64
+	totalRem   *int64
+	memberName string
+}
+
+func (lw *odinLimitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > lw.memberRem {
+		return 0, apperr.New(apperr.CodeCorruptedInput, "三星归档成员解压/提取输出超过单文件安全上限，已立即中止。", lw.memberName)
+	}
+	if lw.totalRem != nil && int64(len(p)) > *lw.totalRem {
+		return 0, apperr.New(apperr.CodeCorruptedInput, "三星归档累计提取输出超过安全上限，已立即中止。", lw.memberName)
+	}
+	n, err := lw.w.Write(p)
+	lw.memberRem -= int64(n)
+	if lw.totalRem != nil {
+		*lw.totalRem -= int64(n)
+	}
+	return n, err
+}
 
 const odinManifestFileName = "odin-manifest.json"
 
@@ -110,6 +155,7 @@ func InspectArchive(ctx context.Context, sourcePath string) (OdinInspection, err
 	tr := tar.NewReader(io.TeeReader(tarSection, io.MultiWriter(tarMD5, fileSHA)))
 
 	members := make([]OdinMemberInfo, 0)
+	entryCount := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -122,6 +168,13 @@ func InspectArchive(ctx context.Context, sourcePath string) (OdinInspection, err
 		}
 		if err != nil {
 			return OdinInspection{}, apperr.Wrap(apperr.CodeCorruptedInput, "无法解析三星 tar 归档成员。", abs, err)
+		}
+		entryCount++
+		if entryCount > odinMaxTarEntries {
+			return OdinInspection{}, apperr.New(apperr.CodeCorruptedInput, "三星 tar 归档条目数超过安全上限（100000）。", abs)
+		}
+		if isSparseTarHeader(hdr) {
+			return OdinInspection{}, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的三星 tar 成员，已拦截潜在膨胀攻击。", hdr.Name)
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
@@ -237,6 +290,8 @@ func UnpackArchive(
 	seenRel := make(map[string]bool)
 	total := max(len(insp.Members), 1)
 	idx := 0
+	entryCount := 0
+	totalRem := odinMaxTotalBytes
 
 	for {
 		select {
@@ -250,6 +305,13 @@ func UnpackArchive(
 		}
 		if err != nil {
 			return OdinUnpackResult{}, apperr.Wrap(apperr.CodeCorruptedInput, "解包三星 tar 成员失败。", insp.SourcePath, err)
+		}
+		entryCount++
+		if entryCount > odinMaxTarEntries {
+			return OdinUnpackResult{}, apperr.New(apperr.CodeCorruptedInput, "三星 tar 归档条目数超过安全上限（100000）。", insp.SourcePath)
+		}
+		if isSparseTarHeader(hdr) {
+			return OdinUnpackResult{}, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的三星 tar 成员，已拦截潜在膨胀攻击。", hdr.Name)
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
@@ -278,20 +340,21 @@ func UnpackArchive(
 		idx++
 
 		destPath := filepath.Join(imagesDir, filepath.FromSlash(outRel))
-		if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-			return OdinUnpackResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建成员子目录。", destPath, err)
-		}
-		outFile, err := os.Create(destPath)
+		outFile, err := safepath.OpenWriteFileInRoot(imagesDir, destPath, 0o644)
 		if err != nil {
-			return OdinUnpackResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建解包成员文件。", destPath, err)
+			return OdinUnpackResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法安全创建解包成员文件。", destPath, err)
 		}
 
 		outSHA := sha256.New()
-		mw := io.MultiWriter(outFile, outSHA)
+		limW := &odinLimitWriter{
+			w:          io.MultiWriter(outFile, outSHA),
+			memberRem:  odinMaxMemberBytes,
+			totalRem:   &totalRem,
+			memberName: hdr.Name,
+		}
 		var outBytes int64
-		const maxOdinMemberBytes int64 = 64 * 1024 * 1024 * 1024 // 64 GiB per member
 		if shouldDecomp {
-			n, lzHdr, dErr := DecompressLZ4Frame(mw, tr)
+			n, lzHdr, dErr := DecompressLZ4Frame(limW, tr)
 			closeErr := outFile.Close()
 			if dErr != nil {
 				_ = os.Remove(destPath)
@@ -301,23 +364,18 @@ func UnpackArchive(
 				_ = os.Remove(destPath)
 				return OdinUnpackResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "写入解压成员文件失败。", destPath, closeErr)
 			}
-			if n > maxOdinMemberBytes {
-				_ = os.Remove(destPath)
-				return OdinUnpackResult{}, apperr.New(apperr.CodeCorruptedInput, "LZ4 解压成员超过安全上限（64 GiB）。", hdr.Name)
-			}
 			outBytes = n
 			meta.LZ4Header = &lzHdr
 			meta.Decompressed = true
 		} else {
-			n, cErr := io.Copy(mw, io.LimitReader(tr, maxOdinMemberBytes+1))
+			n, cErr := io.Copy(limW, tr)
 			closeErr := outFile.Close()
-			if n > maxOdinMemberBytes {
-				_ = os.Remove(destPath)
-				return OdinUnpackResult{}, apperr.New(apperr.CodeCorruptedInput, "三星归档成员超过安全上限（64 GiB）。", hdr.Name)
-			}
 			if cErr != nil || closeErr != nil {
 				_ = os.Remove(destPath)
 				if cErr != nil {
+					if _, ok := cErr.(*apperr.Error); ok {
+						return OdinUnpackResult{}, cErr
+					}
 					return OdinUnpackResult{}, apperr.Wrap(apperr.CodeCorruptedInput, "提取成员文件失败。", hdr.Name, cErr)
 				}
 				return OdinUnpackResult{}, closeErr

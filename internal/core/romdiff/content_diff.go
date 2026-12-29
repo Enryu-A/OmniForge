@@ -342,6 +342,8 @@ func readArchiveTarget(ctx context.Context, archivePath, rel string) (data []byt
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	const maxDiffTarEntries = 100_000
+	entryCount := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, false, 0, err
@@ -352,6 +354,18 @@ func readArchiveTarget(ctx context.Context, archivePath, rel string) (data []byt
 		}
 		if err != nil {
 			return nil, false, 0, err
+		}
+		entryCount++
+		if entryCount > maxDiffTarEntries {
+			return nil, false, 0, apperr.New(apperr.CodeCorruptedInput, "对比 tar 归档条目数超过安全上限（100000）。", archivePath)
+		}
+		if hdr.Typeflag == tar.TypeGNUSparse || hdr.Typeflag == 'S' {
+			return nil, false, 0, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员。", hdr.Name)
+		}
+		for k := range hdr.PAXRecords {
+			if strings.HasPrefix(k, "GNU.sparse.") {
+				return nil, false, 0, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员。", hdr.Name)
+			}
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue

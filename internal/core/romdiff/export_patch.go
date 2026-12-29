@@ -394,6 +394,8 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 		}
 		defer gz.Close()
 		tr := tar.NewReader(gz)
+		const maxPatchTarEntries = 100_000
+		entryCount := 0
 		for {
 			if err := ctx.Err(); err != nil {
 				return copied, skipped, err
@@ -404,6 +406,18 @@ func streamArchiveFilesToZip(ctx context.Context, archivePath string, rels []str
 			}
 			if nErr != nil {
 				return copied, skipped, nErr
+			}
+			entryCount++
+			if entryCount > maxPatchTarEntries {
+				return copied, skipped, apperr.New(apperr.CodeCorruptedInput, "归档 tar 条目数超过安全上限（100000）。", archivePath)
+			}
+			if hdr.Typeflag == tar.TypeGNUSparse || hdr.Typeflag == 'S' {
+				return copied, skipped, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员。", hdr.Name)
+			}
+			for k := range hdr.PAXRecords {
+				if strings.HasPrefix(k, "GNU.sparse.") {
+					return copied, skipped, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员。", hdr.Name)
+				}
 			}
 			norm := normalizeArchiveEntry(hdr.Name)
 			if !wanted[norm] {
@@ -476,6 +490,8 @@ func indexArchiveExistingEntries(ctx context.Context, archivePath string, wanted
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	const maxPatchTarEntries2 = 100_000
+	entryCount2 := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -486,6 +502,18 @@ func indexArchiveExistingEntries(ctx context.Context, archivePath string, wanted
 		}
 		if nErr != nil {
 			return nil, nErr
+		}
+		entryCount2++
+		if entryCount2 > maxPatchTarEntries2 {
+			return nil, apperr.New(apperr.CodeCorruptedInput, "归档 tar 条目数超过安全上限（100000）。", archivePath)
+		}
+		if hdr.Typeflag == tar.TypeGNUSparse || hdr.Typeflag == 'S' {
+			return nil, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员。", hdr.Name)
+		}
+		for k := range hdr.PAXRecords {
+			if strings.HasPrefix(k, "GNU.sparse.") {
+				return nil, apperr.New(apperr.CodeUnsupportedFormat, "不支持 GNU/PAX sparse 格式的 tar 成员。", hdr.Name)
+			}
 		}
 		norm := normalizeArchiveEntry(hdr.Name)
 		if wanted[norm] {

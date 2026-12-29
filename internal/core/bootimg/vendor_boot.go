@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"omniforge/internal/core/apperr"
+	"omniforge/internal/core/safepath"
 )
 
 const (
@@ -505,12 +506,16 @@ func sanitizeFragmentDirName(index int, rawName string) string {
 	return fmt.Sprintf("frag_%02d_%s", index, clean)
 }
 
-func extractCPIOEntriesToDir(entries []CPIOEntry, targetDir, manifestPath string) (int, error) {
+func extractCPIOEntriesToDir(entries []CPIOEntry, rootDir, targetDir, manifestPath string) (int, error) {
+	cleanRoot := filepath.Clean(rootDir)
 	cleanDir := filepath.Clean(targetDir)
-	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+	if err := safepath.MkdirAllInRoot(cleanRoot, cleanDir, 0o755); err != nil {
 		return 0, err
 	}
 	manifest := make([]RamdiskManifestEntry, 0, len(entries))
+	seenRel := make(map[string]string, len(entries))
+	firstRegByIno := make(map[uint32]string)
+	var totalWritten int64
 	for _, e := range entries {
 		rel, sErr := sanitizeRamdiskRelPath(e.Name)
 		if sErr != nil {
@@ -519,25 +524,55 @@ func extractCPIOEntriesToDir(entries []CPIOEntry, targetDir, manifestPath string
 		if rel == "" {
 			continue
 		}
+		lowRel := strings.ToLower(rel)
+		if prev, dup := seenRel[lowRel]; dup {
+			return 0, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("Ramdisk 存在重复或大小写冲突条目：%s（与 %s 冲突），已拒绝静默覆盖。", rel, prev), rel)
+		}
+		seenRel[lowRel] = rel
+
 		ftype := e.Mode & cpioModeType
 		targetPath := filepath.Join(cleanDir, filepath.FromSlash(rel))
-		if relCheck, rErr := filepath.Rel(cleanDir, targetPath); rErr != nil || !filepath.IsLocal(relCheck) {
-			return 0, apperr.New(apperr.CodeInvalidPath, "Ramdisk 条目目标路径越出解包目录。", e.Name)
+		if err := safepath.EnsureSafeTarget(cleanDir, targetPath); err != nil {
+			return 0, err
 		}
 		switch ftype {
 		case cpioModeDir:
-			if err := os.MkdirAll(targetPath, 0o755); err != nil {
+			if err := safepath.MkdirAllInRoot(cleanDir, targetPath, 0o755); err != nil {
 				return 0, err
 			}
 			manifest = append(manifest, RamdiskManifestEntry{
 				Name: rel, Kind: "dir", Mode: e.Mode, UID: e.UID, GID: e.GID, Ino: e.Ino, Nlink: e.Nlink,
 			})
 		case cpioModeReg:
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			if err := safepath.MkdirAllInRoot(cleanDir, filepath.Dir(targetPath), 0o755); err != nil {
 				return 0, err
 			}
-			if err := os.WriteFile(targetPath, e.Data, 0o644); err != nil {
+			if err := safepath.EnsureSafeTarget(cleanDir, targetPath); err != nil {
 				return 0, err
+			}
+			linked := false
+			if e.Ino != 0 {
+				if firstPath, ok := firstRegByIno[e.Ino]; ok {
+					_ = os.Remove(targetPath)
+					if lErr := os.Link(firstPath, targetPath); lErr == nil {
+						linked = true
+					}
+				}
+			}
+			if !linked {
+				n := int64(len(e.Data))
+				if totalWritten > maxRamdiskDiskExtractBytes-n {
+					return 0, apperr.New(apperr.CodeCorruptedInput, fmt.Sprintf("Ramdisk 解包落盘总大小超过安全上限（%d 字节）。", maxRamdiskDiskExtractBytes), rel)
+				}
+				if err := safepath.WriteFileInRoot(cleanDir, targetPath, e.Data, 0o644); err != nil {
+					return 0, err
+				}
+				totalWritten += n
+				if e.Ino != 0 {
+					if _, exists := firstRegByIno[e.Ino]; !exists {
+						firstRegByIno[e.Ino] = targetPath
+					}
+				}
 			}
 			manifest = append(manifest, RamdiskManifestEntry{
 				Name: rel, Kind: "file", Mode: e.Mode, UID: e.UID, GID: e.GID, Ino: e.Ino, Nlink: e.Nlink,
@@ -556,7 +591,7 @@ func extractCPIOEntriesToDir(entries []CPIOEntry, targetDir, manifestPath string
 	if err != nil {
 		return 0, err
 	}
-	if err := os.WriteFile(manifestPath, mBytes, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanRoot, manifestPath, mBytes, 0o644); err != nil {
 		return 0, err
 	}
 	return len(manifest), nil
@@ -719,7 +754,7 @@ func UnpackVendorBootToDir(srcPath, outDir string) (VendorBootUnpackResult, erro
 
 	if len(pv.DTB) > 0 {
 		dtbPath := filepath.Join(cleanOut, "dtb")
-		if err := os.WriteFile(dtbPath, pv.DTB, 0o644); err != nil {
+		if err := safepath.WriteFileInRoot(cleanOut, dtbPath, pv.DTB, 0o644); err != nil {
 			return VendorBootUnpackResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "写入 dtb 文件失败。", dtbPath, err)
 		}
 		res.DTBPath = dtbPath
@@ -728,7 +763,7 @@ func UnpackVendorBootToDir(srcPath, outDir string) (VendorBootUnpackResult, erro
 	if pv.Info.HeaderVersion == 4 && len(pv.Bootconfig) > 0 {
 		bcPath := filepath.Join(cleanOut, VendorBootconfigFileName)
 		bcText := bytes.TrimRight(pv.Bootconfig, "\x00")
-		if err := os.WriteFile(bcPath, bcText, 0o644); err != nil {
+		if err := safepath.WriteFileInRoot(cleanOut, bcPath, bcText, 0o644); err != nil {
 			return VendorBootUnpackResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "写入 bootconfig.txt 失败。", bcPath, err)
 		}
 		res.BootconfigPath = bcPath
@@ -736,7 +771,7 @@ func UnpackVendorBootToDir(srcPath, outDir string) (VendorBootUnpackResult, erro
 
 	rdRoot := filepath.Join(cleanOut, VendorRamdiskDirName)
 	if pv.Info.HeaderVersion == 4 && len(pv.VendorRamdiskTable) > 0 {
-		if err := os.MkdirAll(rdRoot, 0o755); err != nil {
+		if err := safepath.MkdirAllInRoot(cleanOut, rdRoot, 0o755); err != nil {
 			return VendorBootUnpackResult{}, err
 		}
 		fragsMeta := make([]VendorRamdiskEntryInfo, len(pv.VendorRamdiskTable))
@@ -745,14 +780,14 @@ func UnpackVendorBootToDir(srcPath, outDir string) (VendorBootUnpackResult, erro
 			dirBase := sanitizeFragmentDirName(i, entry.Name)
 			rawRel := filepath.ToSlash(filepath.Join(VendorRamdiskDirName, dirBase+".raw"))
 			rawFull := filepath.Join(cleanOut, filepath.FromSlash(rawRel))
-			if err := os.WriteFile(rawFull, fragData, 0o644); err != nil {
+			if err := safepath.WriteFileInRoot(cleanOut, rawFull, fragData, 0o644); err != nil {
 				return VendorBootUnpackResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "写入 vendor_ramdisk 原始片段失败。", rawFull, err)
 			}
 			entry.RawFile = rawRel
 			if entries, dErr := DecodeRamdiskEntries(fragData); dErr == nil && len(entries) > 0 {
 				fragDirRel := filepath.ToSlash(filepath.Join(VendorRamdiskDirName, dirBase))
 				fragManRel := filepath.ToSlash(filepath.Join(VendorRamdiskDirName, dirBase+".manifest.json"))
-				cnt, eErr := extractCPIOEntriesToDir(entries, filepath.Join(cleanOut, filepath.FromSlash(fragDirRel)), filepath.Join(cleanOut, filepath.FromSlash(fragManRel)))
+				cnt, eErr := extractCPIOEntriesToDir(entries, cleanOut, filepath.Join(cleanOut, filepath.FromSlash(fragDirRel)), filepath.Join(cleanOut, filepath.FromSlash(fragManRel)))
 				if eErr != nil {
 					return VendorBootUnpackResult{}, eErr
 				}
@@ -770,12 +805,12 @@ func UnpackVendorBootToDir(srcPath, outDir string) (VendorBootUnpackResult, erro
 		res.RamdiskDir = rdRoot
 	} else if len(pv.VendorRamdisk) > 0 {
 		rawFull := filepath.Join(cleanOut, "vendor_ramdisk.raw")
-		if err := os.WriteFile(rawFull, pv.VendorRamdisk, 0o644); err != nil {
+		if err := safepath.WriteFileInRoot(cleanOut, rawFull, pv.VendorRamdisk, 0o644); err != nil {
 			return VendorBootUnpackResult{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "写入 vendor_ramdisk.raw 失败。", rawFull, err)
 		}
 		if entries, dErr := DecodeRamdiskEntries(pv.VendorRamdisk); dErr == nil && len(entries) > 0 {
 			manFull := filepath.Join(cleanOut, VendorRamdiskManifestName)
-			if _, eErr := extractCPIOEntriesToDir(entries, rdRoot, manFull); eErr != nil {
+			if _, eErr := extractCPIOEntriesToDir(entries, cleanOut, rdRoot, manFull); eErr != nil {
 				return VendorBootUnpackResult{}, eErr
 			}
 			meta.RamdiskExtracted = true
@@ -788,7 +823,7 @@ func UnpackVendorBootToDir(srcPath, outDir string) (VendorBootUnpackResult, erro
 	if err != nil {
 		return VendorBootUnpackResult{}, err
 	}
-	if err := os.WriteFile(metaPath, metaBytes, 0o644); err != nil {
+	if err := safepath.WriteFileInRoot(cleanOut, metaPath, metaBytes, 0o644); err != nil {
 		return VendorBootUnpackResult{}, err
 	}
 	res.MetaPath = metaPath
