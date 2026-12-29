@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -517,6 +518,43 @@ func (s *Service) lockProjectContext(ctx context.Context, workTree string) (func
 			s.releaseProjectLockRef(key, entry)
 		})
 	}, nil
+}
+
+// lockProjectContexts acquires project locks for multiple worktree/output roots in canonical sorted
+// key order (deduplicating aliases) to prevent AB-BA deadlocks when an operation touches multiple roots.
+func (s *Service) lockProjectContexts(ctx context.Context, targets []string) (func(), error) {
+	seen := make(map[string]string, len(targets))
+	keys := make([]string, 0, len(targets))
+	for _, raw := range targets {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		k := projectLockKey(raw)
+		if _, ok := seen[k]; !ok {
+			seen[k] = raw
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return func() {}, nil
+	}
+	sort.Strings(keys)
+	unlocks := make([]func(), 0, len(keys))
+	releaseAll := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
+	for _, k := range keys {
+		u, err := s.lockProjectContext(ctx, seen[k])
+		if err != nil {
+			releaseAll()
+			return func() {}, err
+		}
+		unlocks = append(unlocks, u)
+	}
+	var once sync.Once
+	return func() { once.Do(releaseAll) }, nil
 }
 
 // UpdateSettings validates, persists, and immediately applies new GlobalSettings without restart.

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.10] - 2026-12-29
+
+### Fixed
+- **v2.0.9 下一轮修复任务单第一批（1.1–1.3：死锁与并发收口）**：
+  - **1.1 快照回滚与运行中卡片并发写同一工作树**：`RollbackPortingSnapshot` 与 `RollbackPortingSingleFile` 新增 `portingActiveBoards` 活动看板检查（运行中直接拒绝返回 `OF-1006`），并通过新增的排序去重多根锁 `lockProjectContexts` 对全部 `allowedRoots` 加与卡片执行相同的项目锁。
+  - **1.2 输出类卡片项目锁与原子唯一路径预留**：`derivePortingCardWriteLockTarget` 为 Root/Super/AVB/Export 7 类输出卡片补齐项目锁目标；删除非原子 `sysinfo.ResolveUniqueOutputPath`，以内核原子的 `sysinfo.ReserveUniqueDir`（`os.Mkdir`）与 `sysinfo.ReserveUniqueFile`（`O_CREATE|O_EXCL`）替换全仓 16 处调用点。
+  - **1.3 取消窄窗口持久化**：`taskqueue.Queue` 增加 `inFlightSubmits` + `pendingCancels`，覆盖 `OnBeforeEnqueue` 到入表之间的取消窗口并在入表时直接置为 `StatusCancelled` 不再调度执行；`CancelPortingRun` 同步持久化 `portingCancelPending`。
+
 ## [2.0.9] - 2026-12-29
 
 ### Fixed

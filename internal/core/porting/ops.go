@@ -781,16 +781,9 @@ func ExportDSUZip(imagePaths []string, desiredZipPath string) (string, error) {
 	if len(imagePaths) == 0 {
 		return "", apperr.New(apperr.CodeInvalidPath, "导出 DSU 包至少需要一个分区镜像（如 system.img）。", "")
 	}
-	outPath, _, err := sysinfo.ResolveUniqueOutputPath(desiredZipPath)
+	f, outPath, _, err := sysinfo.ReserveUniqueFile(desiredZipPath, 0o644)
 	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "创建 DSU 压缩包失败。", outPath, err)
+		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "创建 DSU 压缩包失败。", desiredZipPath, err)
 	}
 	zw := zip.NewWriter(f)
 	for _, img := range imagePaths {
@@ -989,16 +982,9 @@ func ExportRecoveryZip(imagePaths []string, desiredZipPath, boardName string) (s
 	if len(imagePaths) == 0 {
 		return "", apperr.New(apperr.CodeInvalidPath, "导出卡刷包至少需要一个分区镜像。", "")
 	}
-	outPath, _, err := sysinfo.ResolveUniqueOutputPath(desiredZipPath)
+	f, outPath, _, err := sysinfo.ReserveUniqueFile(desiredZipPath, 0o644)
 	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "创建卡刷包失败。", outPath, err)
+		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "创建卡刷包失败。", desiredZipPath, err)
 	}
 	zw := zip.NewWriter(f)
 
@@ -1110,12 +1096,13 @@ func ExportFastbootFolderWithOptions(imagePaths []string, desiredDir, boardName 
 	if len(imagePaths) == 0 {
 		return "", apperr.New(apperr.CodeInvalidPath, "导出线刷包至少需要一个分区镜像。", "")
 	}
-	outDir, _, err := sysinfo.ResolveUniqueOutputPath(desiredDir)
+	outDir, _, err := sysinfo.ReserveUniqueDir(desiredDir)
 	if err != nil {
 		return "", err
 	}
 	imgDir := filepath.Join(outDir, "images")
 	if err := os.MkdirAll(imgDir, 0o755); err != nil {
+		_ = os.RemoveAll(outDir)
 		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建线刷包输出目录。", imgDir, err)
 	}
 

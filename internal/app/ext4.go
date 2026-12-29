@@ -11,7 +11,6 @@ import (
 	"omniforge/internal/core/apperr"
 	"omniforge/internal/core/fsctx"
 	"omniforge/internal/core/imgengine"
-	"omniforge/internal/core/sysinfo"
 	"omniforge/internal/core/taskqueue"
 )
 
@@ -79,10 +78,7 @@ func (s *Service) executeExt4RepackLocked(ctx context.Context, rep taskqueue.Rep
 		return ext4Export{}, err
 	}
 	fileName := sanitizeOutputImgName(req.OutputFileName, bundle.Meta.PartitionName)
-	output, _, uErr := sysinfo.ResolveUniqueOutputPath(filepath.Join(dir, fileName))
-	if uErr != nil {
-		return ext4Export{}, uErr
-	}
+	output := filepath.Join(dir, fileName)
 	report := filepath.Join(reportDir, "ext4-repack-report.json")
 	complete := false
 	defer func() {

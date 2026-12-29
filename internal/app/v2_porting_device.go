@@ -190,20 +190,19 @@ func (s *Service) CancelPortingRun(boardID string) Response[bool] {
 	s.portingRunMu.Lock()
 	if targetBoard != "" {
 		if tid, ok := s.portingActiveBoards[targetBoard]; ok {
-			if tid == "" {
-				// Still in pre-submit reservation window; mark pending cancel so SubmitWithHooks cancels immediately.
-				s.portingCancelPending[targetBoard] = true
-				cancelled = true
-			} else {
+			// Always persist pending cancel intent until task reaches terminal state,
+			// covering both pre-submit and OnBeforeEnqueue->enqueue windows.
+			s.portingCancelPending[targetBoard] = true
+			cancelled = true
+			if tid != "" {
 				taskIDsToCancel = append(taskIDsToCancel, tid)
 			}
 		}
 	} else {
 		for bid, tid := range s.portingActiveBoards {
-			if tid == "" {
-				s.portingCancelPending[bid] = true
-				cancelled = true
-			} else {
+			s.portingCancelPending[bid] = true
+			cancelled = true
+			if tid != "" {
 				taskIDsToCancel = append(taskIDsToCancel, tid)
 			}
 		}

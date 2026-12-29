@@ -423,9 +423,9 @@ func writeForceADBModuleZIP(outDir string, spec PresetSpec, props map[string]str
 		name = "OmniForge Force-ADB Debug (" + string(spec.ID) + ")"
 	}
 	modID := "omniforge_force_adb_" + strings.ReplaceAll(string(spec.ID), "-", "_")
-	dst, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(outDir, modID+".zip"))
+	f, dst, _, err := sysinfo.ReserveUniqueFile(filepath.Join(outDir, modID+".zip"), 0o644)
 	if err != nil {
-		return "", err
+		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "创建强开 ADB 模块 ZIP 失败。", filepath.Join(outDir, modID+".zip"), err)
 	}
 
 	var keys []string
@@ -454,10 +454,6 @@ chmod 0644 "$MODPATH/module.prop" "$MODPATH/system.prop"
 `
 	customizeSh := "#!/system/bin/sh\nui_print \"[OmniForge] Installing Force-ADB Debug Module (DEBUG ONLY)\"\n"
 
-	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return "", apperr.Wrap(apperr.CodeStateSaveFailed, "创建强开 ADB 模块 ZIP 失败。", dst, err)
-	}
 	zw := zip.NewWriter(f)
 	entries := []struct {
 		name string

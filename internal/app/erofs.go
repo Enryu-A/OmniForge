@@ -15,7 +15,6 @@ import (
 	"omniforge/internal/core/erofslab"
 	"omniforge/internal/core/fsctx"
 	"omniforge/internal/core/imgengine"
-	"omniforge/internal/core/sysinfo"
 	"omniforge/internal/core/taskqueue"
 )
 
@@ -140,10 +139,7 @@ func (s *Service) executeErofsRepackLocked(ctx context.Context, rep taskqueue.Re
 		return erofsExport{}, err
 	}
 	fileName := sanitizeOutputImgName(req.OutputFileName, bundle.Meta.PartitionName)
-	output, _, uErr := sysinfo.ResolveUniqueOutputPath(filepath.Join(dir, fileName))
-	if uErr != nil {
-		return erofsExport{}, uErr
-	}
+	output := filepath.Join(dir, fileName)
 	reportPath := filepath.Join(reportDir, "erofs-repack-report.json")
 	complete := false
 	defer func() {

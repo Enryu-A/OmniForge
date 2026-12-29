@@ -176,10 +176,12 @@ type Queue struct {
 	logger *applog.Logger
 	sink   EventSink
 
-	seq   uint64
-	mu    sync.RWMutex
-	order []string
-	tasks map[string]*managedTask
+	seq             uint64
+	mu              sync.RWMutex
+	order           []string
+	tasks           map[string]*managedTask
+	inFlightSubmits map[string]struct{}
+	pendingCancels  map[string]struct{}
 
 	workCh chan *managedTask
 	stopCh chan struct{}
@@ -193,11 +195,13 @@ func New(workerCount int, logger *applog.Logger, sink EventSink) *Queue {
 		workerCount = 2
 	}
 	q := &Queue{
-		logger: logger,
-		sink:   sink,
-		tasks:  make(map[string]*managedTask),
-		workCh: make(chan *managedTask, 256),
-		stopCh: make(chan struct{}),
+		logger:          logger,
+		sink:            sink,
+		tasks:           make(map[string]*managedTask),
+		inFlightSubmits: make(map[string]struct{}),
+		pendingCancels:  make(map[string]struct{}),
+		workCh:          make(chan *managedTask, 256),
+		stopCh:          make(chan struct{}),
 	}
 	for i := 0; i < workerCount; i++ {
 		q.wg.Add(1)
@@ -249,15 +253,51 @@ func (q *Queue) SubmitWithHooks(kind, title string, fn TaskFunc, hooks SubmitHoo
 	}
 	queuedSnap := mt.snap
 
-	if hooks.OnBeforeEnqueue != nil {
-		hooks.OnBeforeEnqueue(taskID)
-	}
-
+	// Register taskID as in-flight before OnBeforeEnqueue so a Cancel(taskID) arriving
+	// between OnBeforeEnqueue and enqueue lock acquisition is persisted in pendingCancels.
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
 		cancel()
 		return "", apperr.New(apperr.CodeInternalError, "任务队列已关闭，无法提交新任务。", "queue closed")
+	}
+	q.inFlightSubmits[taskID] = struct{}{}
+	q.mu.Unlock()
+
+	if hooks.OnBeforeEnqueue != nil {
+		hooks.OnBeforeEnqueue(taskID)
+	}
+
+	q.mu.Lock()
+	delete(q.inFlightSubmits, taskID)
+	_, preCancelled := q.pendingCancels[taskID]
+	delete(q.pendingCancels, taskID)
+	if q.closed {
+		q.mu.Unlock()
+		cancel()
+		return "", apperr.New(apperr.CodeInternalError, "任务队列已关闭，无法提交新任务。", "queue closed")
+	}
+	if preCancelled {
+		mt.mu.Lock()
+		mt.snap.Status = StatusCancelled
+		mt.snap.StageText = "已取消"
+		mt.snap.FinishedAt = time.Now().Format("2006-01-02T15:04:05.000-07:00")
+		pub := apperr.New(apperr.CodeTaskCancelled, "任务已由用户取消。", fmt.Sprintf("taskID=%s", taskID)).Public()
+		mt.snap.PublicError = &pub
+		mt.eventSeq++
+		cancelSeq := mt.eventSeq
+		cancelSnap := mt.snap
+		mt.mu.Unlock()
+		q.order = append(q.order, taskID)
+		q.tasks[taskID] = mt
+		q.mu.Unlock()
+		cancel()
+		if q.logger != nil {
+			q.logger.Info("taskqueue", fmt.Sprintf("任务在入队前已被取消: %s (%s)", cancelSnap.Title, cancelSnap.ID), "")
+		}
+		mt.fireDone(StatusCancelled)
+		q.emitTask(mt, cancelSeq, cancelSnap)
+		return taskID, nil
 	}
 	q.order = append(q.order, taskID)
 	q.tasks[taskID] = mt
@@ -279,14 +319,20 @@ func (q *Queue) SubmitWithHooks(kind, title string, fn TaskFunc, hooks SubmitHoo
 	return taskID, nil
 }
 
-// Cancel requests cancellation of a queued or running task.
+// Cancel requests cancellation of a queued, in-flight-submit, or running task.
 func (q *Queue) Cancel(taskID string) error {
-	q.mu.RLock()
+	q.mu.Lock()
 	mt, ok := q.tasks[taskID]
-	q.mu.RUnlock()
 	if !ok {
+		if _, submitting := q.inFlightSubmits[taskID]; submitting {
+			q.pendingCancels[taskID] = struct{}{}
+			q.mu.Unlock()
+			return nil
+		}
+		q.mu.Unlock()
 		return apperr.New(apperr.CodeInvalidPath, "未找到指定的后台任务。", fmt.Sprintf("taskID=%s", taskID))
 	}
+	q.mu.Unlock()
 
 	mt.mu.Lock()
 	status := mt.snap.Status

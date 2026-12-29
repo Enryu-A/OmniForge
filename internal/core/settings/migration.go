@@ -341,12 +341,9 @@ func ImportMigrationPack(
 		}
 	}
 
-	// Backup any existing files that will be overwritten
+	// Backup any existing files that will be overwritten (atomically reserving backupRoot on first backup)
 	ts := time.Now().Format("20060102-150405")
-	backupRoot, _, _ := sysinfo.ResolveUniqueOutputPath(filepath.Join(dataRoot, "migration-backup-"+ts))
-	if backupRoot == "" {
-		backupRoot = filepath.Join(dataRoot, "migration-backup-"+ts)
-	}
+	backupRoot := ""
 	backupCreated := false
 	backupFile := func(src, relDst string) error {
 		if st, err := os.Stat(src); err != nil || st.IsDir() {
@@ -355,6 +352,13 @@ func ImportMigrationPack(
 		raw, err := os.ReadFile(src)
 		if err != nil {
 			return err
+		}
+		if backupRoot == "" {
+			reserved, _, rErr := sysinfo.ReserveUniqueDir(filepath.Join(dataRoot, "migration-backup-"+ts))
+			if rErr != nil {
+				return rErr
+			}
+			backupRoot = reserved
 		}
 		dst := filepath.Join(backupRoot, relDst)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {

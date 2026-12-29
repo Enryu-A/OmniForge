@@ -853,11 +853,8 @@ func (s *Service) RunBatchAVBChainSign(vbmetaPath string, updates []BatchAVBPart
 		outputRoot = s.settingsMgr.Get().Paths.ProjectsDir
 	}
 	id, err := s.queue.Submit("avb_batch_sign", fmt.Sprintf("批量更新 vbmeta（%d 分区）", len(updates)), func(ctx context.Context, rep taskqueue.Reporter) (any, error) {
-		outDir, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(outputRoot, "avb-batch-"+time.Now().Format("20060102-150405")))
+		outDir, _, err := sysinfo.ReserveUniqueDir(filepath.Join(outputRoot, "avb-batch-"+time.Now().Format("20060102-150405")))
 		if err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			return nil, err
 		}
 		completed := false

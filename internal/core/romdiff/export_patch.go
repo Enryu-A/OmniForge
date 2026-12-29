@@ -100,14 +100,9 @@ func ExportDiffToModuleZIP(
 
 	modID := "omniforge_diff_" + time.Now().Format("20060102_150405")
 	desiredZip := filepath.Join(outputDir, modID+".zip")
-	outZip, _, err := sysinfo.ResolveUniqueOutputPath(desiredZip)
+	f, outZip, _, err := sysinfo.ReserveUniqueFile(desiredZip, 0o644)
 	if err != nil {
-		return ModuleExportResult{}, err
-	}
-
-	f, err := os.OpenFile(outZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return ModuleExportResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建模块 ZIP 文件。", outZip, err)
+		return ModuleExportResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建模块 ZIP 文件。", desiredZip, err)
 	}
 	cleanup := true
 	defer func() {

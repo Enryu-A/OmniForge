@@ -74,11 +74,6 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 		fname += ".zip"
 	}
 
-	outZip, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(req.OutputDir, fname))
-	if err != nil {
-		return BootAnimBuildResult{}, err
-	}
-
 	// Copy and sort multi-image sequences lexicographically so Windows multi-select order never scrambles frames
 	sources := append([]string(nil), req.SourcePaths...)
 	if len(sources) > 1 {
@@ -90,9 +85,9 @@ func BuildBootAnimationZIP(req BootAnimBuildRequest) (BootAnimBuildResult, error
 	// Stream frames straight into a STORE-only ZIP to avoid OOM on large frame sequences.
 	// Android bootanimation reads desc.txt anywhere in the ZIP, so writing part0/*.png first and desc.txt last
 	// lets us know final width/height without buffering all PNGs in RAM.
-	f, err := os.OpenFile(outZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	f, outZip, _, err := sysinfo.ReserveUniqueFile(filepath.Join(req.OutputDir, fname), 0o644)
 	if err != nil {
-		return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建开机动画 ZIP 文件。", outZip, err)
+		return BootAnimBuildResult{}, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建开机动画 ZIP 文件。", filepath.Join(req.OutputDir, fname), err)
 	}
 	cleanup := true
 	defer func() {

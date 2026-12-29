@@ -667,13 +667,9 @@ func extractSinglePartition(ctx context.Context, ra io.ReaderAt, srcSize, baseDa
 	}
 
 	desiredOut := filepath.Join(imagesDir, safeName+".img")
-	outPath, _, uErr := sysinfo.ResolveUniqueOutputPath(desiredOut)
+	f, outPath, _, uErr := sysinfo.ReserveUniqueFile(desiredOut, 0o644)
 	if uErr != nil {
-		return ExtractedPartition{}, uErr
-	}
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
-	if err != nil {
-		return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法创建分区输出文件。", outPath, err)
+		return ExtractedPartition{}, apperr.Wrap(apperr.CodeImageUnpackFailed, "无法原子预留分区输出文件。", desiredOut, uErr)
 	}
 	ok := false
 	defer func() {

@@ -8,15 +8,15 @@ import (
 	"testing"
 )
 
-func TestResolveUniqueOutputPathPreservesDotsInDirectoryNames(t *testing.T) {
+func TestReserveUniquePreservesDotsInDirectoryNames(t *testing.T) {
 	tmp := t.TempDir()
 	dirWithDots := filepath.Join(tmp, "miui_V14.0.8")
 	if err := os.MkdirAll(dirWithDots, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, renamed, err := ResolveUniqueOutputPath(dirWithDots)
+	got, renamed, err := ReserveUniqueDir(dirWithDots)
 	if err != nil {
-		t.Fatalf("ResolveUniqueOutputPath failed: %v", err)
+		t.Fatalf("ReserveUniqueDir failed: %v", err)
 	}
 	if !renamed {
 		t.Fatalf("expected renamed=true for existing directory")
@@ -31,10 +31,11 @@ func TestResolveUniqueOutputPathPreservesDotsInDirectoryNames(t *testing.T) {
 	if err := os.WriteFile(filePath, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gotFile, renamedFile, err := ResolveUniqueOutputPath(filePath)
+	f, gotFile, renamedFile, err := ReserveUniqueFile(filePath, 0o644)
 	if err != nil || !renamedFile {
 		t.Fatalf("file unique path err=%v renamed=%v", err, renamedFile)
 	}
+	_ = f.Close()
 	if wantFile := filepath.Join(tmp, "rom_v1-2.tar.gz"); gotFile != wantFile {
 		t.Fatalf("file unique path = %q, want %q", gotFile, wantFile)
 	}

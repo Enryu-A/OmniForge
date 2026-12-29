@@ -24,43 +24,43 @@ func TestCheckRequiredDiskSpaceReportsExactDeficit(t *testing.T) {
 	}
 }
 
-func TestResolveUniqueOutputPathNeverOverwrites(t *testing.T) {
+func TestReserveUniqueFileAndDirNeverOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	orig := filepath.Join(dir, "system.img")
 
-	// First time: unused -> returns original path
-	got1, renamed1, err := ResolveUniqueOutputPath(orig)
+	// First time: unused -> reserves original path atomically
+	f1, got1, renamed1, err := ReserveUniqueFile(orig, 0o644)
 	if err != nil || renamed1 || got1 != orig {
-		t.Fatalf("first ResolveUniqueOutputPath got (%q, %v, %v)", got1, renamed1, err)
+		t.Fatalf("first ReserveUniqueFile got (%q, %v, %v)", got1, renamed1, err)
 	}
-	if err := os.WriteFile(orig, []byte("v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = f1.WriteString("v1")
+	_ = f1.Close()
 
-	// Second time: exists -> returns system-2.img
-	got2, renamed2, err := ResolveUniqueOutputPath(orig)
+	// Second time: exists -> reserves system-2.img atomically
+	f2, got2, renamed2, err := ReserveUniqueFile(orig, 0o644)
 	if err != nil || !renamed2 || got2 != filepath.Join(dir, "system-2.img") {
-		t.Fatalf("second ResolveUniqueOutputPath got (%q, %v, %v)", got2, renamed2, err)
+		t.Fatalf("second ReserveUniqueFile got (%q, %v, %v)", got2, renamed2, err)
 	}
-	if err := os.WriteFile(got2, []byte("v2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = f2.WriteString("v2")
+	_ = f2.Close()
 
-	// Third time: returns system-3.img
-	got3, renamed3, err := ResolveUniqueOutputPath(orig)
+	// Third time: reserves system-3.img atomically
+	f3, got3, renamed3, err := ReserveUniqueFile(orig, 0o644)
 	if err != nil || !renamed3 || got3 != filepath.Join(dir, "system-3.img") {
-		t.Fatalf("third ResolveUniqueOutputPath got (%q, %v, %v)", got3, renamed3, err)
+		t.Fatalf("third ReserveUniqueFile got (%q, %v, %v)", got3, renamed3, err)
 	}
+	_ = f3.Close()
 
 	// Compound extension .tar.gz preserved cleanly
 	tgz := filepath.Join(dir, "rom.tar.gz")
 	if err := os.WriteFile(tgz, []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gotTgz, renamedTgz, err := ResolveUniqueOutputPath(tgz)
+	fTgz, gotTgz, renamedTgz, err := ReserveUniqueFile(tgz, 0o644)
 	if err != nil || !renamedTgz || gotTgz != filepath.Join(dir, "rom-2.tar.gz") {
-		t.Fatalf("compound ext ResolveUniqueOutputPath got (%q, %v, %v)", gotTgz, renamedTgz, err)
+		t.Fatalf("compound ext ReserveUniqueFile got (%q, %v, %v)", gotTgz, renamedTgz, err)
 	}
+	_ = fTgz.Close()
 }
 
 func TestFormatSourceIOErrorIdentifiesFileAndStage(t *testing.T) {

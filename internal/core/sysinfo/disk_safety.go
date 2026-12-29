@@ -62,39 +62,63 @@ func CheckRequiredDiskSpace(targetDir string, requiredBytes uint64, operationLab
 	return nil
 }
 
-// ResolveUniqueOutputPath ensures an export path NEVER silently overwrites an existing file or folder.
-// If desiredPath does not exist, it returns (desiredPath, false, nil).
-// Otherwise it appends -2, -3, ... before the extension (supporting compound .tar.gz / .tar.md5).
-func ResolveUniqueOutputPath(desiredPath string) (string, bool, error) {
+// ReserveUniqueDir atomically reserves and creates an exclusive directory at desiredPath
+// (or desiredPath-2, -3, ... on collision) using kernel-atomic os.Mkdir, eliminating TOCTOU races.
+func ReserveUniqueDir(desiredPath string) (string, bool, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(desiredPath))
 	if cleaned == "" || cleaned == "." {
-		return "", false, apperr.New(apperr.CodeInvalidPath, "输出路径不能为空。", desiredPath)
+		return "", false, apperr.New(apperr.CodeInvalidPath, "输出目录路径不能为空。", desiredPath)
 	}
-	st, err := os.Lstat(cleaned)
-	if os.IsNotExist(err) {
+	parent := filepath.Dir(cleaned)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", false, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建父级输出目录。", parent, err)
+	}
+	if err := os.Mkdir(cleaned, 0o755); err == nil {
 		return cleaned, false, nil
-	} else if err != nil {
-		return "", false, apperr.Wrap(apperr.CodeInvalidPath, "检查目标输出路径状态失败。", cleaned, err)
+	} else if !os.IsExist(err) {
+		return "", false, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建目标输出目录。", cleaned, err)
 	}
 
-	dir := filepath.Dir(cleaned)
 	base := filepath.Base(cleaned)
-	var stem, ext string
-	if st.IsDir() {
-		// Never split dots inside a directory name (e.g. "miui_V14.0.8" -> "miui_V14.0.8-2").
-		stem = base
-		ext = ""
-	} else {
-		stem, ext = splitCompoundExt(base)
-	}
-
 	for i := 2; i <= 10000; i++ {
-		candidate := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+		candidate := filepath.Join(parent, fmt.Sprintf("%s-%d", base, i))
+		if err := os.Mkdir(candidate, 0o755); err == nil {
 			return candidate, true, nil
+		} else if !os.IsExist(err) {
+			return "", false, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建唯一输出目录。", candidate, err)
 		}
 	}
-	return "", false, apperr.New(apperr.CodeStateSaveFailed, "目标目录同名成品过多，无法自动分配新文件名，请手动清理或更换目录。", cleaned)
+	return "", false, apperr.New(apperr.CodeStateSaveFailed, "目标目录同名文件夹过多，无法自动分配新目录名，请手动清理或更换目录。", cleaned)
+}
+
+// ReserveUniqueFile atomically reserves and opens a new exclusive file at desiredPath
+// (or desiredPath-2, -3, ... before the extension on collision) using O_CREATE|O_EXCL,
+// eliminating Lstat-then-create TOCTOU races. Caller owns and must close the returned *os.File.
+func ReserveUniqueFile(desiredPath string, perm os.FileMode) (*os.File, string, bool, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(desiredPath))
+	if cleaned == "" || cleaned == "." {
+		return nil, "", false, apperr.New(apperr.CodeInvalidPath, "输出文件路径不能为空。", desiredPath)
+	}
+	dir := filepath.Dir(cleaned)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, "", false, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建父级输出目录。", dir, err)
+	}
+	if f, err := os.OpenFile(cleaned, os.O_CREATE|os.O_EXCL|os.O_RDWR, perm); err == nil {
+		return f, cleaned, false, nil
+	} else if !os.IsExist(err) {
+		return nil, "", false, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建目标输出文件。", cleaned, err)
+	}
+
+	stem, ext := splitCompoundExt(filepath.Base(cleaned))
+	for i := 2; i <= 10000; i++ {
+		candidate := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
+		if f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_RDWR, perm); err == nil {
+			return f, candidate, true, nil
+		} else if !os.IsExist(err) {
+			return nil, "", false, apperr.Wrap(apperr.CodeStateSaveFailed, "无法创建唯一输出文件。", candidate, err)
+		}
+	}
+	return nil, "", false, apperr.New(apperr.CodeStateSaveFailed, "目标目录同名成品过多，无法自动分配新文件名，请手动清理或更换目录。", cleaned)
 }
 
 func splitCompoundExt(base string) (stem, ext string) {

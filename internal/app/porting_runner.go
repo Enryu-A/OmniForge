@@ -106,17 +106,39 @@ func collectBoardAllowedWorkRoots(board *porting.Board) []string {
 }
 
 // RollbackPortingSnapshot reverts all worktree files touched by snapshotID without deleting user external files.
+// Blocks when the board is actively running and acquires sorted project locks on all allowedRoots
+// so rollback can never race with concurrent card writes on the same worktree.
 func (s *Service) RollbackPortingSnapshot(boardID, snapshotID string) Response[porting.Board] {
-	s.workspaceMu.Lock()
-	defer s.workspaceMu.Unlock()
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	if s.portingSnaps == nil || s.portingStore == nil {
 		return errResp[porting.Board](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植快照服务未初始化。", ""))
+	}
+	s.portingRunMu.Lock()
+	_, boardRunning := s.portingActiveBoards[boardID]
+	s.portingRunMu.Unlock()
+	if boardRunning {
+		return errResp[porting.Board](s.logger, "porting", apperr.New(apperr.CodeBlocked, "当前移植看板正在运行中，请先等待完成或停止运行后再回滚快照。", boardID))
 	}
 	board, err := s.portingStore.Get(boardID)
 	if err != nil {
 		return errResp[porting.Board](s.logger, "porting", err)
 	}
 	allowedRoots := collectBoardAllowedWorkRoots(&board)
+	unlockRoots, lErr := s.lockProjectContexts(context.Background(), allowedRoots)
+	if lErr != nil {
+		return errResp[porting.Board](s.logger, "porting", lErr)
+	}
+	defer unlockRoots()
+
+	// Re-check active board status after acquiring project locks.
+	s.portingRunMu.Lock()
+	_, boardRunning = s.portingActiveBoards[boardID]
+	s.portingRunMu.Unlock()
+	if boardRunning {
+		return errResp[porting.Board](s.logger, "porting", apperr.New(apperr.CodeBlocked, "当前移植看板正在运行中，请先等待完成或停止运行后再回滚快照。", boardID))
+	}
+
 	manifest, err := s.portingSnaps.Restore(boardID, snapshotID, allowedRoots)
 	if err != nil {
 		return errResp[porting.Board](s.logger, "porting", err)
@@ -138,16 +160,35 @@ func (s *Service) RollbackPortingSnapshot(boardID, snapshotID string) Response[p
 
 // RollbackPortingSingleFile reverts a single file within a card's snapshot (File Patch single-item rollback).
 func (s *Service) RollbackPortingSingleFile(boardID, snapshotID, targetPath string) Response[bool] {
-	s.workspaceMu.Lock()
-	defer s.workspaceMu.Unlock()
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
 	if s.portingSnaps == nil || s.portingStore == nil {
 		return errResp[bool](s.logger, "porting", apperr.New(apperr.CodeInternalError, "移植快照服务未初始化。", ""))
+	}
+	s.portingRunMu.Lock()
+	_, boardRunning := s.portingActiveBoards[boardID]
+	s.portingRunMu.Unlock()
+	if boardRunning {
+		return errResp[bool](s.logger, "porting", apperr.New(apperr.CodeBlocked, "当前移植看板正在运行中，请先等待完成或停止运行后再回滚单个文件。", boardID))
 	}
 	board, err := s.portingStore.Get(boardID)
 	if err != nil {
 		return errResp[bool](s.logger, "porting", err)
 	}
 	allowedRoots := collectBoardAllowedWorkRoots(&board)
+	unlockRoots, lErr := s.lockProjectContexts(context.Background(), allowedRoots)
+	if lErr != nil {
+		return errResp[bool](s.logger, "porting", lErr)
+	}
+	defer unlockRoots()
+
+	s.portingRunMu.Lock()
+	_, boardRunning = s.portingActiveBoards[boardID]
+	s.portingRunMu.Unlock()
+	if boardRunning {
+		return errResp[bool](s.logger, "porting", apperr.New(apperr.CodeBlocked, "当前移植看板正在运行中，请先等待完成或停止运行后再回滚单个文件。", boardID))
+	}
+
 	if err := s.portingSnaps.RestoreSingleFile(boardID, snapshotID, targetPath, allowedRoots); err != nil {
 		return errResp[bool](s.logger, "porting", err)
 	}
@@ -409,7 +450,7 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 			}
 
 			var cardUnlock func()
-			if lockTarget := derivePortingCardWriteLockTarget(&b, &b.Cards[cIdx]); lockTarget != "" {
+			if lockTarget := derivePortingCardWriteLockTarget(&b, &b.Cards[cIdx], s.settingsMgr.Get().Paths.ProjectsDir); lockTarget != "" {
 				var lErr error
 				cardUnlock, lErr = s.lockProjectContext(ctx, lockTarget)
 				if lErr != nil {
@@ -512,12 +553,16 @@ func (s *Service) submitPortingExecution(boardID, targetCardID string, singleOnl
 	return okResp(taskID)
 }
 
-// derivePortingCardWriteLockTarget computes the exact workspace/worktree directory that a porting
-// card will write to (matching executeSinglePortingCard's target resolution across all card types)
-// so concurrent boards or tasks targeting the same directory are strictly serialized.
-func derivePortingCardWriteLockTarget(board *porting.Board, card *porting.Card) string {
+// derivePortingCardWriteLockTarget computes the exact workspace/worktree or output directory that
+// a porting card will write to (matching executeSinglePortingCard's target resolution across all
+// mutating and output card types) so concurrent boards or tasks targeting the same directory are serialized.
+func derivePortingCardWriteLockTarget(board *porting.Board, card *porting.Card, projectsDir ...string) string {
 	if board == nil || card == nil {
 		return ""
+	}
+	projDir := ""
+	if len(projectsDir) > 0 {
+		projDir = strings.TrimSpace(projectsDir[0])
 	}
 	donorRoot, baseRoot := resolveBoardRoots(board)
 	targetWorkTree := strings.TrimSpace(cfgStr(card.Config, "targetRoot"))
@@ -527,12 +572,17 @@ func derivePortingCardWriteLockTarget(board *porting.Board, card *porting.Card) 
 	switch card.Type {
 	case porting.CardInputDonor, porting.CardInputBase, porting.CardInputGSI, porting.CardInputProject,
 		porting.CardDecisionPartitions,
-		porting.CardModifyRoot,
-		porting.CardOutputSuper, porting.CardOutputAVB,
-		porting.CardOutputExportFastboot, porting.CardOutputExportRecovery,
-		porting.CardOutputExportDSU, porting.CardOutputExportImages,
 		porting.CardOutputReleaseNotes:
 		return ""
+	case porting.CardModifyRoot, porting.CardOutputSuper, porting.CardOutputAVB:
+		if projDir != "" {
+			return filepath.Join(projDir, "porting-outputs", sanitizeDirToken(board.Name, "port"))
+		}
+		return sanitizeDirToken(board.Name, "port")
+	case porting.CardOutputExportFastboot, porting.CardOutputExportRecovery,
+		porting.CardOutputExportDSU, porting.CardOutputExportImages:
+		outRoot := firstNonEmptyStr(cfgStr(card.Config, "outputDir"), filepath.Join(projDir, "porting-outputs"))
+		return filepath.Join(outRoot, sanitizeDirToken(board.Name, "omniforge-port"))
 	case porting.CardInputExternal:
 		return targetWorkTree
 	case porting.CardDecisionProps:
@@ -1030,13 +1080,14 @@ func (s *Service) executeSinglePortingCard(
 		if err != nil {
 			return porting.CardRunSummary{}, "", err
 		}
-		outZip := filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "debloat-module.zip")
-		uniqZip, _, err := sysinfo.ResolveUniqueOutputPath(outZip)
+		debloatDir, _, err := sysinfo.ReserveUniqueDir(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "debloat"))
 		if err != nil {
 			return porting.CardRunSummary{}, "", err
 		}
+		uniqZip := filepath.Join(debloatDir, "debloat-module.zip")
 		modRes, err := debloat.BuildModuleZIP(ctx, scanRes, selectedApps, uniqZip)
 		if err != nil {
+			_ = os.RemoveAll(debloatDir)
 			return porting.CardRunSummary{}, "", err
 		}
 		return porting.CardRunSummary{
@@ -1051,11 +1102,8 @@ func (s *Service) executeSinglePortingCard(
 		if bootPath == "" || payloadPath == "" {
 			return porting.CardRunSummary{}, "", apperr.New(apperr.CodeInvalidPath, "Root 注入卡片需要指定 boot/init_boot 镜像和 Root 载荷包。", card.ID)
 		}
-		outDir, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "root"))
+		outDir, _, err := sysinfo.ReserveUniqueDir(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "root"))
 		if err != nil {
-			return porting.CardRunSummary{}, "", err
-		}
-		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			return porting.CardRunSummary{}, "", err
 		}
 		injRes, err := bootimg.InjectRoot(ctx, bootimg.RootInjectRequest{
@@ -1134,11 +1182,8 @@ func (s *Service) executeSinglePortingCard(
 				replacements = append(replacements, superimage.Replacement{Partition: p.Name, Path: rp})
 			}
 		}
-		outDir, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "super"))
+		outDir, _, err := sysinfo.ReserveUniqueDir(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "super"))
 		if err != nil {
-			return porting.CardRunSummary{}, "", err
-		}
-		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			return porting.CardRunSummary{}, "", err
 		}
 		outPath := filepath.Join(outDir, "super.img")
@@ -1175,11 +1220,8 @@ func (s *Service) executeSinglePortingCard(
 		if keyPath == "" || keySHA == "" {
 			return porting.CardRunSummary{}, "", apperr.New(apperr.CodeInvalidPath, "AVB 重签需要指定签名密钥（请先在「AVB 签名」页导入签名密钥，或在卡片详情中选择密钥）。", card.ID)
 		}
-		outDir, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "avb"))
+		outDir, _, err := sysinfo.ReserveUniqueDir(filepath.Join(s.settingsMgr.Get().Paths.ProjectsDir, "porting-outputs", sanitizeDirToken(board.Name, "port"), "avb"))
 		if err != nil {
-			return porting.CardRunSummary{}, "", err
-		}
-		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			return porting.CardRunSummary{}, "", err
 		}
 		outPath := filepath.Join(outDir, filepath.Base(vbmetaSrc))
@@ -1239,21 +1281,32 @@ func (s *Service) executeSinglePortingCard(
 			}
 			return porting.CardRunSummary{Summary: fmt.Sprintf("已导出 DSU 包：%s", filepath.Base(outZip)), OutputPaths: []string{outZip}}, "", nil
 		default:
-			expDir, _, err := sysinfo.ResolveUniqueOutputPath(filepath.Join(outRoot, stem+"-images"))
+			expDir, _, err := sysinfo.ReserveUniqueDir(filepath.Join(outRoot, stem+"-images"))
 			if err != nil {
-				return porting.CardRunSummary{}, "", err
-			}
-			if err := os.MkdirAll(expDir, 0o755); err != nil {
 				return porting.CardRunSummary{}, "", err
 			}
 			var exported []string
 			for _, img := range imgs {
-				dst, _, uErr := sysinfo.ResolveUniqueOutputPath(filepath.Join(expDir, filepath.Base(img)))
+				dstFile, dst, _, uErr := sysinfo.ReserveUniqueFile(filepath.Join(expDir, filepath.Base(img)), 0o644)
 				if uErr != nil {
+					_ = os.RemoveAll(expDir)
 					return porting.CardRunSummary{}, "", uErr
 				}
-				if cpErr := copyFilePorting(img, dst); cpErr != nil {
-					return porting.CardRunSummary{}, "", cpErr
+				srcF, oErr := os.Open(img)
+				if oErr != nil {
+					_ = dstFile.Close()
+					_ = os.RemoveAll(expDir)
+					return porting.CardRunSummary{}, "", oErr
+				}
+				_, cpErr := io.Copy(dstFile, srcF)
+				_ = srcF.Close()
+				clErr := dstFile.Close()
+				if cpErr != nil || clErr != nil {
+					_ = os.RemoveAll(expDir)
+					if cpErr != nil {
+						return porting.CardRunSummary{}, "", cpErr
+					}
+					return porting.CardRunSummary{}, "", clErr
 				}
 				exported = append(exported, dst)
 			}
